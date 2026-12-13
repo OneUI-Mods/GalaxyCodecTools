@@ -31,9 +31,17 @@ internal enum class CompanionState { ACTIVE_R22, ACTIVE, NO_METAMODULE, MOUNT_FA
 internal object SnapdragonGuard {
     const val COMPANION = "debug.galaxycodectools.aptx_ad_hal"
     const val COMPANION_STATE = "debug.galaxycodectools.aptx_ad_hal_state"
+    const val COMPANION_VERSION = "debug.galaxycodectools.aptx_ad_hal_ver"
     const val APTX_R22 = "persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support"
 
     fun aptxAdaptiveCompanionActive(props: Map<String, String> = properties()) = props[COMPANION] == "1"
+
+    fun companionVersionCode(props: Map<String, String>): Int =
+        props[COMPANION_VERSION]?.trim()?.toIntOrNull() ?: 0
+
+    fun isCompanionOutdated(props: Map<String, String>, bundledVersionCode: Int, pendingReboot: Boolean) =
+        aptxAdaptiveCompanionActive(props) && !pendingReboot && companionVersionCode(props) < bundledVersionCode
+
     fun canSetAptxAdaptive(enabled: Boolean, props: Map<String, String>) =
         !enabled || aptxAdaptiveCompanionActive(props)
 
@@ -56,12 +64,16 @@ internal object SnapdragonGuard {
             .associate { it.substringBefore('=') to it.substringAfter('=') }
         return current.mapValues { (key, value) ->
             // 追加モジュールを削除した後も以前の報告が残るため、HAL の状態は現在値だけで判定する。
-            if (key == COMPANION || key == COMPANION_STATE) value else value.ifBlank { reported[key].orEmpty() }
+            when (key) {
+                COMPANION, COMPANION_STATE, COMPANION_VERSION -> value
+                else -> value.ifBlank { reported[key].orEmpty() }
+            }
         }
     }
 
     private val keys = listOf(
-        COMPANION, COMPANION_STATE, "persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support", APTX_R22,
+        COMPANION, COMPANION_STATE, COMPANION_VERSION,
+        "persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support", APTX_R22,
         "ro.soc.manufacturer", "ro.soc.model", "ro.board.platform",
         "persist.vendor.qcom.bluetooth.soc", "vendor.bluetooth_fw_ver",
         "ro.build.version.oneui", "ro.product.model", "ro.product.device", "ro.hardware", "ro.build.display.id",

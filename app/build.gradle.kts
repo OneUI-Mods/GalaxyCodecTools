@@ -2,6 +2,13 @@ import java.util.Properties
 
 plugins { id("com.android.application") }
 
+val companionDir = rootProject.file("companion")
+val companionModule = companionDir.resolve("module")
+val companionProperties = Properties().apply {
+    companionModule.resolve("module.prop").reader(Charsets.UTF_8).use(::load)
+}
+val companionAssets = layout.buildDirectory.dir("generated/companionAssets")
+
 val signingProperties = providers.environmentVariable("GALAXY_CODEC_SIGNING_PROPERTIES").orNull?.let { path ->
     Properties().apply { file(path).reader(Charsets.UTF_8).use(::load) }
 }
@@ -27,8 +34,11 @@ android {
         applicationId = "net.ryuya_dev.galaxycodectools"
         minSdk = 34
         targetSdk = 37
-        versionCode = 14
-        versionName = "0.3.2"
+        versionCode = 15
+        versionName = "0.3.3"
+        buildConfigField("String", "COMPANION_MODULE_ID", "\"${companionProperties.getProperty("id")}\"")
+        buildConfigField("String", "COMPANION_VERSION_NAME", "\"${companionProperties.getProperty("version")}\"")
+        buildConfigField("int", "COMPANION_VERSION_CODE", companionProperties.getProperty("versionCode").toInt().toString())
         ndk {
             abiFilters += "arm64-v8a"
         }
@@ -42,6 +52,7 @@ android {
         includeInBundle = false
     }
     buildFeatures { buildConfig = true }
+    sourceSets.getByName("main").assets.directories.add(companionAssets.get().asFile.path)
     buildTypes {
         release {
             isDebuggable = false
@@ -88,6 +99,53 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+// NDK の解決とパッチャーの生成はアセットが必要なときだけ行う。
+val companionTools = androidComponents.sdkComponents.ndkDirectory.map { ndk ->
+    ndk.dir("toolchains/llvm/prebuilt").asFile.listFiles().orEmpty()
+        .map { it.resolve("bin") }
+        .firstOrNull { it.resolve("aarch64-linux-android34-clang++").canExecute() && it.resolve("llvm-strip").canExecute() }
+        ?: error("NDK に arm64 用のコンパイラと llvm-strip が見つかりません")
+}
+val companionPatcher = layout.buildDirectory.file("intermediates/companion/patch_bt_audio_hal")
+val compileCompanionPatcher = tasks.register<Exec>("compileCompanionPatcher") {
+    val source = companionDir.resolve("patcher/patch_bt_audio_hal.cpp")
+    val compiler = companionTools.get().resolve("aarch64-linux-android34-clang++")
+    inputs.files(source, compiler)
+    outputs.file(companionPatcher)
+    commandLine(compiler, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-static-libstdc++",
+        "-Wl,-z,max-page-size=16384", source, "-o", companionPatcher.get().asFile)
+}
+val stripCompanionPatcher = tasks.register<Exec>("stripCompanionPatcher") {
+    val strip = companionTools.get().resolve("llvm-strip")
+    val binary = layout.buildDirectory.file("intermediates/companion/stripped/patch_bt_audio_hal")
+    inputs.files(compileCompanionPatcher, strip)
+    outputs.file(binary)
+    commandLine(strip, "-o", binary.get().asFile, companionPatcher.get().asFile)
+}
+val packageCompanionAsset = tasks.register<Zip>("packageCompanionAsset") {
+    archiveFileName.set("aptx_adaptive_companion.zip")
+    destinationDirectory.set(companionAssets.map { it.dir("companion") })
+    from(companionModule) {
+        include("module.prop")
+        filePermissions { unix("0644") }
+    }
+    from(companionModule) {
+        include("customize.sh", "post-fs-data.sh", "service.sh", "uninstall.sh")
+        filePermissions { unix("0755") }
+    }
+    from(stripCompanionPatcher) {
+        into("bin")
+        filePermissions { unix("0755") }
+    }
+}
+tasks.configureEach {
+    if ((name.startsWith("merge") && name.endsWith("Assets")) ||
+        (name.startsWith("lint") && name.contains("Analyze")) ||
+        (name.startsWith("generate") && name.contains("Lint"))) {
+        dependsOn(packageCompanionAsset)
     }
 }
 

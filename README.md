@@ -48,13 +48,15 @@ Snapdragon 搭載 Samsung Galaxy 向けに、純正 Bluetooth スタック（`li
 
 ### aptX Adaptive / Lossless を使う場合
 
-1. Magisk または KernelSU の管理アプリで `GalaxyCodecTools-AptXAdaptive-Companion-v0.3.1.zip` を導入します。[KernelSU](https://kernelsu.org/guide/module.html) では、システムの置換に対応するメタモジュールも必要です。
-2. 端末を再起動し、「追加モジュールの HAL：有効」を確認してから「aptX Adaptive / Lossless（R2.2）」をオンにします。Bluetooth を入れ直し、対応するイヤホンを接続します。
+1. 「設定」の aptX Adaptive / Lossless 欄で「内蔵モジュールを導入」を押し、KernelSU、APatch、Magisk のいずれかでアプリに root 権限を許可します。マウント用メタモジュールの警告が出た場合は、再起動前に Hybrid Mount などを導入して有効にしてください。
+2. 「今すぐ再起動」を押し、確認画面で「再起動」を選びます。反映には通常再起動が必要です。再起動後に「追加モジュールの HAL：有効」を確認してから「aptX Adaptive / Lossless（R2.2）」をオンにします。Bluetooth を入れ直し、対応するイヤホンを接続します。
 3. 診断画面でフックの状態を確認します。再生時に HAL 設定とオフロード開始の回数が増えるか確認してください。音が出ない場合はスイッチをオフにして Bluetooth を入れ直します。HAL も元に戻すには追加モジュールを無効化または削除して端末を再起動します。
+
+稼働中の追加モジュールが内蔵版より古い場合、アプリの起動時に自動更新を試みます。失敗した場合は「内蔵モジュールを更新」から再試行できます。「あとで」を選んだ場合も、通常再起動するまで設定画面に「今すぐ再起動」が残ります。
 
 初回接続時は、イヤホンが Lossless に対応していても、**48 kHz → 96 kHz → 44.1 kHz** の順で最初に対応する周波数を選びます。開発者向けオプションで接続先が対応する周波数を指定すると、その設定が優先されます。
 
-**aptX Lossless（R2.2）は試験機能です。** 「有効（R2.1 / R2.2）」と表示されたら、Lossless 対応イヤホンを接続し、開発者向けオプションで **44.1 kHz** を選択してください。ロスレス伝送（最大 1.2 Mbps）の可否は、端末とイヤホンの QHS 対応状況や電波環境に依存します。無音になる場合は 48 kHz に戻してください。
+**aptX Lossless（R2.2）は試験機能です。** 追加モジュールの HAL に「R2.1 / R2.2」と表示されたら、Lossless 対応イヤホンを接続し、開発者向けオプションで **44.1 kHz** を選択してください。ロスレス伝送（最大 1.2 Mbps）の可否は、端末とイヤホンの QHS 対応状況や電波環境に依存します。無音になる場合は 48 kHz に戻してください。
 
 ADSP への PCM 入力は全レートで **24 ビット固定**です。ADSP は下位 8 ビットがゼロの音声を 16 ビット音源と判別します。診断画面の Lossless カウンターは 44.1 kHz で HAL を設定した回数です。実際の伝送ビットレートやロスレス伝送の成否は確認できません。
 
@@ -62,7 +64,7 @@ ADSP への PCM 入力は全レートで **24 ビット固定**です。ADSP は
 
 ## ビルド
 
-追加モジュールは Android NDK 29 で `bash companion/build_companion.sh` を実行すると `artifacts/` に生成されます。
+APK のビルド時に Android NDK 29 で追加モジュールを生成し、APK に内蔵します。単体の ZIP が必要な場合は `bash companion/build_companion.sh` で `artifacts/` に生成できます。
 
 - 署名付きビルド時は環境変数 `GALAXY_CODEC_SIGNING_PROPERTIES` にリポジトリ外の署名プロパティファイルを指定します。
 

@@ -33,6 +33,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat.Type
 import androidx.core.view.isVisible
 import androidx.core.widget.doAfterTextChanged
+import androidx.lifecycle.MutableLiveData
 import com.google.android.material.R as M
 import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.google.android.material.button.MaterialButton
@@ -48,8 +49,11 @@ import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
 import java.io.File
 import java.util.Date
+import kotlin.concurrent.thread
 
 class MainActivity : AppCompatActivity() {
+    private val bundledVersion = BuildConfig.COMPANION_VERSION_NAME
+    private val pendingReboot get() = CompanionModuleInstaller.isPendingReboot(this)
     private val store by lazy { ConfigStore(this) }
     private val logs by lazy { DiagnosticLogStore(applicationContext) }
     private var refreshLog: () -> Unit = {}
@@ -117,6 +121,10 @@ class MainActivity : AppCompatActivity() {
             isAppearanceLightStatusBars = light
             isAppearanceLightNavigationBars = light
         }
+        CompanionSession.operation.observe(this) {
+            update(store.snapshot())
+            if (!isFinishing && !isDestroyed) showCompanionResult()
+        }
         val tab = state?.getInt("tab") ?: R.id.nav_settings
         if (tab == navigation.selectedItemId) show(tab) else navigation.selectedItemId = tab
         if (state != null) scroll.post { scroll.scrollTo(0, state.getInt("scroll")) }
@@ -124,6 +132,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        checkCompanionUpdate()
         store.reports.registerOnSharedPreferenceChangeListener(listener)
         contentResolver.registerContentObserver(ConfigProvider.LOGS, false, logObserver)
         refreshLog()
@@ -168,6 +177,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun preferences() {
+        checkCompanionUpdate()
         val status = card(R.string.status_title)
         val badge = status.label("")
         val summary = status.label("")
@@ -201,38 +211,44 @@ class MainActivity : AppCompatActivity() {
         }
         val adaptive = unlock.toggle(getString(R.string.adaptive_experimental), R.string.unlock_adaptive, settings.unlockAptxAdaptive)
         val companion = unlock.label("")
-        fun updateCompanion(props: Map<String, String>) {
-            companion.text = companionStatus(props)
-            val attr = when (SnapdragonGuard.companionState(props)) {
-                CompanionState.NO_METAMODULE, CompanionState.MOUNT_FAILED, CompanionState.PATCH_FAILED ->
-                    androidx.appcompat.R.attr.colorError
-                else -> M.attr.colorOnSurfaceVariant
+        val action = unlock.button(R.string.companion_reboot_now) {
+            if (pendingReboot) confirmReboot() else installCompanion()
+        }
+        fun updateCompanion(props: Map<String, String>, supported: Boolean) {
+            val pending = pendingReboot
+            val active = SnapdragonGuard.aptxAdaptiveCompanionActive(props)
+            val outdated = SnapdragonGuard.isCompanionOutdated(props, BuildConfig.COMPANION_VERSION_CODE, pending)
+            val operation = CompanionSession.operation.value
+            companion.text = when {
+                operation == CompanionOperation.UPDATE -> getString(R.string.companion_updating, bundledVersion)
+                operation == CompanionOperation.INSTALL -> getString(R.string.companion_installing, bundledVersion)
+                pending -> stagedStatus(active)
+                else -> companionStatus(props)
             }
+            val failed = when (SnapdragonGuard.companionState(props)) {
+                CompanionState.NO_METAMODULE, CompanionState.MOUNT_FAILED, CompanionState.PATCH_FAILED -> true
+                else -> false
+            }
+            val attr = if (failed && !pending && operation == null) androidx.appcompat.R.attr.colorError
+                else M.attr.colorOnSurfaceVariant
             companion.setTextColor(color(attr))
+            action.isVisible = pending || outdated || !active
+            action.isEnabled = operation == null && (pending || supported)
+            action.text = when {
+                pending -> getString(R.string.companion_reboot_now)
+                outdated -> getString(R.string.companion_update, bundledVersion)
+                else -> getString(R.string.companion_install, bundledVersion)
+            }
+            adaptive.isEnabled = supported && master.isChecked && operation == null
         }
         adaptive.setOnCheckedChangeListener { button, on ->
             // スイッチを保存済みの状態に戻したときは、変更処理を繰り返さない。
             if (on == settings.unlockAptxAdaptive) return@setOnCheckedChangeListener
             val props = deviceProperties(store.snapshot())
-            updateCompanion(props)
             if (!SnapdragonGuard.canSetAptxAdaptive(on, props)) {
                 button.isChecked = false
-                val state = SnapdragonGuard.companionState(props)
-                val (title, message) = when (state) {
-                    CompanionState.NO_METAMODULE ->
-                        R.string.companion_no_metamodule_title to R.string.companion_no_metamodule_message
-                    CompanionState.MOUNT_FAILED ->
-                        R.string.companion_mount_failed_title to R.string.companion_mount_failed_message
-                    CompanionState.PATCH_FAILED ->
-                        R.string.companion_patch_failed_title to R.string.companion_patch_failed_message
-                    else -> R.string.companion_missing_title to R.string.companion_missing_message
-                }
-                appEvent("settings", "aptx_adaptive_blocked=${state.name.lowercase()}")
-                MaterialAlertDialogBuilder(this)
-                    .setTitle(title)
-                    .setMessage(message)
-                    .setPositiveButton(R.string.ok, null)
-                    .show()
+                update(store.snapshot())
+                showCompanionWarning(SnapdragonGuard.companionState(props))
                 return@setOnCheckedChangeListener
             }
             save(settings.copy(unlockAptxAdaptive = on))
@@ -301,11 +317,12 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (settingsBlocked) append("\n${getString(R.string.settings_blocked)}")
             }
-            updateCompanion(deviceProperties(report))
             master.isEnabled = supported
             listOf(sink, unlock, offload, priority).forEach { panel ->
                 panel.enableTree(supported && master.isChecked)
             }
+            // 一括設定の後で、導入処理中の二重操作を防ぎ、再起動は主スイッチに依存させない。
+            updateCompanion(deviceProperties(report), supported)
             val sinkEnabled = supported && master.isChecked && sinkMode.isChecked
             sinkAac.isEnabled = sinkEnabled
             sinkOpus.isEnabled = sinkEnabled
@@ -550,16 +567,128 @@ class MainActivity : AppCompatActivity() {
         refreshLog()
     }
 
-    private fun companionStatus(props: Map<String, String>) = getString(
-        when (SnapdragonGuard.companionState(props)) {
-            CompanionState.ACTIVE_R22 -> R.string.companion_active_r22
-            CompanionState.ACTIVE -> R.string.companion_active
-            CompanionState.NO_METAMODULE -> R.string.companion_no_metamodule
-            CompanionState.MOUNT_FAILED -> R.string.companion_mount_failed
-            CompanionState.PATCH_FAILED -> R.string.companion_patch_failed
-            CompanionState.INACTIVE -> R.string.companion_missing
-        },
+    private fun checkCompanionUpdate() {
+        if (!CompanionSession.autoUpdateAttempted) installCompanion(automatic = true)
+    }
+
+    private fun installCompanion(automatic: Boolean = false) {
+        if (CompanionSession.operation.value != null) return
+        val pending = pendingReboot
+        val props = SnapdragonGuard.properties()
+        val action = when {
+            SnapdragonGuard.isCompanionOutdated(props, BuildConfig.COMPANION_VERSION_CODE, pending) ->
+                CompanionOperation.UPDATE
+            !automatic && !pending && !SnapdragonGuard.aptxAdaptiveCompanionActive(props) ->
+                CompanionOperation.INSTALL
+            else -> return
+        }
+        if (action == CompanionOperation.UPDATE) CompanionSession.autoUpdateAttempted = true
+        CompanionSession.operation.value = action
+        val app = applicationContext
+        thread(name = "CompanionInstall") {
+            val result = CompanionModuleInstaller.installBundled(app)
+            val detail = "automatic=$automatic rootDenied=${result.rootDenied} warning=${result.noMetamoduleWarning}"
+            runCatching {
+                DiagnosticLogStore(app).append(
+                    if (result.success) "I" else "E", "APP", "companion_${action.name.lowercase()}",
+                    if (result.success) detail else "$detail ${result.output.takeLast(600)}",
+                )
+            }.getOrNull()
+            app.mainExecutor.execute {
+                if (result.success || !automatic) CompanionSession.result = result
+                CompanionSession.operation.value = null
+            }
+        }
+    }
+
+    private fun stagedStatus(updated: Boolean) = getString(
+        if (updated) R.string.companion_updated else R.string.companion_installed, bundledVersion,
     )
+
+    private fun showCompanionResult() {
+        val result = CompanionSession.result ?: return
+        CompanionSession.result = null
+        if (!result.success) {
+            val reason = if (result.rootDenied) getString(R.string.companion_root_denied)
+                else result.output.takeLast(1200).ifBlank { getString(R.string.companion_check_log) }
+            MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.companion_install_failed)
+                .setMessage(reason)
+                .setPositiveButton(R.string.ok, null)
+                .show()
+            return
+        }
+        val status = stagedStatus(SnapdragonGuard.aptxAdaptiveCompanionActive())
+        val warning = if (result.noMetamoduleWarning) "\n\n" + getString(R.string.companion_metamodule_warning) else ""
+        showRebootPrompt(R.string.companion_complete, status + warning)
+    }
+
+    private fun showCompanionWarning(state: CompanionState) {
+        appEvent("settings", "aptx_adaptive_blocked=${state.name.lowercase()}")
+        if (pendingReboot) {
+            showRebootPrompt(R.string.companion_pending, getString(R.string.companion_pending_message))
+            return
+        }
+        val (title, message) = when (state) {
+            CompanionState.NO_METAMODULE ->
+                R.string.companion_no_metamodule_title to R.string.companion_no_metamodule_message
+            CompanionState.MOUNT_FAILED ->
+                R.string.companion_mount_failed_title to R.string.companion_mount_failed_message
+            CompanionState.PATCH_FAILED ->
+                R.string.companion_patch_failed_title to R.string.companion_patch_failed_message
+            else -> R.string.companion_missing_title to R.string.companion_missing_message
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setPositiveButton(getString(R.string.companion_install, bundledVersion)) { _, _ -> installCompanion() }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun showRebootPrompt(title: Int, message: String) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setPositiveButton(R.string.companion_reboot_now) { _, _ -> confirmReboot() }
+            .setNegativeButton(R.string.companion_later, null)
+            .show()
+    }
+
+    private fun confirmReboot() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.companion_confirm_reboot)
+            .setMessage(R.string.companion_save_work)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.companion_reboot) { _, _ ->
+                if (!pendingReboot || CompanionSession.operation.value != null) return@setPositiveButton
+                CompanionSession.operation.value = CompanionOperation.REBOOT
+                thread(name = "CompanionReboot") {
+                    val result = CompanionModuleInstaller.rebootDevice()
+                    runOnUiThread {
+                        CompanionSession.operation.value = null
+                        if (!result.success && !isFinishing && !isDestroyed) message(R.string.companion_reboot_failed)
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun companionStatus(props: Map<String, String>): String {
+        val version = when (val code = SnapdragonGuard.companionVersionCode(props)) {
+            BuildConfig.COMPANION_VERSION_CODE -> bundledVersion
+            0 -> getString(R.string.companion_unknown_version)
+            else -> getString(R.string.companion_version_code, code)
+        }
+        return when (SnapdragonGuard.companionState(props)) {
+            CompanionState.ACTIVE_R22 -> getString(R.string.companion_active_r22, version)
+            CompanionState.ACTIVE -> getString(R.string.companion_active, version)
+            CompanionState.NO_METAMODULE -> getString(R.string.companion_no_metamodule)
+            CompanionState.MOUNT_FAILED -> getString(R.string.companion_mount_failed)
+            CompanionState.PATCH_FAILED -> getString(R.string.companion_patch_failed)
+            CompanionState.INACTIVE -> getString(R.string.companion_missing)
+        }
+    }
 
     private fun diagnostics() {
         val hardware = card(R.string.hardware).reportText()
@@ -722,4 +851,13 @@ class MainActivity : AppCompatActivity() {
         setTextColor(color(tone.foreground))
         setPadding(dp(12), dp(5), dp(12), dp(5))
     }
+}
+
+private enum class CompanionOperation { INSTALL, UPDATE, REBOOT }
+
+// 画面再生成やタブ移動をまたいで処理と未表示の結果を共有する。状態変更はメインスレッドのみ。
+private object CompanionSession {
+    val operation = MutableLiveData<CompanionOperation?>(null)
+    var autoUpdateAttempted = false
+    var result: InstallResult? = null
 }

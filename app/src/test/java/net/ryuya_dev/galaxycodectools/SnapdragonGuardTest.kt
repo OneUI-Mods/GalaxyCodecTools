@@ -6,6 +6,36 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SnapdragonGuardTest {
+    @Test fun companionVersionAcceptsOnlyIntegerProperties() {
+        val key = SnapdragonGuard.COMPANION_VERSION
+        assertEquals(0, SnapdragonGuard.companionVersionCode(emptyMap()))
+        for (value in listOf("", "  ", "v0.3.2", "2147483648")) {
+            assertEquals(0, SnapdragonGuard.companionVersionCode(mapOf(key to value)))
+        }
+        assertEquals(14, SnapdragonGuard.companionVersionCode(mapOf(key to " 14\n")))
+    }
+
+    @Test fun onlyActiveOlderCompanionNeedsUpdateBeforeStaging() {
+        val active = mapOf(SnapdragonGuard.COMPANION to "1")
+        val key = SnapdragonGuard.COMPANION_VERSION
+        assertTrue(SnapdragonGuard.isCompanionOutdated(active, 14, false))
+        assertTrue(SnapdragonGuard.isCompanionOutdated(active + (key to "13"), 14, false))
+        assertFalse(SnapdragonGuard.isCompanionOutdated(active, 14, true))
+        assertFalse(SnapdragonGuard.isCompanionOutdated(active + (key to "14"), 14, false))
+        assertFalse(SnapdragonGuard.isCompanionOutdated(active + (key to "15"), 14, false))
+        assertFalse(SnapdragonGuard.isCompanionOutdated(mapOf(key to "13"), 14, false))
+    }
+
+    @Test fun staleReportCannotHideLegacyCompanion() {
+        val key = SnapdragonGuard.COMPANION_VERSION
+        val active = mapOf(SnapdragonGuard.COMPANION to "1")
+        for (current in listOf(active, active + (key to ""))) {
+            val props = SnapdragonGuard.deviceProperties(current, "$key=14")
+            assertEquals(0, SnapdragonGuard.companionVersionCode(props))
+            assertTrue(SnapdragonGuard.isCompanionOutdated(props, 14, false))
+        }
+    }
+
     @Test fun companionStateUsesLegacyFlagForActiveHal() {
         val active = mapOf(SnapdragonGuard.COMPANION to "1")
         assertEquals(CompanionState.ACTIVE, SnapdragonGuard.companionState(active))

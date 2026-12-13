@@ -6,6 +6,11 @@ stock=/vendor/lib64/libbluetooth_audio_session_aidl.so
 target="$MODDIR/system$stock"
 exec >> /data/adb/galaxy_codec_tools_aptx_ad.log 2>&1
 
+MOD_VER_CODE=$(sed -n 's/^versionCode=//p' "$MODDIR/module.prop" | tr -dc '0-9')
+if [ -n "$MOD_VER_CODE" ]; then
+    resetprop debug.galaxycodectools.aptx_ad_hal_ver "$MOD_VER_CODE" || true
+fi
+
 has_active_metamodule() {
     [ -d /data/adb/metamodule ] && [ ! -e /data/adb/metamodule/disable ] &&
         [ ! -e /data/adb/metamodule/remove ]

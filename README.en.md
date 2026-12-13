@@ -48,13 +48,15 @@ A Vector (libxposed API 102) + native hook module for Snapdragon-powered Samsung
 
 ### Using aptX Adaptive / Lossless
 
-1. Install `GalaxyCodecTools-AptXAdaptive-Companion-v0.3.1.zip` in Magisk or KernelSU Manager. [KernelSU](https://kernelsu.org/guide/module.html) also needs a metamodule that mounts system overlays.
-2. Reboot, check for **Companion HAL: Active**, then enable **aptX Adaptive / Lossless (R2.2)**. Restart Bluetooth and connect compatible headphones.
+1. In **Settings**, tap **Install bundled module** under aptX Adaptive / Lossless. Grant the app root access in KernelSU, APatch, or Magisk. If you see a mount metamodule warning, install and enable Hybrid Mount or a similar metamodule before rebooting.
+2. Tap **Reboot now** and confirm with **Reboot**. The HAL requires a full reboot. Check for **Companion HAL: Active**, then enable **aptX Adaptive / Lossless (R2.2)**. Restart Bluetooth and connect compatible headphones.
 3. Check the Adaptive hook status in Diagnostics. During playback, look for increases in the HAL configuration and offload start counters. If audio is silent, turn the switch off and restart Bluetooth. To restore the stock HAL, disable or remove the companion and reboot.
+
+When the active Companion is older than the bundled version, the app tries to update it at launch. If the update fails, tap **Update bundled module** to retry. If you choose **Later**, **Reboot now** stays in Settings until the next full reboot.
 
 On first connection, Adaptive prefers **48 kHz**, then **96 kHz**, then **44.1 kHz**, even with Lossless headphones. A sample rate selected in Developer options takes priority if the headphones support it.
 
-**aptX Lossless (R2.2) is experimental.** When the app shows **Active (R2.1/R2.2)**, connect Lossless headphones and select **44.1 kHz** in Developer options. Lossless transmission (up to 1.2 Mbps) depends on QHS support on both devices and radio conditions. If you hear no audio, switch back to 48 kHz.
+**aptX Lossless (R2.2) is experimental.** When the Companion HAL shows **R2.1 / R2.2**, connect Lossless headphones and select **44.1 kHz** in Developer options. Lossless transmission (up to 1.2 Mbps) depends on QHS support on both devices and radio conditions. If you hear no audio, switch back to 48 kHz.
 
 The ADSP always receives **24-bit PCM**. It identifies 16-bit audio by checking that the lowest eight bits are zero. The Lossless counter records successful HAL configurations at 44.1 kHz. It cannot confirm the actual bitrate or lossless playback.
 
@@ -62,7 +64,7 @@ The companion patches a copy of the local HAL. R2.1 remains available if enablin
 
 ## Build
 
-Run `bash companion/build_companion.sh` with Android NDK 29 to generate the companion ZIP in `artifacts/`.
+The APK build generates and bundles the Companion ZIP using Android NDK 29. To produce a standalone ZIP in `artifacts/`, run `bash companion/build_companion.sh`.
 
 Point `GALAXY_CODEC_SIGNING_PROPERTIES` to an external signing properties file for signed release builds:
 

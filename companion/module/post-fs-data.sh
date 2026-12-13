@@ -7,6 +7,11 @@ target="$MODDIR/system$stock"
 patcher="$MODDIR/bin/patch_bt_audio_hal"
 exec >> /data/adb/galaxy_codec_tools_aptx_ad.log 2>&1
 
+MOD_VER_CODE=$(sed -n 's/^versionCode=//p' "$MODDIR/module.prop" | tr -dc '0-9')
+if [ -n "$MOD_VER_CODE" ]; then
+    resetprop -n debug.galaxycodectools.aptx_ad_hal_ver "$MOD_VER_CODE" || true
+fi
+
 fallback() {
     rm -f "$target" "$MODDIR/stock.sha256.tmp"
     resetprop -n debug.galaxycodectools.aptx_ad_hal 0
