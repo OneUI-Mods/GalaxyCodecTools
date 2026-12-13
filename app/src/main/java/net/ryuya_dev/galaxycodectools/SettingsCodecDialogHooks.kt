@@ -25,7 +25,9 @@ internal class SettingsCodecDialogHooks(
 ) {
     val ids = java.util.concurrent.CopyOnWriteArraySet<String>()
     @Volatile private var retired = false
-    private val cache = DexFeatureCache(context, DexFeatureCache.SETTINGS)
+    private val cache = DexFeatureCache(context, DexFeatureCache.SETTINGS) {
+        if (!retired) context.reportSettings("startup_error")
+    }
     private lateinit var symbols: SettingsSymbols
 
     @Synchronized fun retire() {
@@ -33,11 +35,12 @@ internal class SettingsCodecDialogHooks(
         cache.retire()
     }
 
-    fun install(onReady: () -> Unit) {
+    fun install(onReady: () -> Unit, onFinished: (matched: Boolean) -> Unit = {}) {
         cache.resolve(
             restore = { SettingsSymbols(loader, it.toMutableMap()) },
             standard = { SettingsSymbols.standard(loader) },
             scan = { SettingsSymbols.scan(loader, it) },
+            onFinished = onFinished,
         ) { resolved -> attach(resolved, onReady) }
     }
 

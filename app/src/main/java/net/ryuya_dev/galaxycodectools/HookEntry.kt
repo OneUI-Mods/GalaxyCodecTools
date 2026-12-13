@@ -41,6 +41,10 @@ internal fun Context.exchange(method: String, extras: Bundle? = null): Bundle? =
     }
 }.getOrNull()
 
+internal fun Context.reportSettings(state: String) {
+    exchange("report_settings", Bundle().apply { putString("state", state) })
+}
+
 // 診断の IPC とファイル処理を純正の起動経路から切り離す。
 internal fun Context.diagnostic(event: String, detail: String = "", level: String = "I") {
     runCatching {
@@ -161,7 +165,7 @@ class HookEntry : XposedModule() {
         fun stop(reason: String, detail: String = "") {
             context.diagnostic(reason, detail, if (reason == "startup_error") "E" else "W")
             // 設定アプリから Bluetooth 側の診断情報を上書きしない。
-            if (context.packageName == SETTINGS) return
+            if (context.packageName == SETTINGS) return context.reportSettings(reason)
             context.exchange("report", Snapshot(nativeStatus = "state=$reason",
                 snapdragonSupported = supported, properties = props.summary()).bundle())
         }
@@ -171,11 +175,11 @@ class HookEntry : XposedModule() {
         val storage = context.createDeviceProtectedStorageContext()
         val epoch = data.getLong(RESET_EPOCH)
         if (!CrashGuard.beginAttempt(storage, resetEpoch = epoch)) return stop("crash_guard")
-        if (context.packageName == SETTINGS) {
-            connectSettings(context, loader, epoch)
-            return
-        }
         runCatching {
+            if (context.packageName == SETTINGS) {
+                connectSettings(context, loader, epoch)
+                return
+            }
             val info = moduleApplicationInfo
             val digest = nativeDigest(info)
             val libraries = if (File(info.nativeLibraryDir, LIBRARY).isFile) info.nativeLibraryDir
@@ -195,15 +199,19 @@ class HookEntry : XposedModule() {
     ): SettingsCodecDialogHooks {
         val hooks = SettingsCodecDialogHooks(this, context, loader, epoch, flags)
         settingsHooks = hooks
-        hooks.install(onReady)
-        // 保存先は設定アプリ自身のデバイス保護ストレージとし、連続失敗を個別に数える。
-        main.postDelayed({
-            runCatching {
+        hooks.install(
+            onReady = {
+                onReady()
+                context.reportSettings("installed")
+            },
+            // 設定アプリは短時間で終了するため、非対応の場合も探索が正常に終われば成功とする。
+            onFinished = { matched ->
                 if (settingsHooks === hooks) {
                     CrashGuard.markHealthy(context.createDeviceProtectedStorageContext(), resetEpoch = epoch)
+                    if (!matched) context.reportSettings("unmatched")
                 }
-            }.onFailure { hookWarning("Settings.health", it) }
-        }, 15000)
+            },
+        )
         return hooks
     }
 

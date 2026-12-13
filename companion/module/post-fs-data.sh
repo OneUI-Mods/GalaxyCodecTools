@@ -10,6 +10,7 @@ exec >> /data/adb/galaxy_codec_tools_aptx_ad.log 2>&1
 fallback() {
     rm -f "$target" "$MODDIR/stock.sha256.tmp"
     resetprop -n debug.galaxycodectools.aptx_ad_hal 0
+    resetprop -n debug.galaxycodectools.aptx_ad_hal_state patch_failed || true
     exit 0
 }
 
@@ -26,3 +27,4 @@ resetprop -n persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support true || fall
 # R2.2 を有効にできない端末でも、R2.1 は引き続き利用する。
 resetprop -n persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support true || true
 resetprop -n debug.galaxycodectools.aptx_ad_hal 1 || fallback
+resetprop -n debug.galaxycodectools.aptx_ad_hal_state pending_mount || true

@@ -19,7 +19,7 @@ class DiagnosticReportBuilderTest {
             nativeStatus = "state=partial;scan_mask=0x3;rva_sup=0x100;opus_hits=2;peer=$mac",
             hooks = "codec.init", missingHooks = "codec.cleanup", properties = "radio=$mac",
             prioritiesSummary = "0=1001", offloadingSummary = "1=2001", supportedCodecTypes = "0=SBC",
-            sinkMode = true)
+            sinkMode = true, settingsState = "crash_guard")
         val logs = List(400) { "event=$it $mac" }
         val text = DiagnosticReportBuilder.build("0.3.0", 12, device, settings, snapshot, logs, time, Locale.JAPAN)
         for (field in listOf("Galaxy Codec Tools 0.3.0 (12)", "2026-01-02T03:04:05+09:00", "locale=ja-JP",
@@ -31,6 +31,8 @@ class DiagnosticReportBuilderTest {
             assertTrue(field, text.contains(field))
         }
         assertFalse(text.contains(mac))
+        val snapshotLines = text.substringAfter("[Snapshot]").substringBefore("[Diagnostic Log]").lines()
+        assertTrue("settingsState=crash_guard" in snapshotLines)
         assertEquals(400, text.lineSequence().count { it.startsWith("event=") })
     }
 

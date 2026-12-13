@@ -26,8 +26,11 @@ internal fun isSamsungSnapdragon(manufacturer: String, props: Map<String, String
     }
 }
 
+internal enum class CompanionState { ACTIVE_R22, ACTIVE, NO_METAMODULE, MOUNT_FAILED, PATCH_FAILED, INACTIVE }
+
 internal object SnapdragonGuard {
     const val COMPANION = "debug.galaxycodectools.aptx_ad_hal"
+    const val COMPANION_STATE = "debug.galaxycodectools.aptx_ad_hal_state"
     const val APTX_R22 = "persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support"
 
     fun aptxAdaptiveCompanionActive(props: Map<String, String> = properties()) = props[COMPANION] == "1"
@@ -37,17 +40,28 @@ internal object SnapdragonGuard {
     fun aptxLosslessR22Active(props: Map<String, String> = properties()) =
         aptxAdaptiveCompanionActive(props) && props[APTX_R22] == "true"
 
+    fun companionState(props: Map<String, String> = properties()): CompanionState = when {
+        aptxLosslessR22Active(props) -> CompanionState.ACTIVE_R22
+        aptxAdaptiveCompanionActive(props) -> CompanionState.ACTIVE
+        else -> when (props[COMPANION_STATE]) {
+            "no_metamodule" -> CompanionState.NO_METAMODULE
+            "mount_failed" -> CompanionState.MOUNT_FAILED
+            "patch_failed" -> CompanionState.PATCH_FAILED
+            else -> CompanionState.INACTIVE
+        }
+    }
+
     fun deviceProperties(current: Map<String, String>, report: String): Map<String, String> {
         val reported = report.lineSequence().filter { '=' in it }
             .associate { it.substringBefore('=') to it.substringAfter('=') }
         return current.mapValues { (key, value) ->
             // 追加モジュールを削除した後も以前の報告が残るため、HAL の状態は現在値だけで判定する。
-            if (key == COMPANION) value else value.ifBlank { reported[key].orEmpty() }
+            if (key == COMPANION || key == COMPANION_STATE) value else value.ifBlank { reported[key].orEmpty() }
         }
     }
 
     private val keys = listOf(
-        COMPANION, "persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support", APTX_R22,
+        COMPANION, COMPANION_STATE, "persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support", APTX_R22,
         "ro.soc.manufacturer", "ro.soc.model", "ro.board.platform",
         "persist.vendor.qcom.bluetooth.soc", "vendor.bluetooth_fw_ver",
         "ro.build.version.oneui", "ro.product.model", "ro.product.device", "ro.hardware", "ro.build.display.id",

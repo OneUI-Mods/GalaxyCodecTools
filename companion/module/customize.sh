@@ -12,3 +12,23 @@ err=$("$patcher" "$stock" "$target" 2>&1) || {
 }
 sha256sum "$stock" > "$MODPATH/stock.sha256" || abort "! Cannot hash stock HAL."
 set_perm "$target" 0 0 0644 u:object_r:vendor_file:s0
+
+has_mount_metamodule() {
+    [ -d /data/adb/metamodule ] && [ ! -e /data/adb/metamodule/disable ] &&
+        [ ! -e /data/adb/metamodule/remove ] && return 0
+    # 同じ再起動で有効になるインストール待ちのメタモジュールも含める。
+    for prop in /data/adb/modules/*/module.prop /data/adb/modules_update/*/module.prop; do
+        [ -f "$prop" ] || continue
+        [ ! -e "${prop%/*}/disable" ] && [ ! -e "${prop%/*}/remove" ] || continue
+        grep -Eq '^metamodule=(1|true)[[:space:]]*$' "$prop" && return 0
+    done
+    return 1
+}
+
+if [ "${KSU:-false}" = "true" ] || [ "${APATCH:-false}" = "true" ]; then
+    if ! has_mount_metamodule; then
+        ui_print "! WARNING: No mount metamodule (e.g. Hybrid Mount) detected."
+        ui_print "! On metamodule-based KernelSU, /vendor/lib64 will not be mounted without Hybrid Mount."
+    fi
+fi
+ui_print "- Perform a full reboot (not a soft reboot) to apply the patched HAL."

@@ -26,6 +26,14 @@ class ConfigProvider : ContentProvider() {
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         val uid = Binder.getCallingUid()
+        if (method == "report_settings") {
+            if (uid != Process.myUid() && !(uid == Process.SYSTEM_UID && callingPackage == "com.android.settings")) {
+                throw SecurityException("UID $uid")
+            }
+            val state = extras?.getString("state") ?: return null
+            store.reportSettings(DiagnosticText.clean(state).take(64))
+            return Bundle.EMPTY
+        }
         if (method == "append_log") {
             val source = when {
                 uid == Process.myUid() -> "APP"
@@ -72,11 +80,15 @@ class ConfigProvider : ContentProvider() {
                     val status = report.status
                     putBoolean("adaptiveReady", status["aptx_ad_ready"] == "1" &&
                         status["state"] in setOf("installed", "partial") &&
-                        report.properties.lineSequence().any { it == "${SnapdragonGuard.COMPANION}=1" })
+                        SnapdragonGuard.aptxAdaptiveCompanionActive())
                 }
             }
             "report" -> {
-                store.report(Snapshot.from(extras ?: return null))
+                // 外部からの Bluetooth 報告では設定アプリの状態を変更させない。
+                val report = Snapshot.from(extras ?: return null)
+                store.report(if (report.settingsState.isNotEmpty() && uid != Process.myUid()) {
+                    report.copy(settingsState = "")
+                } else report)
                 Bundle.EMPTY
             }
             else -> null

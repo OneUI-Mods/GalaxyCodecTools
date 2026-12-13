@@ -70,7 +70,7 @@ class MainActivity : AppCompatActivity() {
     private var filter: Category? = null
     private var update: (Snapshot) -> Unit = {}
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == "updatedAt") update(store.snapshot())
+        if (key == "updatedAt" || key == "settingsState") update(store.snapshot())
     }
 
     override fun onCreate(state: Bundle?) {
@@ -173,8 +173,9 @@ class MainActivity : AppCompatActivity() {
         val summary = status.label("")
         val reset = status.button(R.string.reset) {
             store.reset()
+            update(store.snapshot())
             appEvent("crash_guard_reset")
-            message(R.string.restart)
+            message(R.string.reset_done)
         }
         status.label(getString(R.string.restart))
         status.button(R.string.open_bt) { open(Settings.ACTION_BLUETOOTH_SETTINGS) }
@@ -200,17 +201,36 @@ class MainActivity : AppCompatActivity() {
         }
         val adaptive = unlock.toggle(getString(R.string.adaptive_experimental), R.string.unlock_adaptive, settings.unlockAptxAdaptive)
         val companion = unlock.label("")
+        fun updateCompanion(props: Map<String, String>) {
+            companion.text = companionStatus(props)
+            val attr = when (SnapdragonGuard.companionState(props)) {
+                CompanionState.NO_METAMODULE, CompanionState.MOUNT_FAILED, CompanionState.PATCH_FAILED ->
+                    androidx.appcompat.R.attr.colorError
+                else -> M.attr.colorOnSurfaceVariant
+            }
+            companion.setTextColor(color(attr))
+        }
         adaptive.setOnCheckedChangeListener { button, on ->
             // スイッチを保存済みの状態に戻したときは、変更処理を繰り返さない。
             if (on == settings.unlockAptxAdaptive) return@setOnCheckedChangeListener
             val props = deviceProperties(store.snapshot())
-            companion.text = companionStatus(props)
+            updateCompanion(props)
             if (!SnapdragonGuard.canSetAptxAdaptive(on, props)) {
                 button.isChecked = false
-                appEvent("settings", "aptx_adaptive_blocked=companion_missing")
+                val state = SnapdragonGuard.companionState(props)
+                val (title, message) = when (state) {
+                    CompanionState.NO_METAMODULE ->
+                        R.string.companion_no_metamodule_title to R.string.companion_no_metamodule_message
+                    CompanionState.MOUNT_FAILED ->
+                        R.string.companion_mount_failed_title to R.string.companion_mount_failed_message
+                    CompanionState.PATCH_FAILED ->
+                        R.string.companion_patch_failed_title to R.string.companion_patch_failed_message
+                    else -> R.string.companion_missing_title to R.string.companion_missing_message
+                }
+                appEvent("settings", "aptx_adaptive_blocked=${state.name.lowercase()}")
                 MaterialAlertDialogBuilder(this)
-                    .setTitle(R.string.companion_missing_title)
-                    .setMessage(R.string.companion_missing_message)
+                    .setTitle(title)
+                    .setMessage(message)
                     .setPositiveButton(R.string.ok, null)
                     .show()
                 return@setOnCheckedChangeListener
@@ -253,11 +273,13 @@ class MainActivity : AppCompatActivity() {
             badge.pill(if (supported) R.string.supported else R.string.unsupported,
                 if (supported) Tone.PRIMARY else Tone.ERROR)
             val state = report.status["state"]
-            reset.isVisible = state == "crash_guard"
+            val btBlocked = state == "crash_guard"
+            val settingsBlocked = report.settingsState == "crash_guard"
+            reset.isVisible = btBlocked || settingsBlocked
             val title = when {
                 !supported -> R.string.unsupported
                 !known -> R.string.awaiting
-                reset.isVisible -> R.string.blocked
+                btBlocked -> R.string.blocked
                 state == "disabled" -> R.string.inactive
                 report.hookReady && state == "installed" -> R.string.running
                 else -> R.string.partial
@@ -271,9 +293,15 @@ class MainActivity : AppCompatActivity() {
                 "config_unavailable" -> R.string.config_unavailable
                 else -> R.string.missing
             }
-            summary.text = if (known) "${getString(title)}\n${getString(R.string.native_hooks)} · ${getString(nativeState)}\n${updated(report)}"
-                else getString(title)
-            companion.text = companionStatus(deviceProperties(report))
+            summary.text = buildString {
+                append(getString(title))
+                if (known) {
+                    append("\n${getString(R.string.native_hooks)} · ${getString(nativeState)}")
+                    append("\n${updated(report)}")
+                }
+                if (settingsBlocked) append("\n${getString(R.string.settings_blocked)}")
+            }
+            updateCompanion(deviceProperties(report))
             master.isEnabled = supported
             listOf(sink, unlock, offload, priority).forEach { panel ->
                 panel.enableTree(supported && master.isChecked)
@@ -523,10 +551,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun companionStatus(props: Map<String, String>) = getString(
-        when {
-            SnapdragonGuard.aptxLosslessR22Active(props) -> R.string.companion_active_r22
-            SnapdragonGuard.aptxAdaptiveCompanionActive(props) -> R.string.companion_active
-            else -> R.string.companion_missing
+        when (SnapdragonGuard.companionState(props)) {
+            CompanionState.ACTIVE_R22 -> R.string.companion_active_r22
+            CompanionState.ACTIVE -> R.string.companion_active
+            CompanionState.NO_METAMODULE -> R.string.companion_no_metamodule
+            CompanionState.MOUNT_FAILED -> R.string.companion_mount_failed
+            CompanionState.PATCH_FAILED -> R.string.companion_patch_failed
+            CompanionState.INACTIVE -> R.string.companion_missing
         },
     )
 
@@ -549,7 +580,7 @@ class MainActivity : AppCompatActivity() {
                 getString(if (compatible) R.string.supported else R.string.unsupported),
                 getString(R.string.diagnostic_model, Build.MODEL, SnapdragonGuard.oneUi(props)),
                 profileSummary(report),
-                report.properties.ifBlank { props.summary() },
+                props.summary(),
             ).joinToString("\n"))
             native.text = buildString {
                 appendLine(companionStatus(props))
@@ -585,6 +616,7 @@ class MainActivity : AppCompatActivity() {
                 appendLine("com.android.bluetooth  PID ${report.pid}")
                 appendLine(updated(report))
                 appendLine("hookReady=${report.hookReady}")
+                appendLine("settingsState=${report.settingsState}")
                 appendLine("snapdragonSupported=${report.snapdragonSupported}")
                 appendLine("nativeStatus=${report.nativeStatus}")
                 appendLine(report.hooks.replace("codec.", "").replace(",", "\n"))

@@ -42,6 +42,7 @@ internal object DiagnosticReportBuilder {
             appendLine("pid=$pid")
             appendLine("snapdragonSupported=$snapdragonSupported")
             appendLine("hookReady=$hookReady")
+            appendLine("settingsState=$settingsState")
             appendLine("hooks=$hooks")
             appendLine("missingHooks=$missingHooks")
             appendLine("supportedCodecTypes=$supportedCodecTypes")

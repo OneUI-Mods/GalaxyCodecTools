@@ -14,7 +14,11 @@ import java.util.Base64
 import kotlin.concurrent.thread
 
 /** 一つのホストの一世代につき一度だけ探索する。永続化するのはクラス名とメンバー名だけ。 */
-internal class DexFeatureCache(private val context: Context, private val feature: String) {
+internal class DexFeatureCache(
+    private val context: Context,
+    private val feature: String,
+    private val onError: () -> Unit = {},
+) {
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var retired = false
     private var worker: Thread? = null
@@ -42,6 +46,7 @@ internal class DexFeatureCache(private val context: Context, private val feature
         restore: (Map<String, String>) -> T?,
         standard: () -> T? = { null },
         scan: (DexKitBridge) -> Map<String, String>,
+        onFinished: (matched: Boolean) -> Unit = {},
         install: (T) -> Unit,
     ) {
         if (retired || worker != null) return
@@ -58,18 +63,18 @@ internal class DexFeatureCache(private val context: Context, private val feature
                 if (restored != null) {
                     context.diagnostic("DexKit", "$feature cache_hit")
                     Log.d(TAG, "DEXKIT_CACHE_HIT feature=$feature")
-                    return@thread deliver(restored, install)
+                    return@thread deliver(restored, install, onFinished)
                 }
                 val direct = standard()
                 if (direct != null) {
                     context.diagnostic("symbols", "$feature standard")
-                    return@thread deliver(direct, install)
+                    return@thread deliver(direct, install, onFinished)
                 }
                 context.diagnostic("symbols", "$feature standard_unmatched", "W")
                 if (cached != null && cached.bindings.isEmpty()) {
                     context.diagnostic("DexKit", "$feature cached_unmatched", "W")
                     Log.d(TAG, "DEXKIT_UNMATCHED feature=$feature cached=true")
-                    return@thread
+                    return@thread deliver(null, install, onFinished)
                 }
                 if (retired) return@thread
 
@@ -88,24 +93,34 @@ internal class DexFeatureCache(private val context: Context, private val feature
                     request.putString(DATA, encode(Entry(names, System.currentTimeMillis())))
                     if (context.exchange(METHOD_WRITE, request) == null) Log.w(TAG, "cache write $feature")
                 }
-                if (result == null) context.diagnostic("DexKit", "$feature no_compatible_symbols", "W")
-                else context.diagnostic("DexKit", "$feature bindings=${names.size}")
-                if (result != null) deliver(result, install)
-                else Log.i(TAG, "DEXKIT_UNMATCHED feature=$feature")
+                if (result == null) {
+                    context.diagnostic("DexKit", "$feature no_compatible_symbols", "W")
+                    Log.i(TAG, "DEXKIT_UNMATCHED feature=$feature")
+                } else {
+                    context.diagnostic("DexKit", "$feature bindings=${names.size}")
+                }
+                deliver(result, install, onFinished)
             }.onFailure {
                 if (!retired) {
                     context.diagnostic("DexKit", "$feature failed=${it.javaClass.name}", "E")
                     hookWarning("DEXKIT_FAILED feature=$feature", it)
+                    main.post { if (!retired) onError() }
                 }
             }
         }
     }
 
-    @Synchronized private fun <T> deliver(result: T, install: (T) -> Unit) {
+    @Synchronized private fun <T : Any> deliver(
+        result: T?, install: (T) -> Unit, onFinished: (Boolean) -> Unit,
+    ) {
         if (!retired) main.post {
-            if (!retired) runCatching { install(result) }.onFailure {
+            if (!retired) runCatching {
+                if (result != null) install(result)
+                if (!retired) onFinished(result != null)
+            }.onFailure {
                 context.diagnostic("install", "$feature failed=${it.javaClass.name}", "E")
                 hookWarning("install $feature", it)
+                if (!retired) onError()
             }
         }
     }

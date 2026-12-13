@@ -21,6 +21,7 @@ internal data class Snapshot(
     val sinkOpusBaseline: Long = -1L,
     val sinkAacBaseline: Long = -1L,
     val missingHooks: String = "",
+    val settingsState: String = "",
 ) {
     fun bundle() = Bundle().apply {
         putString("nativeStatus", DiagnosticText.clean(nativeStatus))
@@ -34,6 +35,7 @@ internal data class Snapshot(
         putString("properties", DiagnosticText.clean(properties))
         putString("hooks", DiagnosticText.clean(hooks))
         putString("missingHooks", DiagnosticText.clean(missingHooks))
+        putString("settingsState", DiagnosticText.clean(settingsState))
         putLong("sinkOpusBaseline", sinkOpusBaseline)
         putLong("sinkAacBaseline", sinkAacBaseline)
         sinkMode?.let { putBoolean("sinkMode", it) }
@@ -50,7 +52,7 @@ internal data class Snapshot(
                 data.getBoolean("hookReady"), data.getBoolean("snapdragonSupported"),
                 data.getInt("pid"), data.getLong("updatedAt"), field("properties"), field("hooks"),
                 data.sinkMode(), data.getLong("sinkOpusBaseline", -1L), data.getLong("sinkAacBaseline", -1L),
-                field("missingHooks"),
+                field("missingHooks"), field("settingsState").take(64),
             )
         }
     }
@@ -120,8 +122,18 @@ internal class ConfigStore(context: Context) {
         }.apply()
     }
 
-    fun reset() = prefs.edit().putLong(RESET_EPOCH, prefs.getLong(RESET_EPOCH, 0L) + 1).apply()
+    fun reset() = synchronized(reports) {
+        prefs.edit().putLong(RESET_EPOCH, prefs.getLong(RESET_EPOCH, 0L) + 1).apply()
+        if (reports.getString("settingsState", "") == "crash_guard") {
+            reports.edit().remove("settingsState").apply()
+        }
+    }
+
     fun snapshot() = Snapshot.from(bundleOfValues(reports.all))
+
+    fun reportSettings(state: String) = synchronized(reports) {
+        reports.edit().putString("settingsState", state).apply()
+    }
 
     fun report(s: Snapshot) {
         reports.edit()
@@ -136,6 +148,7 @@ internal class ConfigStore(context: Context) {
             .putString("hooks", s.hooks)
             .putString("missingHooks", s.missingHooks)
             .apply {
+                if (s.settingsState.isNotEmpty()) putString("settingsState", s.settingsState)
                 if (s.sinkMode == null) remove("sinkMode") else putBoolean("sinkMode", s.sinkMode)
             }
             .putLong("sinkOpusBaseline", s.sinkOpusBaseline)

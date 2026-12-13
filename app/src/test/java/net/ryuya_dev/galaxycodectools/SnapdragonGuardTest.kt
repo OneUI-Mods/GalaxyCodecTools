@@ -6,6 +6,43 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SnapdragonGuardTest {
+    @Test fun companionStateUsesLegacyFlagForActiveHal() {
+        val active = mapOf(SnapdragonGuard.COMPANION to "1")
+        assertEquals(CompanionState.ACTIVE, SnapdragonGuard.companionState(active))
+        val verified = active + (SnapdragonGuard.COMPANION_STATE to "active")
+        assertEquals(CompanionState.ACTIVE, SnapdragonGuard.companionState(verified))
+        assertEquals(CompanionState.ACTIVE_R22,
+            SnapdragonGuard.companionState(verified + (SnapdragonGuard.APTX_R22 to "true")))
+        assertEquals(CompanionState.INACTIVE, SnapdragonGuard.companionState(emptyMap()))
+    }
+
+    @Test fun inactiveCompanionExplainsOnlyKnownFailures() {
+        for ((state, expected) in mapOf(
+            "no_metamodule" to CompanionState.NO_METAMODULE,
+            "mount_failed" to CompanionState.MOUNT_FAILED,
+            "patch_failed" to CompanionState.PATCH_FAILED,
+            "" to CompanionState.INACTIVE,
+            "active" to CompanionState.INACTIVE,
+            "pending_mount" to CompanionState.INACTIVE,
+            "unknown" to CompanionState.INACTIVE,
+        )) {
+            val props = mapOf(SnapdragonGuard.COMPANION to "0", SnapdragonGuard.COMPANION_STATE to state)
+            assertEquals(state, expected, SnapdragonGuard.companionState(props))
+            assertFalse(SnapdragonGuard.canSetAptxAdaptive(true, props))
+        }
+    }
+
+    @Test fun staleReportCannotRestoreOldCompanionFailure() {
+        val key = SnapdragonGuard.COMPANION_STATE
+        val report = "${SnapdragonGuard.COMPANION}=1\n$key=no_metamodule"
+        val current = mapOf(SnapdragonGuard.COMPANION to "", key to "")
+        val props = SnapdragonGuard.deviceProperties(current, report)
+        assertEquals("", props[key])
+        assertEquals(CompanionState.INACTIVE, SnapdragonGuard.companionState(props))
+        val failed = SnapdragonGuard.deviceProperties(current + (key to "patch_failed"), report)
+        assertEquals(CompanionState.PATCH_FAILED, SnapdragonGuard.companionState(failed))
+    }
+
     @Test fun enablingAdaptiveRequiresCompanionButNotR22() {
         assertTrue(SnapdragonGuard.canSetAptxAdaptive(true, mapOf(SnapdragonGuard.COMPANION to "1")))
         assertFalse(SnapdragonGuard.canSetAptxAdaptive(true, emptyMap()))
