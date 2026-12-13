@@ -21,7 +21,11 @@ internal data class InstallResult(
     )
 }
 
-internal data class CompanionStage(val stagedVersionCode: Int, val stagedBootCount: Int) {
+internal data class CompanionStage(
+    val stagedVersionCode: Int,
+    val stagedBootCount: Int,
+    val noMetamoduleWarning: Boolean = false,
+) {
     fun isPendingReboot(currentBootCount: Int, bundledVersionCode: Int) =
         stagedVersionCode >= bundledVersionCode && stagedBootCount == currentBootCount
 }
@@ -30,6 +34,7 @@ internal object CompanionModuleInstaller {
     private const val ASSET = "companion/aptx_adaptive_companion.zip"
     private const val VERSION = "stagedVersionCode"
     private const val BOOT = "stagedBootCount"
+    private const val NO_METAMODULE = "stagedNoMetamoduleWarning"
     private const val ROOT_MARKER = "GCT_ROOT_GRANTED"
 
     private fun preferences(context: Context) =
@@ -38,10 +43,12 @@ internal object CompanionModuleInstaller {
     private fun bootCount(context: Context) =
         Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
 
-    fun isPendingReboot(context: Context): Boolean {
+    fun pendingStage(context: Context): CompanionStage? {
         val prefs = preferences(context)
-        val stage = CompanionStage(prefs.getInt(VERSION, 0), prefs.getInt(BOOT, -1))
-        return stage.isPendingReboot(bootCount(context), BuildConfig.COMPANION_VERSION_CODE)
+        val stage = CompanionStage(
+            prefs.getInt(VERSION, 0), prefs.getInt(BOOT, -1), prefs.getBoolean(NO_METAMODULE, false),
+        )
+        return stage.takeIf { it.isPendingReboot(bootCount(context), BuildConfig.COMPANION_VERSION_CODE) }
     }
 
     fun installBundled(context: Context): InstallResult {
@@ -49,15 +56,16 @@ internal object CompanionModuleInstaller {
         return try {
             zip.parentFile?.mkdirs()
             context.assets.open(ASSET).use { input -> zip.outputStream().use { input.copyTo(it) } }
-            val result = runRoot(installCommand(zip), 150)
+            val result = InstallResult(runRoot(installCommand(zip), 150))
             if (result.success) {
-                // 再起動ボタンを表示する前に、同じ起動中の再導入を防ぐ情報を永続化する。
+                // プロセス終了後も同じ起動中は再起動待ちと注意文を一緒に復元する。
                 preferences(context).edit()
                     .putInt(VERSION, BuildConfig.COMPANION_VERSION_CODE)
                     .putInt(BOOT, bootCount(context))
+                    .putBoolean(NO_METAMODULE, result.noMetamoduleWarning)
                     .commit()
             }
-            InstallResult(result)
+            result
         } catch (e: Exception) {
             InstallResult(RootResult(false, e.toString()))
         } finally {
