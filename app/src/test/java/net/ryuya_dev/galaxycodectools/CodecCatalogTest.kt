@@ -1,0 +1,109 @@
+package net.ryuya_dev.galaxycodectools
+
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class CodecCatalogTest {
+    private val entries = CodecCatalog.entries
+
+    @Test fun completeCatalog() {
+        assertEquals(10, entries.size)
+        fun names(category: Category) = entries.filter { it.category == category }.map { it.name }.toSet()
+        assertEquals(setOf("aptX HD", "LHDC v5", "Opus"), names(Category.UNLOCKABLE))
+        assertEquals(setOf("SBC", "AAC", "aptX", "LDAC", "SSC / SSC UHQ"), names(Category.STOCK_ENHANCEABLE))
+        assertEquals(setOf("aptX Adaptive", "aptX Lossless"), names(Category.UNSUPPORTED))
+    }
+
+    @Test fun requireSupportAndPositivePriority() {
+        val hd = entries.single { it.index == 3 }
+        val evidence = CodecEvidence(setOf(3), mapOf(3 to 4001), setOf(3))
+        assertEquals(CodecState.UNLOCKED_ADSP, CodecCatalog.state(hd, evidence))
+        assertEquals(CodecState.UNLOCKED_SW, CodecCatalog.state(hd, evidence.copy(offloaded = emptySet())))
+        assertEquals(CodecState.DISABLED, CodecCatalog.state(hd, evidence.copy(supported = emptySet())))
+        for (value in listOf(-1, 0)) {
+            assertEquals(CodecState.DISABLED, CodecCatalog.state(hd, evidence.copy(priorities = mapOf(3 to value))))
+        }
+    }
+
+    @Test fun reportedSnapshot() {
+        val evidence = CodecEvidence.from(Snapshot(
+            supportedCodecTypes = "0=SBC,1=AAC,2=aptX,3=aptX HD,4=LDAC,6=Opus,7=LHDCV5,8=SSC",
+            prioritiesSummary = "0=1001,1=2001,2=3001,3=4001,4=5001,6=-1,7=5002,8=8001,9=0",
+            offloadingSummary = "0=1001,2=3001,8=8001,3=4001,4=-1,-,-,-,-",
+            pid = 1, updatedAt = 1L,
+        ))
+        assertEquals(listOf(CodecState.ACTIVE_ADSP, CodecState.ACTIVE_SW, CodecState.ACTIVE_ADSP,
+            CodecState.UNLOCKED_ADSP, CodecState.ACTIVE_SW, CodecState.UNLOCKED_SW, CodecState.DISABLED,
+            CodecState.ACTIVE_ADSP, CodecState.UNSUPPORTED, CodecState.UNSUPPORTED),
+            entries.map { CodecCatalog.state(it, evidence) })
+        assertEquals(CodecState.ACTIVE_ADSP, CodecCatalog.state(entries.single { it.index == 4 },
+            evidence.copy(offloaded = setOf(4))))
+    }
+
+    @Test fun defaultReceiverShowsAacWithoutCountingEarlierOpusHits() {
+        val settings = CodecSettings(a2dpSinkMode = true, unlockOpus = true)
+        val report = Snapshot(
+            sinkMode = settings.sinkEnabled, sinkAacBaseline = 0, sinkOpusBaseline = 2, pid = 1,
+            nativeStatus = "sink_supported=1;sink_decoder=1;sink_aac_hits=1;sink_opus_hits=2",
+        )
+        assertEquals(SinkCodecs(opus = false, aac = true), settings.sinkCodecs)
+        assertEquals(listOf("SBC", "AAC"), CodecCatalog.sinkCodecs(report))
+    }
+
+    @Test fun sinkCieAcceptanceIsSeparateFromInitialization() {
+        val status = "state=installed;is_supported=1;sink_opus_hits=4;sink_supported=1;sink_codec_hits=0"
+        val report = Snapshot(nativeStatus = status, sinkMode = true, sinkOpusBaseline = 3, pid = 1)
+        assertEquals("1", report.status["is_supported"])
+        assertEquals("1", report.status["sink_supported"])
+        assertEquals("0", report.status["sink_codec_hits"])
+        assertEquals(4L, sinkOpusHits(status))
+        assertEquals(listOf("SBC", "Opus"), CodecCatalog.sinkCodecs(report))
+        val previous = report.copy(nativeStatus = status.replace("sink_codec_hits=0", "sink_codec_hits=12"),
+            sinkOpusBaseline = 4)
+        assertEquals("12", previous.status["sink_codec_hits"])
+        assertEquals(listOf("SBC"), CodecCatalog.sinkCodecs(previous))
+        val missing = report.copy(nativeStatus = status.replace("sink_supported=1", "sink_supported=0"))
+        assertEquals(listOf("SBC"), CodecCatalog.sinkCodecs(missing))
+    }
+
+    @Test fun aacRequiresBothHooksAndNewInitializationHits() {
+        val status = "sink_supported=1;sink_decoder=1;sink_aac_hits=3;sink_aac_decoder_hits=0;sink_opus_hits=2"
+        val report = Snapshot(nativeStatus = status, sinkMode = true, sinkAacBaseline = 2,
+            sinkOpusBaseline = 1, pid = 1)
+        assertEquals(listOf("SBC", "AAC", "Opus"), CodecCatalog.sinkCodecs(report))
+        assertEquals(listOf("SBC", "AAC"), CodecCatalog.sinkCodecs(report.copy(sinkOpusBaseline = 2)))
+        for (key in listOf("sink_decoder", "sink_supported")) {
+            for (value in listOf("", "$key=0")) {
+                val partial = report.copy(nativeStatus = status.replace("$key=1", value))
+                assertEquals(false, "AAC" in CodecCatalog.sinkCodecs(partial))
+            }
+        }
+        val requested = status.replace("sink_aac_decoder_hits=0", "sink_aac_decoder_hits=9")
+        for (baseline in listOf(-1L, 3L, 4L)) {
+            val old = report.copy(nativeStatus = requested, sinkAacBaseline = baseline)
+            assertEquals(listOf("SBC", "Opus"), CodecCatalog.sinkCodecs(old))
+        }
+        assertEquals(emptyList<String>(), CodecCatalog.sinkCodecs(report.copy(sinkMode = false)))
+    }
+
+    @Test fun sourceAndSinkHaveIndependentEvidence() {
+        val report = Snapshot(
+            supportedCodecTypes = "0=SBC,1=AAC,2=aptX,3=aptX HD,4=LDAC,6=Opus,7=LHDCV5,8=SSC",
+            prioritiesSummary = "0=1001,1=2001,2=3001,3=4001,4=5001,6=4501,7=5002,8=8001,9=0",
+            offloadingSummary = "0=1001,2=3001,8=8001,3=4001,4=5001,-,-,-,-",
+            nativeStatus = "state=installed;opus_hits=11;sink_opus_hits=4",
+            sinkMode = true, sinkOpusBaseline = 3, pid = 1,
+        )
+        val source = listOf("SBC", "AAC", "aptX", "aptX HD", "LDAC", "LHDC v5", "Opus", "SSC / SSC UHQ")
+        assertEquals(source, CodecCatalog.sourceCodecs(report))
+        assertEquals(listOf("SBC", "Opus"), CodecCatalog.sinkCodecs(report))
+        val stopped = report.copy(sinkMode = false)
+        assertEquals(source, CodecCatalog.sourceCodecs(stopped))
+        assertEquals(emptyList<String>(), CodecCatalog.sinkCodecs(stopped))
+        assertEquals(emptyList<String>(), CodecCatalog.sinkCodecs(report.copy(sinkMode = null)))
+        assertEquals(CodecEvidence.from(report), CodecEvidence.from(stopped))
+        assertEquals(listOf("SBC"), CodecCatalog.sinkCodecs(report.copy(sinkOpusBaseline = 4)))
+        assertEquals(listOf("SBC"), CodecCatalog.sinkCodecs(report.copy(sinkOpusBaseline = -1)))
+        assertEquals(listOf("SBC"), CodecCatalog.sinkCodecs(report.copy(nativeStatus = "opus_hits=99")))
+    }
+}

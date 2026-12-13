@@ -1,0 +1,81 @@
+package net.ryuya_dev.galaxycodectools
+
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.content.Context
+import android.database.Cursor
+import android.net.Uri
+import android.os.Binder
+import android.os.Bundle
+import android.os.Process
+
+// 設定の保存と Bluetooth プロセスへの受け渡しに同じキーを使う。
+internal const val SINK_OPUS_KEY = "unlockSinkOpus"
+internal const val SINK_AAC_KEY = "unlockSinkAac"
+
+class ConfigProvider : ContentProvider() {
+    private val store by lazy { ConfigStore(requireNotNull(context)) }
+
+    private val dexCache by lazy {
+        requireNotNull(context).createDeviceProtectedStorageContext()
+            .getSharedPreferences("dexkit_feature_cache", Context.MODE_PRIVATE)
+    }
+
+    override fun onCreate() = true
+
+    override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
+        val uid = Binder.getCallingUid()
+        if (method == DexFeatureCache.METHOD_READ || method == DexFeatureCache.METHOD_WRITE) {
+            val feature = when {
+                uid == Process.myUid() -> null
+                uid == Process.BLUETOOTH_UID && callingPackage == "com.android.bluetooth" -> DexFeatureCache.BLUETOOTH
+                uid == Process.SYSTEM_UID && callingPackage == "com.android.settings" -> DexFeatureCache.SETTINGS
+                else -> throw SecurityException("UID $uid")
+            }
+            val key = extras?.getString(DexFeatureCache.KEY) ?: return null
+            if (feature != null && !key.startsWith("$feature|")) throw SecurityException("UID $uid")
+            // 更新中に旧モジュールの解析結果が新世代を追い出さないようにする。
+            if (key.split('|', limit = 4).getOrNull(2) != BuildConfig.VERSION_CODE.toString()) return null
+            if (method == DexFeatureCache.METHOD_READ) return Bundle().apply {
+                putString(DexFeatureCache.DATA, dexCache.getString(key, null))
+            }
+            val raw = extras.getString(DexFeatureCache.DATA) ?: return null
+            val entry = DexFeatureCache.decode(raw) ?: return null
+            return if (writeCache(key, entry)) Bundle.EMPTY else null
+        }
+        if (uid != Process.myUid() && uid != Process.BLUETOOTH_UID &&
+            !(uid == Process.SYSTEM_UID && (method == "read" || method == "report"))) {
+            throw SecurityException("UID $uid")
+        }
+        return when (method) {
+            "read" -> store.read()
+            "report" -> {
+                store.report(Snapshot.from(extras ?: return null))
+                Bundle.EMPTY
+            }
+            else -> null
+        }
+    }
+
+    @Synchronized private fun writeCache(key: String, entry: DexFeatureCache.Entry): Boolean {
+        val ages = dexCache.all.mapValues { (_, value) ->
+            (value as? String)?.substringBefore('|')?.toLongOrNull() ?: 0L
+        }
+        val editor = dexCache.edit()
+        DexFeatureCache.selectEvictionKeys(ages, key).forEach { editor.remove(it) }
+        val encoded = DexFeatureCache.encode(entry.copy(updatedAt = System.currentTimeMillis()))
+        return editor.putString(key, encoded).commit()
+    }
+
+    override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
+                       selectionArgs: Array<out String>?, sortOrder: String?): Cursor? = null
+    override fun getType(uri: Uri): String? = null
+    override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+    override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?) = 0
+    override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?) = 0
+
+    companion object {
+        internal val URI: Uri = Uri.parse("content://net.ryuya_dev.galaxycodectools.config")
+        internal val REFRESH: Uri = URI.buildUpon().appendPath("refresh").build()
+    }
+}

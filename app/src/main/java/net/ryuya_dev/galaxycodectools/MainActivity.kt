@@ -1,0 +1,524 @@
+package net.ryuya_dev.galaxycodectools
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.content.SharedPreferences
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Bundle
+import android.provider.Settings
+import android.text.InputFilter
+import android.text.InputType
+import android.text.format.DateFormat
+import android.view.Gravity
+import android.view.View
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.LinearLayout.LayoutParams
+import android.widget.RadioGroup
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.graphics.ColorUtils
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat.Type
+import androidx.core.view.isVisible
+import androidx.core.widget.doAfterTextChanged
+import com.google.android.material.R as M
+import com.google.android.material.bottomnavigation.BottomNavigationView
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.card.MaterialCardView
+import com.google.android.material.chip.Chip
+import com.google.android.material.chip.ChipGroup
+import com.google.android.material.color.MaterialColors
+import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.radiobutton.MaterialRadioButton
+import com.google.android.material.snackbar.Snackbar
+import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
+import java.util.Date
+
+class MainActivity : AppCompatActivity() {
+    private val store by lazy { ConfigStore(this) }
+    private lateinit var settings: CodecSettings
+    private lateinit var navigation: BottomNavigationView
+    private lateinit var content: LinearLayout
+    private lateinit var scroll: ScrollView
+    private var filter: Category? = null
+    private var update: (Snapshot) -> Unit = {}
+    private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "updatedAt") update(store.snapshot())
+    }
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        settings = settingsFrom(store.read())
+        filter = Category.entries.find { it.name == state?.getString("filter") }
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val root = column()
+        val surface = color(M.attr.colorSurface)
+        root.setBackgroundColor(surface)
+        val frame = FrameLayout(this)
+        scroll = ScrollView(this).apply {
+            isSaveEnabled = false
+            isVerticalScrollBarEnabled = false
+        }
+        content = column().apply { setPadding(dp(16), dp(16), dp(16), dp(28)) }
+        scroll.addView(content, -1, -2)
+        frame.addView(scroll, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER_HORIZONTAL))
+        frame.addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
+            val width = (right - left).coerceAtMost(dp(704))
+            if (width > 0 && scroll.layoutParams.width != width) {
+                scroll.layoutParams = scroll.layoutParams.apply { this.width = width }
+            }
+        }
+        root.addView(frame, LayoutParams(-1, 0, 1f))
+        navigation = BottomNavigationView(this).apply {
+            inflateMenu(R.menu.navigation)
+            isSaveEnabled = false
+            setOnItemSelectedListener { item ->
+                show(item.itemId)
+                true
+            }
+            setOnItemReselectedListener { scroll.smoothScrollTo(0, 0) }
+        }
+        root.addView(navigation, -1, -2)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            val safe = insets.getInsets(Type.systemBars() or Type.displayCutout() or Type.ime())
+            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            androidx.core.view.WindowInsetsCompat.CONSUMED
+        }
+        setContentView(root)
+        WindowCompat.getInsetsController(window, root).apply {
+            val light = ColorUtils.calculateLuminance(surface) > 0.5
+            isAppearanceLightStatusBars = light
+            isAppearanceLightNavigationBars = light
+        }
+        val tab = state?.getInt("tab") ?: R.id.nav_settings
+        if (tab == navigation.selectedItemId) show(tab) else navigation.selectedItemId = tab
+        if (state != null) scroll.post { scroll.scrollTo(0, state.getInt("scroll")) }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        store.reports.registerOnSharedPreferenceChangeListener(listener)
+        update(store.snapshot())
+    }
+
+    override fun onStop() {
+        scroll.removeCallbacks(reminder)
+        store.reports.unregisterOnSharedPreferenceChangeListener(listener)
+        super.onStop()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putInt("tab", navigation.selectedItemId)
+        outState.putInt("scroll", scroll.scrollY)
+        outState.putString("filter", filter?.name)
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun show(tab: Int) {
+        WindowCompat.getInsetsController(window, scroll).hide(Type.ime())
+        content.removeAllViews()
+        val heading = when (tab) {
+            R.id.nav_catalog -> R.string.catalog
+            R.id.nav_diagnostics -> R.string.diagnostics
+            else -> R.string.app_name
+        }
+        content.label(getString(heading), M.style.TextAppearance_Material3_HeadlineMedium, M.attr.colorOnSurface)
+            .apply {
+                isAccessibilityHeading = true
+                setPadding(dp(4), dp(8), 0, dp(18))
+            }
+        when (tab) {
+            R.id.nav_catalog -> catalog()
+            R.id.nav_diagnostics -> diagnostics()
+            else -> preferences()
+        }
+        update(store.snapshot())
+        scroll.scrollTo(0, 0)
+    }
+
+    private fun preferences() {
+        val status = card(R.string.status_title)
+        val badge = status.label("")
+        val summary = status.label("")
+        val reset = status.button(R.string.reset) {
+            store.reset()
+            message(R.string.restart)
+        }
+        status.label(getString(R.string.restart))
+        status.button(R.string.open_bt) { open(Settings.ACTION_BLUETOOTH_SETTINGS) }
+        status.button(R.string.open_dev) { open(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS) }
+
+        val master = card().toggle(getString(R.string.master), R.string.master_hint, settings.masterEnabled) {
+            save(settings.copy(masterEnabled = it))
+        }
+        val sink = card(R.string.sink_title)
+        val sinkMode = sink.toggle(getString(R.string.sink_mode), R.string.sink_mode_hint, settings.a2dpSinkMode) {
+            save(settings.copy(a2dpSinkMode = it))
+        }
+        val sinkAac = sink.toggle(getString(R.string.sink_aac), R.string.sink_aac_hint, settings.unlockSinkAac) {
+            save(settings.copy(unlockSinkAac = it))
+        }
+        val sinkOpus = sink.toggle(getString(R.string.sink_opus), R.string.sink_opus_hint, settings.unlockSinkOpus) {
+            save(settings.copy(unlockSinkOpus = it))
+        }
+        sink.label(getString(R.string.sink_avdtp_hint))
+        val unlock = card(R.string.unlock)
+        val hd = unlock.toggle("aptX HD", R.string.unlock_hd, settings.unlockAptxHd) {
+            save(settings.copy(unlockAptxHd = it))
+        }
+        unlock.toggle("LHDC v5", R.string.unlock_lhdc, settings.unlockLhdcv5) {
+            save(settings.copy(unlockLhdcv5 = it))
+        }
+        unlock.toggle("Opus (A2DP)", R.string.unlock_opus, settings.unlockOpus) {
+            save(settings.copy(unlockOpus = it))
+        }
+        val offload = card(R.string.offload)
+        offload.label(getString(R.string.offload_hint))
+        val hdOffload = offload.toggle("aptX HD", R.string.offload_hd, settings.offloadAptxHd) {
+            save(settings.copy(offloadAptxHd = it))
+        }
+        offload.toggle("AAC", R.string.offload_aac, settings.offloadAac) {
+            save(settings.copy(offloadAac = it))
+        }
+        offload.toggle("LDAC", R.string.offload_ldac, settings.offloadLdac) {
+            save(settings.copy(offloadLdac = it))
+        }
+        val priority = priorityCard()
+        val info = card(R.string.appearance)
+        val dynamic = isMaterialYouSupported()
+        info.toggle(getString(R.string.dynamic_ui),
+            if (dynamic) R.string.material_you_summary else R.string.material_you_unavailable,
+            dynamic && isMaterialYouEnabled(this)) {
+            setMaterialYouEnabled(this, it)
+            recreate()
+        }.isEnabled = dynamic
+        info.button(R.string.license_documents_title) { startActivity(Intent(this, LicensesActivity::class.java)) }
+        info.label(getString(R.string.version, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE))
+        val local = SnapdragonGuard.supported(SnapdragonGuard.properties())
+        update = { report ->
+            val known = report.updatedAt > 0
+            val supported = if (known) report.snapdragonSupported else local
+            badge.pill(if (supported) R.string.supported else R.string.unsupported,
+                if (supported) Tone.PRIMARY else Tone.ERROR)
+            val state = report.status["state"]
+            reset.isVisible = state == "crash_guard"
+            val title = when {
+                !supported -> R.string.unsupported
+                !known -> R.string.awaiting
+                reset.isVisible -> R.string.blocked
+                state == "disabled" -> R.string.inactive
+                report.hookReady && state == "installed" -> R.string.running
+                else -> R.string.partial
+            }
+            val nativeState = when (state) {
+                "installed" -> R.string.installed
+                "partial" -> R.string.partial
+                "waiting_api", "waiting_library" -> R.string.unknown
+                "signature_not_found" -> R.string.signature_missing
+                "hook_failed", "startup_error", "jni_error" -> R.string.hook_failed
+                "config_unavailable" -> R.string.config_unavailable
+                else -> R.string.missing
+            }
+            summary.text = if (known) "${getString(title)}\n${getString(R.string.native_hooks)} · ${getString(nativeState)}\n${updated(report)}"
+                else getString(title)
+            master.isEnabled = supported
+            listOf(sink, unlock, offload, priority).forEach { panel ->
+                panel.enableTree(supported && master.isChecked)
+            }
+            val sinkEnabled = supported && master.isChecked && sinkMode.isChecked
+            sinkAac.isEnabled = sinkEnabled
+            sinkOpus.isEnabled = sinkEnabled
+            hdOffload.isEnabled = supported && master.isChecked && hd.isChecked
+        }
+    }
+
+    private fun View.enableTree(enabled: Boolean) {
+        isEnabled = enabled
+        if (this is android.view.ViewGroup) for (i in 0 until childCount) getChildAt(i).enableTree(enabled)
+    }
+
+    private fun priorityCard(): LinearLayout {
+        val panel = card(R.string.preset)
+        val group = RadioGroup(this)
+        panel.addView(group, -1, -2)
+        val custom = column()
+        val options = listOf(R.string.stock_order, R.string.universal, R.string.custom)
+        PriorityPreset.entries.forEach { preset ->
+            group.addView(MaterialRadioButton(this).apply {
+                id = View.generateViewId()
+                setText(options[preset.ordinal])
+                minHeight = dp(52)
+                isChecked = preset == settings.preset
+                setOnClickListener {
+                    custom.isVisible = preset == PriorityPreset.CUSTOM
+                    save(settings.copy(preset = preset))
+                }
+            }, -1, -2)
+        }
+        panel.addView(custom, -1, -2)
+        custom.isVisible = settings.preset == PriorityPreset.CUSTOM
+        custom.label(getString(R.string.custom_hint))
+        for (entry in CodecCatalog.entries) {
+            val index = entry.index ?: continue
+            val field = TextInputLayout(this)
+            field.hint = entry.name.substringBefore(" /")
+            val input = TextInputEditText(field.context).apply {
+                inputType = InputType.TYPE_CLASS_NUMBER
+                filters = arrayOf(InputFilter.LengthFilter(6))
+                setSingleLine()
+                setText(settings.custom.getValue(index).toString())
+                doAfterTextChanged { value ->
+                    val priority = value.toString().toIntOrNull() ?: return@doAfterTextChanged
+                    val next = settings.custom + (index to CodecPolicy.clamp(priority))
+                    save(settings.copy(custom = next), showMessage = false)
+                }
+                setOnFocusChangeListener { _, focused ->
+                    if (!focused) setText(settings.custom.getValue(index).toString())
+                }
+            }
+            field.addView(input, -1, -2)
+            custom.addView(field, LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        }
+        return panel
+    }
+
+    private fun requestRefresh() = runCatching {
+        contentResolver.notifyChange(ConfigProvider.REFRESH, null, 0)
+    }.onFailure { message(R.string.refresh_failed) }
+
+    private fun save(next: CodecSettings, showMessage: Boolean = true) {
+        if (next == settings) return
+        val sinkChanged = settings.a2dpSinkMode != next.a2dpSinkMode ||
+            settings.sinkCodecs != next.sinkCodecs
+        settings = next
+        store.save(next)
+        scroll.removeCallbacks(reminder)
+        if (showMessage) update(store.snapshot())
+        if (requestRefresh().isFailure) return
+        if (showMessage) {
+            message(if (sinkChanged) R.string.sink_saved else R.string.restart)
+        } else {
+            scroll.postDelayed(reminder, 750)
+        }
+    }
+
+    private val reminder = Runnable { message(R.string.restart) }
+
+    private fun profileSummary(report: Snapshot): String {
+        val source = CodecCatalog.sourceCodecs(report).joinToString(", ").ifBlank { getString(R.string.unknown) }
+        val sink = when (report.sinkMode) {
+            true -> CodecCatalog.sinkCodecs(report).joinToString(" / ")
+            false -> getString(R.string.disabled)
+            null -> getString(R.string.unknown)
+        }
+        return getString(R.string.profile_summary, source, sink)
+    }
+
+    private fun catalog() {
+        val profiles = card(R.string.profiles).label("")
+        val chips = ChipGroup(this).apply {
+            isSingleSelection = true
+            isSelectionRequired = true
+        }
+        content.addView(chips, -1, -2)
+        content.label(getString(R.string.counts), M.style.TextAppearance_Material3_TitleSmall, androidx.appcompat.R.attr.colorPrimary)
+        val note = content.label("")
+        val panels = CodecCatalog.entries.associateWith { entry ->
+            val panel = card()
+            panel.label(entry.name, M.style.TextAppearance_Material3_TitleLarge, M.attr.colorOnSurface)
+            val badge = panel.label("")
+            panel.label(entry.specs, M.style.TextAppearance_Material3_BodyMedium, androidx.appcompat.R.attr.colorPrimary)
+            panel.section(R.string.stock_label, entry.stock)
+            panel.section(if (entry.index == null) R.string.reason else R.string.change_label, entry.change)
+            (panel.parent as View) to badge
+        }
+        val filters = listOf(null to R.string.all, Category.UNLOCKABLE to R.string.unlockable,
+            Category.STOCK_ENHANCEABLE to R.string.standard, Category.UNSUPPORTED to R.string.excluded)
+        for ((category, title) in filters) {
+            chips.addView(Chip(this).apply {
+                id = View.generateViewId()
+                setText(title)
+                isCheckable = true
+                isChecked = category == filter
+                setOnClickListener {
+                    filter = category
+                    update(store.snapshot())
+                }
+            })
+        }
+        update = { report ->
+            profiles.text = profileSummary(report)
+            val data = CodecEvidence.from(report)
+            val waiting = report.prioritiesSummary.isBlank() || report.supportedCodecTypes.isBlank()
+            note.text = getString(if (waiting) R.string.no_data else R.string.evidence)
+            for ((entry, views) in panels) {
+                val (card, badge) = views
+                card.isVisible = filter == null || entry.category == filter
+                if (waiting && entry.index != null) badge.pill(R.string.unknown, Tone.NEUTRAL)
+                else when (CodecCatalog.state(entry, data)) {
+                    CodecState.ACTIVE_ADSP -> badge.pill(R.string.active_adsp, Tone.PRIMARY)
+                    CodecState.ACTIVE_SW -> badge.pill(R.string.active_sw, Tone.SECONDARY)
+                    CodecState.UNLOCKED_ADSP -> badge.pill(R.string.unlocked_adsp, Tone.PRIMARY)
+                    CodecState.UNLOCKED_SW -> badge.pill(R.string.unlocked_sw, Tone.SECONDARY)
+                    CodecState.UNSUPPORTED -> badge.pill(R.string.excluded, Tone.ERROR)
+                    CodecState.DISABLED -> badge.pill(R.string.disabled, Tone.NEUTRAL)
+                }
+            }
+        }
+    }
+
+    private fun diagnostics() {
+        val hardware = card(R.string.hardware).reportText()
+        val native = card(R.string.native_hooks).reportText()
+        val host = card(R.string.snapshot).reportText()
+        content.button(R.string.copy) {
+            val text = listOf("Galaxy Codec Tools ${BuildConfig.VERSION_NAME}", hardware.text, native.text, host.text)
+                .joinToString("\n\n")
+            getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText(title, text))
+            message(R.string.catalog_copied)
+        }
+        content.button(R.string.refresh) {
+            requestRefresh()
+            update(store.snapshot())
+        }
+        update = { report ->
+            val data = report.status
+            val props = SnapdragonGuard.properties()
+            val compatible = if (report.updatedAt > 0) report.snapdragonSupported else SnapdragonGuard.supported(props)
+            hardware.text = listOf(
+                getString(if (compatible) R.string.supported else R.string.unsupported),
+                profileSummary(report),
+                report.properties.ifBlank { props.summary() },
+            ).joinToString("\n")
+            native.text = buildString {
+                appendLine("libbluetooth_jni.so")
+                appendLine("Build ID  ${data["build_id"].orEmpty().ifBlank { "—" }}")
+                appendLine("state  ${data["state"] ?: "—"}")
+                for ((key, name) in listOf("is_supported" to "isSupportedCodecSs",
+                    "create_codec" to "createCodec", "update_hal" to "updateHalCodecInfo",
+                    "sink_supported" to "A2DP_IsSinkCodecSupported",
+                    "sink_decoder" to "A2DP_GetDecoderInterface")) {
+                    val label = if (data[key] == "1") R.string.installed else R.string.missing
+                    appendLine("$name  ${getString(label)}")
+                }
+                appendLine("\n${getString(R.string.hits)}")
+                appendLine("aptX HD  ${data["aptx_hd_hits"] ?: "—"}   LHDC v5  ${data["lhdcv5_hits"] ?: "—"}")
+                appendLine("Opus  ${data["opus_hits"] ?: "—"}")
+                appendLine(getString(R.string.sink_aac_hits, data["sink_aac_hits"] ?: "—"))
+                appendLine(getString(R.string.sink_aac_decoder_hits, data["sink_aac_decoder_hits"] ?: "—"))
+                appendLine(getString(R.string.sink_opus_hits, data["sink_opus_hits"] ?: "—"))
+                appendLine(getString(R.string.sink_codec_hits, data["sink_codec_hits"] ?: "—"))
+                append("Opus priority  ${data["priority_hits"] ?: "—"}   HAL  ${data["hal_hits"] ?: "—"}")
+            }
+            host.text = buildString {
+                appendLine("com.android.bluetooth  PID ${report.pid}")
+                appendLine(updated(report))
+                appendLine("hookReady=${report.hookReady}")
+                appendLine("snapdragonSupported=${report.snapdragonSupported}")
+                appendLine("nativeStatus=${report.nativeStatus}")
+                appendLine(report.hooks.replace("codec.", "").replace(",", "\n"))
+                appendLine("\nsinkMode=${report.sinkMode}")
+                appendLine("sinkAacBaseline=${report.sinkAacBaseline}")
+                appendLine("sinkOpusBaseline=${report.sinkOpusBaseline}")
+                appendLine("\nsupportedCodecTypes\n${report.supportedCodecTypes}")
+                appendLine("\ncodecConfigPriorities\n${report.prioritiesSummary}")
+                append("\ncodecConfigOffloading\n${report.offloadingSummary}")
+            }
+        }
+    }
+
+    private fun updated(report: Snapshot) = if (report.updatedAt <= 0) getString(R.string.awaiting)
+        else getString(R.string.updated, DateFormat.format("yyyy-MM-dd HH:mm:ss", Date(report.updatedAt)))
+
+    private fun open(action: String) {
+        runCatching { startActivity(Intent(action)) }.onFailure { message(R.string.unavailable) }
+    }
+
+    private fun message(res: Int) {
+        Snackbar.make(content, res, Snackbar.LENGTH_SHORT).setAnchorView(navigation).show()
+    }
+
+    private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
+    private fun color(attr: Int) = MaterialColors.getColor(this, attr, "GalaxyCodecTools")
+    private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+    private fun card(title: Int = 0): LinearLayout {
+        val card = MaterialCardView(this).apply {
+            radius = dp(22).toFloat()
+            strokeWidth = 0
+            cardElevation = 0f
+            setCardBackgroundColor(color(M.attr.colorSurfaceContainerLow))
+        }
+        content.addView(card, LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        return column().also {
+            card.addView(it, -1, -2)
+            it.setPadding(dp(18), dp(14), dp(18), dp(14))
+            if (title != 0) it.label(getString(title), M.style.TextAppearance_Material3_TitleMedium,
+                androidx.appcompat.R.attr.colorPrimary).isAccessibilityHeading = true
+        }
+    }
+
+    private fun LinearLayout.label(
+        value: String, style: Int = M.style.TextAppearance_Material3_BodyMedium,
+        attr: Int = M.attr.colorOnSurfaceVariant,
+    ) = TextView(context).also {
+        it.setTextAppearance(style)
+        it.setTextColor(color(attr))
+        it.text = value
+        it.setPadding(0, dp(5), 0, dp(5))
+        addView(it, -2, -2)
+    }
+
+    private fun LinearLayout.section(heading: Int, description: Int) {
+        label(getString(heading), M.style.TextAppearance_Material3_LabelLarge, M.attr.colorOnSurface)
+        label(getString(description))
+    }
+
+    private fun LinearLayout.reportText() = label("").apply {
+        typeface = Typeface.MONOSPACE
+        setTextIsSelectable(true)
+        textSize = 13f
+    }
+
+    private fun LinearLayout.button(title: Int, action: () -> Unit) =
+        MaterialButton(context, null, M.attr.materialButtonOutlinedStyle).also {
+            it.setText(title)
+            it.setOnClickListener { action() }
+            addView(it, -1, -2)
+        }
+
+    private fun LinearLayout.toggle(title: String, hint: Int, checked: Boolean, change: (Boolean) -> Unit) =
+        MaterialSwitch(context).also {
+            it.text = title
+            it.isChecked = checked
+            it.minHeight = dp(48)
+            it.setTextAppearance(M.style.TextAppearance_Material3_TitleMedium)
+            it.setOnCheckedChangeListener { _, on -> change(on) }
+            addView(it, -1, -2)
+            label(getString(hint)).setPadding(0, 0, 0, dp(10))
+        }
+
+    private enum class Tone(val background: Int, val foreground: Int) {
+        PRIMARY(M.attr.colorPrimaryContainer, M.attr.colorOnPrimaryContainer),
+        SECONDARY(M.attr.colorTertiaryContainer, M.attr.colorOnTertiaryContainer),
+        ERROR(M.attr.colorErrorContainer, M.attr.colorOnErrorContainer),
+        NEUTRAL(M.attr.colorSurfaceContainerHighest, M.attr.colorOnSurfaceVariant),
+    }
+
+    private fun TextView.pill(title: Int, tone: Tone) {
+        setTextAppearance(M.style.TextAppearance_Material3_LabelLarge)
+        setText(title)
+        background = GradientDrawable().apply {
+            cornerRadius = dp(20).toFloat()
+            setColor(color(tone.background))
+        }
+        setTextColor(color(tone.foreground))
+        setPadding(dp(12), dp(5), dp(12), dp(5))
+    }
+}

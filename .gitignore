@@ -1,0 +1,12 @@
+.gradle/
+.kotlin/
+local.properties
+**/build/
+**/.cxx/
+artifacts/
+.signing/
+*.jks
+*.keystore
+*.p12
+*.pfx
+.DS_Store

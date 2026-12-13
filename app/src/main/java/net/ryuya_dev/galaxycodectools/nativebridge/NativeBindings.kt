@@ -1,0 +1,19 @@
+package net.ryuya_dev.galaxycodectools.nativebridge
+
+/** ホット更新をまたいで独立したローダーに一度だけ読み込む。 */
+object NativeBindings {
+    @JvmStatic fun load() = System.loadLibrary("galaxycodectools")
+
+    @JvmStatic external fun configure(
+        masterEnabled: Boolean,
+        unlockAptxHd: Boolean,
+        unlockLhdcv5: Boolean,
+        unlockOpus: Boolean,
+        offloadAptxHd: Boolean,
+        opusPriority: Int,
+    )
+
+    @JvmStatic external fun configureSink(enableSinkOpus: Boolean, enableSinkAac: Boolean)
+
+    @JvmStatic external fun nativeStatus(): String
+}

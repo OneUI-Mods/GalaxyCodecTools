@@ -1,0 +1,72 @@
+package net.ryuya_dev.galaxycodectools
+
+internal data class CodecOption(
+    val codecId: Long,
+    val name: String,
+    val selectable: Boolean,
+    val active: Boolean,
+)
+
+internal data class CodecDialogPlan(
+    val entries: List<String>,
+    val entryValues: List<String>,
+    val enabled: List<Boolean>,
+    val activeValue: String?,
+    val summary: String?,
+)
+
+internal object SettingsCodecListPolicy {
+    private const val CODEC_ID_SBC = 0L
+    private const val CODEC_ID_AAC = 2L
+    private const val CODEC_ID_APTX = 16797695L
+    private const val CODEC_ID_APTX_HD = 604035071L
+    private const val CODEC_ID_SONY_LDAC = 2852204031L
+    private const val CODEC_ID_LDAC = -1442763265L
+    private const val CODEC_ID_LHDCV5 = 327307049727L
+    private const val CODEC_ID_OPUS = 16834815L
+
+    private fun rank(option: CodecOption) = when (option.codecId) {
+        CODEC_ID_SBC -> 0
+        CODEC_ID_AAC -> 1
+        CODEC_ID_APTX -> 2
+        CODEC_ID_APTX_HD -> 3
+        CODEC_ID_SONY_LDAC, CODEC_ID_LDAC -> 4
+        CODEC_ID_LHDCV5 -> 5
+        CODEC_ID_OPUS -> 6
+        else -> {
+            val name = option.name.uppercase()
+            if ("SSC" in name || "SCALABLE" in name || "SEAMLESS" in name) 7 else 8
+        }
+    }
+
+    fun buildPlan(
+        localCodecs: List<Pair<Long, String>>,
+        selectableCodecIds: Set<Long>,
+        activeCodec: Pair<Long, String>?,
+        hdAudioEnabled: Boolean,
+        deviceConnected: Boolean,
+        unsupportedSuffix: String,
+    ): CodecDialogPlan {
+        // 端末側の一覧を基準にし、受信側の能力は選択可否にだけ反映する。
+        val options = localCodecs.distinctBy { it.first }.map { (id, name) ->
+            CodecOption(
+                codecId = id,
+                name = name,
+                selectable = deviceConnected && id in selectableCodecIds && (hdAudioEnabled || id == CODEC_ID_SBC),
+                active = deviceConnected && id == activeCodec?.first,
+            )
+        }.sortedWith(compareBy(::rank, CodecOption::codecId))
+        val active = options.firstOrNull { it.active }
+        return CodecDialogPlan(
+            entries = options.map {
+                if (deviceConnected && !it.selectable && unsupportedSuffix.isNotEmpty()) {
+                    "${it.name} $unsupportedSuffix"
+                } else it.name
+            },
+            entryValues = options.map { it.codecId.toString() },
+            enabled = options.map { it.selectable },
+            activeValue = active?.codecId?.toString(),
+            summary = if (active != null) activeCodec?.second else null,
+        )
+    }
+}

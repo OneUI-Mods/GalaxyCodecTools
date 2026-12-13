@@ -1,0 +1,137 @@
+package net.ryuya_dev.galaxycodectools
+
+import android.bluetooth.BluetoothCodecConfig
+import android.bluetooth.BluetoothCodecStatus
+import android.bluetooth.BluetoothDevice
+import org.luckypray.dexkit.DexKitBridge
+import java.lang.reflect.Field
+import java.lang.reflect.Method
+import java.lang.reflect.Modifier
+
+private const val CONFIG = "A2dpCodecConfig"
+private const val SERVICE = "A2dpService"
+private const val EVENT_TYPE = "com.android.bluetooth.a2dp.A2dpStackEvent"
+
+internal enum class A2dpTarget(
+    val owner: String, val methodName: String, val result: Class<*>, vararg val args: Class<*>,
+) {
+    PRIORITIES(CONFIG, "assignCodecConfigPriorities", Array<BluetoothCodecConfig>::class.java),
+    OFFLOAD(CONFIG, "assignOffloadCodecConfigPriorities", Array<BluetoothCodecConfig>::class.java),
+    EVENT("A2dpServiceHelper", "processCodecConfigEvent", Void.TYPE),
+    AUTO_OFF("A2dpSinkServiceHelper", "sendIntentSinkServiceOff", Void.TYPE),
+    SUPPORTED(SERVICE, "isOffloadSupportedCodec", java.lang.Boolean.TYPE, Integer.TYPE),
+    NEXT(SERVICE, "isOffloadSupportedNextCodec", java.lang.Boolean.TYPE, BluetoothDevice::class.java, Integer.TYPE),
+    HQ(SERVICE, "checkHqCodecState", java.lang.Boolean.TYPE, BluetoothDevice::class.java),
+    ACTIVE(SERVICE, "getActiveDevice", BluetoothDevice::class.java),
+    STATUS(SERVICE, "getCodecStatus", BluetoothCodecStatus::class.java, BluetoothDevice::class.java),
+    ENABLED(SERVICE, "getCodecEnabled", Integer.TYPE, BluetoothDevice::class.java, Integer.TYPE);
+
+    val id get() = "codec.$owner.$methodName"
+    val className get() = "com.android.bluetooth." + (if (this == AUTO_OFF) "a2dpsink." else "a2dp.") + owner
+
+    fun matches(method: Method): Boolean {
+        if (Modifier.isStatic(method.modifiers) || Modifier.isAbstract(method.modifiers) ||
+            method.returnType != result) return false
+        if (this != EVENT) return method.parameterTypes.contentEquals(args)
+        val event = method.parameterTypes.singleOrNull() ?: return false
+        return event.declaredFields.any { it.type == BluetoothCodecStatus::class.java && !Modifier.isStatic(it.modifiers) }
+    }
+}
+
+internal class A2dpBinding(val method: Method, val status: Field? = null, val value: Field? = null)
+
+/** 起動中に直接登録できたフックを維持し、残りだけを一つのブリッジで解決する。 */
+internal class A2dpSymbols(private val loader: ClassLoader) {
+    private fun bind(
+        target: A2dpTarget, method: Method, names: Map<String, String>, dex: DexKitBridge? = null,
+    ): A2dpBinding {
+        require(target.matches(method))
+        method.isAccessible = true
+        if (target != A2dpTarget.EVENT) return A2dpBinding(method)
+        val event = method.parameterTypes.single()
+        fun field(name: String, type: Class<*>): Field {
+            val fields = event.declaredFields.filter { it.type == type && !Modifier.isStatic(it.modifiers) }
+            val selected = fields.firstOrNull { it.name == (names[name] ?: name) } ?: run {
+                val reads = requireNotNull(dex).getMethodData(method)?.usingFields.orEmpty()
+                fields.singleOrNull() ?: fields.single { candidate ->
+                    reads.any { it.field.declaredClassName == event.name && it.field.name == candidate.name }
+                }
+            }
+            return selected.apply { isAccessible = true }
+        }
+        return A2dpBinding(method, field("codecStatus", BluetoothCodecStatus::class.java), field("valueInt", Integer.TYPE))
+    }
+
+    fun lookup(target: A2dpTarget, names: Map<String, String> = emptyMap()): A2dpBinding? = runCatching {
+        val host = loader.loadClass(names[target.id + ".owner"] ?: target.className)
+        val name = names[target.id] ?: target.methodName
+        val method = if (target == A2dpTarget.EVENT) {
+            host.getDeclaredMethod(name, loader.loadClass(names[EVENT_TYPE] ?: EVENT_TYPE))
+        } else {
+            try {
+                host.getDeclaredMethod(name, *target.args)
+            } catch (_: NoSuchMethodException) {
+                host.getMethod(name, *target.args)
+            }
+        }
+        bind(target, method, names)
+    }.getOrNull()
+
+    fun restore(missing: Set<A2dpTarget>, names: Map<String, String>): Map<A2dpTarget, A2dpBinding>? {
+        val resolved = mutableMapOf<A2dpTarget, A2dpBinding>()
+        for (target in missing) {
+            if (target.id !in names) continue
+            resolved[target] = lookup(target, names) ?: return null
+        }
+        return resolved.takeIf { it.isNotEmpty() }
+    }
+
+    fun scan(missing: Set<A2dpTarget>, dex: DexKitBridge): Map<String, String> {
+        val names = mutableMapOf<String, String>()
+        val owners = mutableMapOf<String, Class<*>>()
+        val used = mutableSetOf<Method>()
+        for (target in A2dpTarget.entries - missing) {
+            lookup(target)?.let { used += it.method }
+        }
+        for (target in missing) {
+            if (Thread.currentThread().isInterrupted) break
+            val host = owners[target.owner] ?: runCatching { loader.loadClass(target.className) }.getOrNull()
+            val candidates = host?.declaredMethods.orEmpty().filter { it !in used && target.matches(it) }
+            val named = candidates.singleOrNull { it.name == target.methodName }
+            val method = named ?: anchored(target, host, dex, used) ?: when (target) {
+                // 優先度の二つのメソッドは同型なので、片方の同定までは推測しない。
+                A2dpTarget.PRIORITIES, A2dpTarget.OFFLOAD ->
+                    candidates.singleOrNull()?.takeIf { used.any { method -> method.declaringClass == host } }
+                A2dpTarget.AUTO_OFF -> null
+                else -> candidates.singleOrNull()
+            } ?: continue
+            val binding = runCatching { bind(target, method, emptyMap(), dex) }.getOrNull() ?: continue
+            used += method
+            owners[target.owner] = method.declaringClass
+            names[target.id] = method.name
+            names[target.id + ".owner"] = method.declaringClass.name
+            if (target == A2dpTarget.EVENT) {
+                names[EVENT_TYPE] = method.parameterTypes.single().name
+                names["codecStatus"] = requireNotNull(binding.status).name
+                names["valueInt"] = requireNotNull(binding.value).name
+            }
+        }
+        return names
+    }
+
+    private fun anchored(
+        target: A2dpTarget, host: Class<*>?, dex: DexKitBridge, used: Set<Method>,
+    ): Method? {
+        val anchor = if (target == A2dpTarget.AUTO_OFF) "ACTION_ENABLE_A2DP_SINK_SERVICE" else target.methodName
+        val hits = dex.findMethod {
+            matcher {
+                usingStrings(anchor)
+                paramCount = if (target == A2dpTarget.EVENT) 1 else target.args.size
+                host?.let { declaredClass = it.name }
+            }
+        }
+        return hits.mapNotNull { hit ->
+            runCatching { hit.getMethodInstance(loader) }.getOrNull()
+        }.filter { it !in used && target.matches(it) }.singleOrNull()
+    }
+}

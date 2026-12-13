@@ -1,0 +1,186 @@
+package net.ryuya_dev.galaxycodectools
+
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothA2dp
+import android.bluetooth.BluetoothCodecStatus
+import android.bluetooth.BluetoothCodecType
+import android.content.Context
+import android.content.DialogInterface
+import android.database.DataSetObserver
+import android.os.Bundle
+import android.util.Log
+import android.view.View
+import android.view.ViewGroup
+import android.widget.BaseAdapter
+import android.widget.ListAdapter
+import android.widget.ListView
+import io.github.libxposed.api.XposedInterface.Chain
+import java.lang.reflect.Method
+import java.lang.reflect.Modifier
+import java.util.WeakHashMap
+
+internal class SettingsCodecDialogHooks(
+    private val module: HookEntry,
+    val context: Context,
+    val loader: ClassLoader,
+    val epoch: Long,
+    val flags: WeakHashMap<Any, BooleanArray>,
+) {
+    val ids = java.util.concurrent.CopyOnWriteArraySet<String>()
+    @Volatile private var retired = false
+    private val cache = DexFeatureCache(context, DexFeatureCache.SETTINGS)
+    private lateinit var symbols: SettingsSymbols
+
+    @Synchronized fun retire() {
+        retired = true
+        cache.retire()
+    }
+
+    fun install(onReady: () -> Unit) {
+        cache.resolve(
+            restore = { SettingsSymbols(loader, it.toMutableMap()) },
+            standard = { runCatching { SettingsSymbols(loader) }.getOrNull() },
+            scan = { SettingsSymbols.scan(loader, it) },
+        ) { resolved -> attach(resolved, onReady) }
+    }
+
+    @Synchronized private fun attach(resolved: SettingsSymbols, onReady: () -> Unit) {
+        if (retired) return
+        symbols = resolved
+        // 両方の選択防止処理が登録できてから一覧の拡張を開始する。
+        after(symbols.prepare, "codec.Settings.onPrepareDialogBuilder") { chain, _ ->
+            val dialog = chain.thisObject!!
+            val enabled = dialogFlags(dialog) ?: return@after
+            guardClicks(dialog, chain.args[0]!!, enabled)
+        }
+        after(symbols.create, "codec.Settings.onCreateDialog") { chain, result ->
+            if (!symbols.listFragment.isInstance(chain.thisObject) || !symbols.dialog.isInstance(result)) return@after
+            val enabled = dialogFlags(chain.thisObject!!) ?: return@after
+            wrapAdapter(result!!, enabled)
+        }
+        after(symbols.update, "codec.Settings.updateState") { chain, _ ->
+            val host = chain.thisObject!!
+            val pref = symbols.list.get(host) ?: return@after
+            if (symbols.isCodecPreference(pref)) updateState(host, pref)
+        }
+        onReady()
+    }
+
+    private fun after(method: Method, id: String, action: (Chain, Any?) -> Unit) {
+        check(!Modifier.isStatic(method.modifiers))
+        module.hook(method).setId(id).intercept { chain ->
+            val original = chain.proceed()
+            if (!retired) runCatching { action(chain, original) }.onFailure { Log.w(TAG, id, it) }
+            original
+        }
+        ids.add(id)
+    }
+
+    // この Xposed フックは BLUETOOTH_PRIVILEGED を持つ com.android.settings プロセス内で実行される。
+    @SuppressLint("MissingPermission")
+    private fun updateState(controller: Any, pref: Any) {
+        // 純正表示に戻った場合や取得失敗時に、直前の選択可否を流用しない。
+        synchronized(flags) { flags.remove(pref) }
+        if (context.exchange("read")?.getBoolean("masterEnabled") != true) return
+        val a2dp = symbols.a2dp.get(controller) as? BluetoothA2dp ?: return
+        val status = symbols.status.invoke(controller) as BluetoothCodecStatus?
+        val local = status?.codecsLocalCapabilities.orEmpty().mapNotNull { it.extendedCodecType?.option() }
+        // 接続中の能力一覧から省かれた端末側のコーデックも末尾に補い、重複時は前者を優先する。
+        val supported = runCatching { a2dp.supportedCodecTypes.map { it.option() } }
+            .onFailure { Log.w(TAG, "Settings.getSupportedCodecTypes", it) }.getOrDefault(emptyList())
+        val selectable = status?.codecsSelectableCapabilities.orEmpty()
+            .mapNotNull { it.extendedCodecType?.codecId }.toSet()
+        val hd = status != null && symbols.hd.invoke(controller) == true
+        val ui = symbols.uiContext(pref) ?: context
+        val japanese = ui.resources.configuration.locales[0]?.language == "ja"
+        val plan = SettingsCodecListPolicy.buildPlan(
+            localCodecs = local + supported,
+            selectableCodecIds = selectable,
+            activeCodec = status?.codecConfig?.extendedCodecType?.option(),
+            hdAudioEnabled = hd,
+            deviceConnected = status != null,
+            unsupportedSuffix = if (japanese) "（非対応）" else "(Unsupported)",
+        )
+        if (plan.entries.isEmpty()) return
+        applyPlan(pref, plan)
+        synchronized(flags) { flags[pref] = plan.enabled.toBooleanArray() }
+    }
+
+    private fun BluetoothCodecType.option() = codecId to codecName
+
+    private fun applyPlan(pref: Any, plan: CodecDialogPlan) {
+        val entries = plan.entries.toTypedArray()
+        val values = plan.entryValues.toTypedArray()
+        with(symbols) {
+            if (setEntries != null) setEntries.invoke(pref, entries)
+            else requireNotNull(entriesField).set(pref, entries)
+            if (setValues != null) setValues.invoke(pref, values)
+            else requireNotNull(valuesField).set(pref, values)
+            setValue.invoke(pref, plan.activeValue)
+            setSummary.invoke(pref, plan.summary)
+            setEnabled.invoke(pref, true)
+        }
+    }
+
+    private fun dialogFlags(fragment: Any): BooleanArray? {
+        if (synchronized(flags) { flags.isEmpty() }) return null
+        val pref = symbols.getPreference.invoke(fragment) ?: return null
+        if (!symbols.isCodecPreference(pref)) return null
+        val enabled = synchronized(flags) { flags[pref] } ?: return null
+        val values = (symbols.getValues?.invoke(pref) ?: symbols.valuesField?.get(pref)) as? Array<*> ?: return null
+        if (enabled.size != values.size) return null
+        // 画面回転で復元されたダイアログと現在の一覧の並びが違う場合は介入しない。
+        val saved = symbols.savedValues?.get(fragment) as? Array<*>
+        return enabled.takeIf { saved == null || saved.contentEquals(values) }
+    }
+
+    private fun guardClicks(fragment: Any, builder: Any, enabled: BooleanArray) {
+        val params = symbols.params.get(builder) ?: return
+        val items = symbols.items?.get(params) as? Array<*>
+        if (items != null && items.size != enabled.size) return
+        val listener = symbols.listener
+        val original = listener.get(params) as? DialogInterface.OnClickListener ?: return
+        listener.set(params, DialogInterface.OnClickListener { dialog, which ->
+            if (which !in enabled.indices || !enabled[which]) return@OnClickListener
+            // 表示中に切断や接続先の変更があった場合も古い選択を渡さない。
+            val allowed = runCatching { dialogFlags(fragment)?.getOrNull(which) == true }.getOrDefault(false)
+            if (allowed) original.onClick(dialog, which)
+        })
+    }
+
+    private fun wrapAdapter(dialog: Any, enabled: BooleanArray) {
+        val alert = symbols.alert.get(dialog) ?: return
+        val adapter = symbols.adapter
+        val original = adapter.get(alert) as? ListAdapter ?: return
+        if (original.count != enabled.size) return
+        val list = symbols.listView.get(alert) as? ListView
+        val wrapped = CodecAdapter(original, enabled)
+        adapter.set(alert, wrapped)
+        if (list?.adapter != null) list.adapter = wrapped
+    }
+}
+
+private class CodecAdapter(
+    private val original: ListAdapter,
+    private val enabled: BooleanArray,
+) : BaseAdapter() {
+    override fun areAllItemsEnabled() = false
+    override fun isEnabled(position: Int) = position in enabled.indices && enabled[position]
+
+    override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
+        original.getView(position, convertView, parent).apply {
+            // 純正の行を再利用するため、選択可能な行の不透明度も毎回戻す。
+            val selectable = isEnabled(position)
+            isEnabled = selectable
+            alpha = if (selectable) 1.0f else 0.38f
+        }
+
+    override fun getCount() = original.count
+    override fun getItem(position: Int): Any? = original.getItem(position)
+    override fun getItemId(position: Int) = original.getItemId(position)
+    override fun hasStableIds() = original.hasStableIds()
+    override fun getItemViewType(position: Int) = original.getItemViewType(position)
+    override fun getViewTypeCount() = original.viewTypeCount
+    override fun registerDataSetObserver(observer: DataSetObserver) = original.registerDataSetObserver(observer)
+    override fun unregisterDataSetObserver(observer: DataSetObserver) = original.unregisterDataSetObserver(observer)
+}

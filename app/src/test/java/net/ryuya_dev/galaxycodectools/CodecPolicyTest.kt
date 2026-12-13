@@ -1,0 +1,210 @@
+package net.ryuya_dev.galaxycodectools
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CodecPolicyTest {
+    private val policy = CodecPolicy
+    private val defaults = CodecSettings()
+    private val all = defaults.copy(unlockOpus = true, offloadAac = true, offloadLdac = true)
+    private val offloads = listOf(0, 2, 8, null, null, null, null, null, null)
+
+    @Test fun sinkDefaultsPreserveStockProfiles() {
+        assertFalse(defaults.a2dpSinkMode)
+        assertTrue(defaults.unlockSinkAac)
+        assertFalse(policy.shouldUnlockSinkAac(defaults))
+        assertTrue(policy.shouldUnlockSinkAac(defaults.copy(a2dpSinkMode = true)))
+        assertFalse(defaults.unlockSinkOpus)
+        assertFalse(policy.shouldUnlockSinkOpus(defaults))
+        assertFalse(policy.shouldUnlockSinkOpus(defaults.copy(a2dpSinkMode = true)))
+        assertTrue(policy.shouldUnlockSinkOpus(defaults.copy(a2dpSinkMode = true, unlockSinkOpus = true)))
+    }
+
+    @Test fun sinkPreservesSourcePrioritiesAndOffload() {
+        for (source in listOf(defaults, all, all.copy(preset = PriorityPreset.UNIVERSAL_HQ))) {
+            for (opus in listOf(false, true)) {
+                val both = source.copy(a2dpSinkMode = true, unlockSinkOpus = opus)
+                assertEquals(policy.priorities(source), policy.priorities(both))
+                assertEquals(policy.offloadOrder(source, offloads), policy.offloadOrder(both, offloads))
+            }
+        }
+    }
+
+    @Test fun sinkAacIsIndependentOfOpusAndAacOffload() {
+        for (master in listOf(false, true)) {
+            for (sink in listOf(false, true)) {
+                for (aac in listOf(false, true)) {
+                    val s = defaults.copy(masterEnabled = master, a2dpSinkMode = sink, unlockSinkAac = aac)
+                    val expected = master && sink && aac
+                    assertEquals(expected, policy.shouldUnlockSinkAac(s))
+                    val withOpus = s.copy(unlockSinkOpus = true, offloadAac = true)
+                    assertEquals(expected, policy.shouldUnlockSinkAac(withOpus))
+                    assertFalse(policy.shouldUnlockSinkOpus(s))
+                    assertEquals(master && sink, policy.shouldUnlockSinkOpus(withOpus))
+                }
+            }
+        }
+    }
+
+    @Test fun sinkOpusRequiresAllThreeSwitchesIndependentlyOfSourceOpus() {
+        for (master in listOf(false, true)) {
+            for (sink in listOf(false, true)) {
+                for (opus in listOf(false, true)) {
+                    val s = defaults.copy(masterEnabled = master, a2dpSinkMode = sink, unlockSinkOpus = opus)
+                    val expected = master && sink && opus
+                    assertEquals(expected, policy.shouldUnlockSinkOpus(s))
+                    assertEquals(expected, policy.shouldUnlockSinkOpus(s.copy(unlockOpus = true)))
+                }
+            }
+        }
+    }
+
+    @Test fun orderIsPartOfSamsungAbi() {
+        assertEquals(listOf(0, 1, 2, 3, 4, 6, 7, 8, 9), policy.order)
+        assertEquals(listOf(1001, 2001, 3001, 4001, 5001, -1, 5002, 8001, 0), policy.priorities(defaults))
+        assertEquals(4501, policy.priority(all, 6))
+        assertEquals(5012, policy.priority(defaults, 4, 5012))
+        assertEquals(5002, policy.priority(defaults, 7, -1))
+        assertEquals(-1, policy.priority(defaults.copy(unlockLhdcv5 = false), 7))
+        assertEquals(-1, policy.priority(defaults.copy(unlockAptxHd = false), 3))
+    }
+
+    @Test fun presetsAndBounds() {
+        val hq = all.copy(preset = PriorityPreset.UNIVERSAL_HQ)
+        assertEquals(listOf(1001, 2001, 3001, 9001, 9003, 4501, 9002, 8001, 0), policy.priorities(hq))
+        val custom = all.copy(preset = PriorityPreset.CUSTOM, custom = mapOf(
+            0 to Int.MIN_VALUE, 1 to Int.MAX_VALUE, 6 to 4222, 8 to 0, 9 to 4000,
+        ))
+        assertEquals(listOf(1, 999999, 3001, 4001, 5001, 4222, 5002, 1, 0), policy.priorities(custom))
+        assertEquals(-1, policy.priority(custom.copy(unlockOpus = false), 6))
+        assertEquals(1, policy.clamp(1))
+        assertEquals(999999, policy.clamp(1000000))
+    }
+
+    @Test fun masterSwitchBypassesEveryExtension() {
+        for (preset in PriorityPreset.entries) {
+            val s = all.copy(masterEnabled = false, preset = preset, custom = mapOf(2 to 42))
+            assertEquals(policy.stock.values.toList(), policy.priorities(s))
+            assertEquals(offloads, policy.offloadOrder(s, offloads))
+            for (index in 0..15) {
+                assertFalse(policy.unlock(s, index))
+                assertNull(policy.isOffloadAllowedForCodecIndex(s, index))
+            }
+            for (bit in listOf(0, 2, 8, 16, 32, 64, 128, 256, 16384)) {
+                for (original in listOf(true, false)) {
+                    assertEquals(original, policy.isOffloadSupportedCodec(s, bit, original))
+                    assertEquals(original, policy.isOffloadSupportedNextCodec(s, original, bit, true, false))
+                    assertEquals(original, policy.checkHqCodecState(s, original, !original))
+                }
+            }
+        }
+    }
+
+    @Test fun opusAndLhdcV5AlwaysUseUnknownBigDataId() {
+        for (index in listOf(6, 7)) {
+            for (raw in listOf(0, 2, 32, 64, 16384)) {
+                assertEquals(16384, policy.normalizeBigDataCodecId(index, raw))
+            }
+        }
+    }
+
+    @Test fun repairOnlyMissingAacAptxHdAndLdacIds() {
+        for ((index, expected) in mapOf(1 to 2, 3 to 32, 4 to 64)) {
+            assertEquals(expected, policy.normalizeBigDataCodecId(index, 0))
+            assertEquals(expected, policy.normalizeBigDataCodecId(index, 16384))
+            assertEquals(expected, policy.normalizeBigDataCodecId(index, expected))
+            assertEquals(8, policy.normalizeBigDataCodecId(index, 8))
+        }
+    }
+
+    @Test fun preserveOtherBigDataIds() {
+        for (index in listOf(0, 2, 5, 8, 9, -1, 99)) {
+            for (raw in listOf(0, 8, 512, 1024, 16384)) {
+                assertEquals(raw, policy.normalizeBigDataCodecId(index, raw))
+            }
+        }
+    }
+
+    @Test fun offloadByIndexHonorsSoftwareOnlyAndStockCodecs() {
+        for (s in listOf(all, defaults.copy(unlockLhdcv5 = false, offloadAptxHd = false))) {
+            for (index in listOf(6, 7, 9)) {
+                assertEquals(false, policy.isOffloadAllowedForCodecIndex(s, index))
+            }
+            for (index in listOf(0, 2, 5, 8, -1, 99)) {
+                assertNull(policy.isOffloadAllowedForCodecIndex(s, index))
+            }
+        }
+    }
+
+    @Test fun offloadByIndexFollowsIndividualSettings() {
+        for (enabled in listOf(false, true)) {
+            assertEquals(enabled, policy.isOffloadAllowedForCodecIndex(defaults.copy(offloadAac = enabled), 1))
+            assertEquals(enabled, policy.isOffloadAllowedForCodecIndex(defaults.copy(offloadLdac = enabled), 4))
+            val aptxHd = defaults.copy(offloadAptxHd = enabled)
+            assertEquals(enabled, policy.isOffloadAllowedForCodecIndex(aptxHd, 3))
+            assertEquals(false, policy.isOffloadAllowedForCodecIndex(aptxHd.copy(unlockAptxHd = false), 3))
+        }
+    }
+
+    @Test fun activeCodecOverridesMisidentifiedSbcUnlessIdIsUnknown() {
+        for (index in listOf(6, 7, 9)) {
+            assertFalse(policy.isOffloadSupportedCodec(all, 0, true, index))
+        }
+        assertFalse(policy.isOffloadSupportedCodec(defaults, 0, true, 1))
+        assertTrue(policy.isOffloadSupportedCodec(all, 0, false, 3))
+        assertFalse(policy.isOffloadSupportedCodec(all, 16384, true, 3))
+        assertFalse(policy.isOffloadSupportedCodec(all, 16384, true))
+        assertTrue(policy.isOffloadSupportedCodec(all, 0, true, 0))
+        assertTrue(policy.isOffloadSupportedCodec(all, 32, false))
+        assertTrue(policy.isOffloadSupportedCodec(all.copy(masterEnabled = false), 0, true, 6))
+    }
+
+    @Test fun serviceUsesExactBitIds() {
+        for (id in 0..256) {
+            assertEquals(id in listOf(2, 32, 64), policy.isOffloadSupportedCodec(all, id, false))
+            assertEquals(id == 32, policy.isOffloadSupportedCodec(defaults, id, false))
+            assertTrue(policy.isOffloadSupportedCodec(defaults, id, true))
+        }
+        assertFalse(policy.isOffloadSupportedCodec(all.copy(unlockAptxHd = false), 32, false))
+        assertFalse(policy.isOffloadSupportedCodec(all.copy(offloadAptxHd = false), 32, false))
+    }
+
+    @Test fun nextCodecPreservesUhqAndLdacPrecedence() {
+        for (flag in listOf(512, 1024, 1536)) {
+            assertFalse(policy.isOffloadSupportedNextCodec(all, false, flag or 66, true, true))
+            assertTrue(policy.isOffloadSupportedNextCodec(all, true, flag or 66, true, true))
+            assertTrue(policy.isOffloadSupportedNextCodec(all, false, flag or 64, true, false))
+        }
+        assertTrue(policy.isOffloadSupportedNextCodec(all, false, 64, true, true))
+        assertFalse(policy.isOffloadSupportedNextCodec(all, false, 64, false, false))
+        assertTrue(policy.isOffloadSupportedNextCodec(all, false, 2, false, false))
+        assertFalse(policy.isOffloadSupportedNextCodec(all, false, 10, false, false))
+        val aac = defaults.copy(offloadAac = true)
+        assertFalse(policy.isOffloadSupportedNextCodec(aac, false, 66, true, false))
+        assertTrue(policy.isOffloadSupportedNextCodec(aac, false, 66, false, false))
+        assertFalse(policy.isOffloadSupportedNextCodec(defaults, false, 2, true, false))
+    }
+
+    @Test fun highQualityState() {
+        assertFalse(policy.checkHqCodecState(all, true, false))
+        assertTrue(policy.checkHqCodecState(all, true, true))
+        assertFalse(policy.checkHqCodecState(all, false, false))
+        assertTrue(policy.checkHqCodecState(defaults, true, false))
+    }
+
+    @Test fun fixedSizeAndNoDuplicateOffloads() {
+        val expected = listOf(0, 2, 8, 1, 3, 4, null, null, null)
+        assertEquals(expected, policy.offloadOrder(all, offloads))
+        assertEquals(expected, policy.offloadOrder(all, expected))
+        assertEquals(listOf(0, 2, 8, 3, null, null, null, null, null), policy.offloadOrder(defaults, offloads))
+        assertEquals(offloads, policy.offloadOrder(defaults.copy(unlockAptxHd = false), offloads))
+        val full = listOf(0, 2, 8, 9, 10, 11, 12, 13, 14)
+        assertEquals(full, policy.offloadOrder(all, full))
+        assertEquals(emptyList<Int>(), policy.offloadOrder(all, emptyList()))
+        val partial = listOf(0, 1, null, 4, 8, null, null, null, null)
+        assertEquals(listOf(0, 1, 3, 4, 8, null, null, null, null), policy.offloadOrder(all, partial))
+    }
+}

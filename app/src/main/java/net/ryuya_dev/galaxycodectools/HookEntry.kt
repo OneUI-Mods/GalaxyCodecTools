@@ -1,0 +1,237 @@
+package net.ryuya_dev.galaxycodectools
+
+import android.app.Application
+import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.os.Binder
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.Process
+import android.util.Log
+import dalvik.system.PathClassLoader
+import io.github.libxposed.api.XposedModule
+import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
+import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
+import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
+import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
+import java.io.File
+import java.security.MessageDigest
+import java.util.WeakHashMap
+import java.util.zip.ZipFile
+
+private const val HOST = "com.android.bluetooth"
+private const val SETTINGS = "com.android.settings"
+private const val LIBRARY = "libgalaxycodectools.so"
+internal const val TAG = "GalaxyCodecTools"
+
+internal fun Context.exchange(method: String, extras: Bundle? = null): Bundle? = runCatching {
+    // Binder 経由のサービス呼び出し元を設定プロバイダーに引き継がない。
+    val token = Binder.clearCallingIdentity()
+    try {
+        contentResolver.call(ConfigProvider.URI, method, null, extras)
+    } finally {
+        Binder.restoreCallingIdentity(token)
+    }
+}.getOrNull()
+
+private fun nativeDigest(info: ApplicationInfo): String = ZipFile(info.sourceDir).use { zip ->
+    val hash = MessageDigest.getInstance("SHA-256")
+    zip.getInputStream(requireNotNull(zip.getEntry("lib/arm64-v8a/$LIBRARY"))).use { stream ->
+        val buffer = ByteArray(32768)
+        while (true) {
+            val count = stream.read(buffer)
+            if (count < 0) break
+            hash.update(buffer, 0, count)
+        }
+    }
+    hash.digest().joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
+}
+
+internal class NativeBridge(val loader: ClassLoader) {
+    private val bindings = loader.loadClass("net.ryuya_dev.galaxycodectools.nativebridge.NativeBindings")
+        .also { check(it.classLoader === loader) }
+    private val configure = bindings.getMethod("configure", Boolean::class.javaPrimitiveType,
+        Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
+        Boolean::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+    private val configureSink = bindings.getMethod("configureSink",
+        Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+    private val status = bindings.getMethod("nativeStatus")
+
+    fun load() { bindings.getMethod("load").invoke(null) }
+    fun configure(s: CodecSettings) {
+        configure.invoke(null, s.masterEnabled, s.unlockAptxHd, s.unlockLhdcv5, s.unlockOpus,
+            s.offloadAptxHd, CodecPolicy.priority(s, 6))
+        configureSink.invoke(null, CodecPolicy.shouldUnlockSinkOpus(s), CodecPolicy.shouldUnlockSinkAac(s))
+    }
+    fun status() = runCatching { status.invoke(null) as String }.getOrDefault("state=jni_error")
+}
+
+class HookEntry : XposedModule() {
+    @Volatile private var processName: String? = null
+    @Volatile private var current: A2dpHooks? = null
+    @Volatile private var settingsHooks: SettingsCodecDialogHooks? = null
+    private val main by lazy { Handler(Looper.getMainLooper()) }
+
+    override fun onModuleLoaded(param: ModuleLoadedParam) {
+        processName = param.processName
+    }
+
+    override fun onPackageReady(param: PackageReadyParam) {
+        runCatching {
+            val target = param.packageName
+            if (!param.isFirstPackage || processName != target || (target != HOST && target != SETTINGS)) return
+            val props = SnapdragonGuard.properties()
+            if (!SnapdragonGuard.supported(props)) {
+                if (target == SETTINGS) return
+                // 対象外の端末では attach にも介入せず、起動処理が終わってから報告する。
+                main.post {
+                    runCatching {
+                        val app = Class.forName("android.app.ActivityThread")
+                            .getDeclaredMethod("currentApplication").invoke(null) as Application
+                        if (app.packageName == HOST) {
+                            app.exchange("report", Snapshot(nativeStatus = "state=unsupported_soc",
+                                properties = props.summary()).bundle())
+                        }
+                    }.onFailure { Log.w(TAG, "unsupported_soc", it) }
+                }
+                return
+            }
+            val loader = param.classLoader
+            val attach = Application::class.java.getDeclaredMethod("attach", Context::class.java)
+            hook(attach).setId("codec.attach").intercept { chain ->
+                val result = chain.proceed()
+                runCatching {
+                    val app = chain.thisObject as Application
+                    if (app.packageName == target && current == null && settingsHooks == null) start(app, loader)
+                }.onFailure { Log.w(TAG, "attach", it) }
+                result
+            }
+        }.onFailure { Log.w(TAG, "package", it) }
+    }
+
+    private fun start(context: Context, loader: ClassLoader) {
+        val props = SnapdragonGuard.properties()
+        val supported = SnapdragonGuard.supported(props)
+        fun stop(reason: String) {
+            // 設定アプリから Bluetooth 側の診断情報を上書きしない。
+            if (context.packageName == SETTINGS) return
+            context.exchange("report", Snapshot(nativeStatus = "state=$reason",
+                snapdragonSupported = supported, properties = props.summary()).bundle())
+        }
+        if (!supported) return stop("unsupported_soc")
+        DexFeatureCache.configureModule(moduleApplicationInfo)
+        val data = context.exchange("read") ?: return stop("config_unavailable")
+        val storage = context.createDeviceProtectedStorageContext()
+        val epoch = data.getLong(RESET_EPOCH)
+        if (!CrashGuard.beginAttempt(storage, resetEpoch = epoch)) return stop("crash_guard")
+        if (context.packageName == SETTINGS) {
+            connectSettings(context, loader, epoch)
+            return
+        }
+        runCatching {
+            val info = moduleApplicationInfo
+            val digest = nativeDigest(info)
+            val libraries = if (File(info.nativeLibraryDir, LIBRARY).isFile) info.nativeLibraryDir
+                else "${info.sourceDir}!/lib/arm64-v8a"
+            val bridge = NativeBridge(PathClassLoader(info.sourceDir, libraries, ClassLoader.getSystemClassLoader()))
+            bridge.load()
+            connect(context, loader, bridge, digest, epoch, null, settingsFrom(data))
+        }.onFailure {
+            Log.w(TAG, "startup", it)
+            stop("startup_error")
+        }
+    }
+
+    private fun connectSettings(
+        context: Context, loader: ClassLoader, epoch: Long,
+        flags: WeakHashMap<Any, BooleanArray> = WeakHashMap(), onReady: () -> Unit = {},
+    ): SettingsCodecDialogHooks {
+        val hooks = SettingsCodecDialogHooks(this, context, loader, epoch, flags)
+        settingsHooks = hooks
+        hooks.install(onReady)
+        // 保存先は設定アプリ自身のデバイス保護ストレージとし、連続失敗を個別に数える。
+        main.postDelayed({
+            runCatching {
+                if (settingsHooks === hooks) {
+                    CrashGuard.markHealthy(context.createDeviceProtectedStorageContext(), resetEpoch = epoch)
+                }
+            }.onFailure { Log.w(TAG, "Settings.health", it) }
+        }, 15000)
+        return hooks
+    }
+
+    private fun connect(
+        context: Context, loader: ClassLoader, bridge: NativeBridge, digest: String, epoch: Long,
+        previous: Bundle?, startup: CodecSettings? = null, onReady: () -> Unit = {},
+    ): A2dpHooks {
+        val hooks = A2dpHooks(this, context, loader, bridge, digest, epoch, previous)
+        current = hooks
+        hooks.install(startup, onReady)
+        main.postDelayed({
+            runCatching {
+                if (current === hooks) {
+                    CrashGuard.markHealthy(context.createDeviceProtectedStorageContext(), resetEpoch = epoch)
+                    hooks.publish()
+                }
+            }.onFailure { Log.w(TAG, "health", it) }
+        }, 15000)
+        return hooks
+    }
+
+    override fun onHotReloading(param: HotReloadingParam): Boolean = runCatching {
+        settingsHooks?.let { host ->
+            // 一覧を表示したまま更新しても、次の状態更新まで選択制限を引き継ぐ。
+            param.setSavedInstanceState(arrayOf(host.context, host.loader, host.epoch, host.flags))
+            host.retire()
+            settingsHooks = null
+            main.removeCallbacksAndMessages(null)
+            return true
+        }
+        val host = current ?: return false
+        @Suppress("DEPRECATION")
+        val latest = host.context.packageManager.getApplicationInfo(BuildConfig.APPLICATION_ID, 0)
+        if (nativeDigest(latest) != host.digest) return false
+        param.setSavedInstanceState(arrayOf(host.context, host.loader, host.bridge.loader,
+            host.digest, host.epoch, host.snapshot().bundle()))
+        host.retire()
+        current = null
+        main.removeCallbacksAndMessages(null)
+        true
+    }.getOrDefault(false)
+
+    override fun onHotReloaded(param: HotReloadedParam) {
+        runCatching {
+            val saved = param.savedInstanceState as Array<*>
+            val context = saved[0] as Context
+            check(context.packageName == param.processName)
+            onModuleLoaded(param)
+            DexFeatureCache.configureModule(moduleApplicationInfo)
+            val loader = saved[1] as ClassLoader
+            fun ready() {
+                log(Log.INFO, TAG, "ONEUI_MODS_HOT_RELOAD " +
+                    "package=${BuildConfig.APPLICATION_ID} version=${BuildConfig.VERSION_CODE} pid=${Process.myPid()}")
+            }
+            val ids = when (param.processName) {
+                SETTINGS -> {
+                    check(SnapdragonGuard.supported(SnapdragonGuard.properties()))
+                    @Suppress("UNCHECKED_CAST")
+                    val flags = saved[3] as WeakHashMap<Any, BooleanArray>
+                    connectSettings(context, loader, saved[2] as Long, flags, ::ready).ids
+                }
+                HOST -> {
+                    val digest = saved[3] as String
+                    check(nativeDigest(moduleApplicationInfo) == digest)
+                    connect(context, loader, NativeBridge(saved[2] as ClassLoader),
+                        digest, saved[4] as Long, saved[5] as Bundle, onReady = ::ready).ids
+                }
+                else -> return
+            }
+            param.oldHookHandles.forEach { old ->
+                if (old.id !in ids) runCatching { old.unhook() }.onFailure { Log.w(TAG, "unhook", it) }
+            }
+        }.onFailure { Log.w(TAG, "reload", it) }
+    }
+}
+
+internal fun Map<String, String>.summary() = entries.joinToString("\n") { "${it.key}=${it.value}" }
