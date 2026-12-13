@@ -48,7 +48,7 @@ Snapdragon 搭載 Samsung Galaxy 向けに、純正 Bluetooth スタック（`li
 
 ### aptX Adaptive / Lossless を使う場合
 
-1. Magisk または KernelSU の管理アプリで `GalaxyCodecTools-AptXAdaptive-Companion-v0.3.0.zip` を導入します。[KernelSU](https://kernelsu.org/guide/module.html) では、システムの置換に対応するメタモジュールも必要です。
+1. Magisk または KernelSU の管理アプリで `GalaxyCodecTools-AptXAdaptive-Companion-v0.3.1.zip` を導入します。[KernelSU](https://kernelsu.org/guide/module.html) では、システムの置換に対応するメタモジュールも必要です。
 2. 端末を再起動し、「追加モジュールの HAL：有効」を確認してから「aptX Adaptive / Lossless（R2.2）」をオンにします。Bluetooth を入れ直し、対応するイヤホンを接続します。
 3. 診断画面でフックの状態を確認します。再生時に HAL 設定とオフロード開始の回数が増えるか確認してください。音が出ない場合はスイッチをオフにして Bluetooth を入れ直します。HAL も元に戻すには追加モジュールを無効化または削除して端末を再起動します。
 

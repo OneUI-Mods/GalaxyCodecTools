@@ -35,6 +35,9 @@
     <string name="companion_active">追加モジュールの HAL：有効</string>
     <string name="companion_active_r22">追加モジュールの HAL：有効（R2.1 / R2.2）</string>
     <string name="companion_missing">追加モジュールの HAL：未導入</string>
+    <string name="companion_missing_title">追加モジュールが未導入です</string>
+    <string name="companion_missing_message">aptX Adaptive / Lossless を利用するには、KernelSU または Magisk で追加モジュール（GalaxyCodecTools-AptXAdaptive-Companion）を導入し、端末を再起動してください。未導入のまま有効化することはできません。</string>
+    <string name="ok">OK</string>
     <string name="adaptive_hits">aptX Adaptive · 許可 %1$s · HAL 設定 %2$s · オフロード開始 %3$s</string>
     <string name="lossless_hits">aptX Lossless の HAL 設定 %1$s 回 · 直近の Adaptive サンプリング周波数 %2$s Hz</string>
     <string name="unlock_hd">対応ヘッドホンで 24 ビット音声を利用できます。</string>

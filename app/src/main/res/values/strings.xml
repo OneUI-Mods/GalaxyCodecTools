@@ -35,6 +35,9 @@
     <string name="companion_active">Companion HAL: Active</string>
     <string name="companion_active_r22">Companion HAL: Active (R2.1/R2.2)</string>
     <string name="companion_missing">Companion HAL: Not installed</string>
+    <string name="companion_missing_title">Companion module not installed</string>
+    <string name="companion_missing_message">To use aptX Adaptive / Lossless, install the Companion module (GalaxyCodecTools-AptXAdaptive-Companion) in KernelSU or Magisk and reboot your device. This option cannot be enabled without it.</string>
+    <string name="ok">OK</string>
     <string name="adaptive_hits">aptX Adaptive · allowed %1$s · HAL config %2$s · offload start %3$s</string>
     <string name="lossless_hits">aptX Lossless · HAL config %1$s · Last Adaptive rate %2$s Hz</string>
     <string name="unlock_hd">Enable 24-bit audio with compatible headphones.</string>

@@ -1,10 +1,48 @@
 package net.ryuya_dev.galaxycodectools
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SnapdragonGuardTest {
+    @Test fun enablingAdaptiveRequiresCompanionButNotR22() {
+        assertTrue(SnapdragonGuard.canSetAptxAdaptive(true, mapOf(SnapdragonGuard.COMPANION to "1")))
+        assertFalse(SnapdragonGuard.canSetAptxAdaptive(true, emptyMap()))
+        assertFalse(SnapdragonGuard.canSetAptxAdaptive(true, mapOf(SnapdragonGuard.APTX_R22 to "true")))
+    }
+
+    @Test fun disablingAdaptiveIsAlwaysAllowed() {
+        assertTrue(SnapdragonGuard.canSetAptxAdaptive(false, mapOf(SnapdragonGuard.COMPANION to "1")))
+        assertTrue(SnapdragonGuard.canSetAptxAdaptive(false, emptyMap()))
+    }
+
+    @Test fun staleReportCannotReactivateRemovedCompanion() {
+        val key = SnapdragonGuard.COMPANION
+        for (current in listOf(emptyMap(), mapOf(key to ""), mapOf(key to "0"))) {
+            val props = SnapdragonGuard.deviceProperties(current, "$key=1")
+            assertFalse(SnapdragonGuard.aptxAdaptiveCompanionActive(props))
+            assertFalse(SnapdragonGuard.canSetAptxAdaptive(true, props))
+            assertTrue(SnapdragonGuard.canSetAptxAdaptive(false, props))
+        }
+    }
+
+    @Test fun newlyActiveCompanionTakesPrecedenceOverOldReport() {
+        val key = SnapdragonGuard.COMPANION
+        val props = SnapdragonGuard.deviceProperties(mapOf(key to "1"), "$key=0")
+        assertTrue(SnapdragonGuard.aptxAdaptiveCompanionActive(props))
+        assertTrue(SnapdragonGuard.canSetAptxAdaptive(true, props))
+    }
+
+    @Test fun reportStillFillsMissingDeviceDetails() {
+        val props = SnapdragonGuard.deviceProperties(
+            mapOf("ro.board.platform" to "", "ro.soc.model" to "SM8750"),
+            "ro.board.platform=sun\nro.soc.model=SM8650",
+        )
+        assertEquals("sun", props["ro.board.platform"])
+        assertEquals("SM8750", props["ro.soc.model"])
+    }
+
     @Test fun losslessNeedsActiveCompanionAndR22Property() {
         val companion = mapOf(SnapdragonGuard.COMPANION to "1")
         val r22 = "persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support"

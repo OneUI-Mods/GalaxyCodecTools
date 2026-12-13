@@ -48,7 +48,7 @@ A Vector (libxposed API 102) + native hook module for Snapdragon-powered Samsung
 
 ### Using aptX Adaptive / Lossless
 
-1. Install `GalaxyCodecTools-AptXAdaptive-Companion-v0.3.0.zip` in Magisk or KernelSU Manager. [KernelSU](https://kernelsu.org/guide/module.html) also needs a metamodule that mounts system overlays.
+1. Install `GalaxyCodecTools-AptXAdaptive-Companion-v0.3.1.zip` in Magisk or KernelSU Manager. [KernelSU](https://kernelsu.org/guide/module.html) also needs a metamodule that mounts system overlays.
 2. Reboot, check for **Companion HAL: Active**, then enable **aptX Adaptive / Lossless (R2.2)**. Restart Bluetooth and connect compatible headphones.
 3. Check the Adaptive hook status in Diagnostics. During playback, look for increases in the HAL configuration and offload start counters. If audio is silent, turn the switch off and restart Bluetooth. To restore the stock HAL, disable or remove the companion and reboot.
 

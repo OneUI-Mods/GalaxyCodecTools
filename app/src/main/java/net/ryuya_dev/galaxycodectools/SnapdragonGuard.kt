@@ -31,8 +31,20 @@ internal object SnapdragonGuard {
     const val APTX_R22 = "persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support"
 
     fun aptxAdaptiveCompanionActive(props: Map<String, String> = properties()) = props[COMPANION] == "1"
+    fun canSetAptxAdaptive(enabled: Boolean, props: Map<String, String>) =
+        !enabled || aptxAdaptiveCompanionActive(props)
+
     fun aptxLosslessR22Active(props: Map<String, String> = properties()) =
         aptxAdaptiveCompanionActive(props) && props[APTX_R22] == "true"
+
+    fun deviceProperties(current: Map<String, String>, report: String): Map<String, String> {
+        val reported = report.lineSequence().filter { '=' in it }
+            .associate { it.substringBefore('=') to it.substringAfter('=') }
+        return current.mapValues { (key, value) ->
+            // 追加モジュールを削除した後も以前の報告が残るため、HAL の状態は現在値だけで判定する。
+            if (key == COMPANION) value else value.ifBlank { reported[key].orEmpty() }
+        }
+    }
 
     private val keys = listOf(
         COMPANION, "persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support", APTX_R22,

@@ -40,6 +40,7 @@ import com.google.android.material.card.MaterialCardView
 import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipGroup
 import com.google.android.material.color.MaterialColors
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.radiobutton.MaterialRadioButton
 import com.google.android.material.snackbar.Snackbar
@@ -197,10 +198,25 @@ class MainActivity : AppCompatActivity() {
         val hd = unlock.toggle("aptX HD", R.string.unlock_hd, settings.unlockAptxHd) {
             save(settings.copy(unlockAptxHd = it))
         }
-        unlock.toggle(getString(R.string.adaptive_experimental), R.string.unlock_adaptive, settings.unlockAptxAdaptive) {
-            save(settings.copy(unlockAptxAdaptive = it))
-        }
+        val adaptive = unlock.toggle(getString(R.string.adaptive_experimental), R.string.unlock_adaptive, settings.unlockAptxAdaptive)
         val companion = unlock.label("")
+        adaptive.setOnCheckedChangeListener { button, on ->
+            // スイッチを保存済みの状態に戻したときは、変更処理を繰り返さない。
+            if (on == settings.unlockAptxAdaptive) return@setOnCheckedChangeListener
+            val props = deviceProperties(store.snapshot())
+            companion.text = companionStatus(props)
+            if (!SnapdragonGuard.canSetAptxAdaptive(on, props)) {
+                button.isChecked = false
+                appEvent("settings", "aptx_adaptive_blocked=companion_missing")
+                MaterialAlertDialogBuilder(this)
+                    .setTitle(R.string.companion_missing_title)
+                    .setMessage(R.string.companion_missing_message)
+                    .setPositiveButton(R.string.ok, null)
+                    .show()
+                return@setOnCheckedChangeListener
+            }
+            save(settings.copy(unlockAptxAdaptive = on))
+        }
         unlock.toggle("LHDC v5", R.string.unlock_lhdc, settings.unlockLhdcv5) {
             save(settings.copy(unlockLhdcv5 = it))
         }
@@ -426,12 +442,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun deviceProperties(snapshot: Snapshot): Map<String, String> {
-        // システムプロセスだけが取得できるプロパティは最新の報告から補う。
-        val reported = snapshot.properties.lineSequence().filter { '=' in it }
-            .associate { it.substringBefore('=') to it.substringAfter('=') }
-        return SnapdragonGuard.properties().mapValues { (key, value) -> value.ifBlank { reported[key].orEmpty() } }
-    }
+    private fun deviceProperties(snapshot: Snapshot) =
+        SnapdragonGuard.deviceProperties(SnapdragonGuard.properties(), snapshot.properties)
 
     private fun fullReport(): String {
         val snapshot = store.snapshot()
@@ -650,13 +662,13 @@ class MainActivity : AppCompatActivity() {
             addView(it, -1, -2)
         }
 
-    private fun LinearLayout.toggle(title: String, hint: Int, checked: Boolean, change: (Boolean) -> Unit) =
+    private fun LinearLayout.toggle(title: String, hint: Int, checked: Boolean, change: ((Boolean) -> Unit)? = null) =
         MaterialSwitch(context).also {
             it.text = title
             it.isChecked = checked
             it.minHeight = dp(48)
             it.setTextAppearance(M.style.TextAppearance_Material3_TitleMedium)
-            it.setOnCheckedChangeListener { _, on -> change(on) }
+            if (change != null) it.setOnCheckedChangeListener { _, on -> change(on) }
             addView(it, -1, -2)
             label(getString(hint)).setPadding(0, 0, 0, dp(10))
         }
