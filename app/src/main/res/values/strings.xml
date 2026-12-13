@@ -30,6 +30,13 @@
     <string name="sink_opus">Use Opus in receiver mode</string>
     <string name="sink_opus_hint">Allow Opus alongside SBC when the sender supports it. Changing this setting briefly disconnects incoming audio.</string>
     <string name="unlock">Unlock codecs</string>
+    <string name="adaptive_experimental">aptX Adaptive / Lossless (R2.2)</string>
+    <string name="unlock_adaptive">Requires the KernelSU/Magisk Companion Module. Reboot after installing it, then restart Bluetooth after changing this switch. ADSP only.</string>
+    <string name="companion_active">Companion HAL: Active</string>
+    <string name="companion_active_r22">Companion HAL: Active (R2.1/R2.2)</string>
+    <string name="companion_missing">Companion HAL: Not installed</string>
+    <string name="adaptive_hits">aptX Adaptive · allowed %1$s · HAL config %2$s · offload start %3$s</string>
+    <string name="lossless_hits">aptX Lossless · HAL config %1$s · Last Adaptive rate %2$s Hz</string>
     <string name="unlock_hd">Enable 24-bit audio with compatible headphones.</string>
     <string name="unlock_lhdc">Use the built-in LHDC v5 software encoder.</string>
     <string name="unlock_opus">For receivers with A2DP Opus support. Does not change call audio.</string>
@@ -40,7 +47,7 @@
     <string name="offload_ldac">Allow LDAC offload while preserving SSC UHQ. On some devices, the QTI Audio HAL may reject LDAC offload and cause silence. Turn this off if you lose audio.</string>
     <string name="preset">Codec priority</string>
     <string name="stock_order">Stock order (unlock only)</string>
-    <string name="universal">Prefer LDAC, LHDC v5 and aptX HD over SSC</string>
+    <string name="universal">Prefer aptX Adaptive, LDAC, LHDC v5 and aptX HD over SSC</string>
     <string name="custom">Custom</string>
     <string name="custom_hint">Higher values take priority. Enter 1–999999.</string>
     <string name="appearance">Appearance and app info</string>
@@ -49,7 +56,8 @@
     <string name="unlockable">Unlockable</string>
     <string name="standard">Standard</string>
     <string name="excluded">Unsupported</string>
-    <string name="counts">A2DP Source · 3 unlockable · 5 standard or enhanced · 2 unsupported</string>
+    <string name="counts">A2DP Source · 5 unlockable · 5 standard or enhanced</string>
+    <string name="bitrate_limit">up to %1$s</string>
     <string name="evidence">Badges reflect the last reported configuration, not the current playback route. Specs are examples and depend on the receiver.</string>
     <string name="no_data">Waiting for the A2DP Source codec report.</string>
     <string name="unlocked_adsp">Unlocked (ADSP)</string>
@@ -77,10 +85,10 @@
     <string name="change_opus">Restores the selected priority when creating the encoder.</string>
     <string name="stock_ssc">Samsung prioritizes compatible Galaxy Buds. ¹Bitrate shown for standard SSC.</string>
     <string name="change_ssc">Keeps SSC UHQ controls intact. Presets can change SSC priority.</string>
-    <string name="stock_adaptive">The tested firmware reports a2dp_offload_v2_support=0.</string>
-    <string name="change_adaptive">No legacy A2DP implementation. Requires an extensible AIDL audio HAL.</string>
-    <string name="stock_lossless">Requires the aptX Adaptive transport.</string>
-    <string name="change_lossless">Requires matching firmware and HAL support beyond a priority change.</string>
+    <string name="stock_adaptive">The Bluetooth stack and vendor audio HAL block aptX Adaptive.</string>
+    <string name="change_adaptive">Try ADSP encoding with the companion and compatible headphones. Input is fixed at 24 bits. Adaptive prefers 48 kHz, then 96 kHz, then 44.1 kHz.</string>
+    <string name="stock_lossless">The stock Bluetooth stack blocks aptX Adaptive, including its Lossless mode.</string>
+    <string name="change_lossless">To try experimental R2.2 Lossless, select 44.1 kHz in Developer options. The ADSP detects 16-bit audio in the 24-bit input. Lossless playback depends on QHS support on both devices and radio conditions.</string>
     <string name="hardware">SoC and Bluetooth firmware</string>
     <string name="profiles">Reported A2DP codecs</string>
     <string name="profile_summary">Source · %1$s\nSink · %2$s</string>

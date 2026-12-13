@@ -1,0 +1,244 @@
+#include "AptxAdaptiveCodec.h"
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <mutex>
+#include <string>
+
+namespace codec {
+namespace {
+// 仮想関数から参照する配置は、最初のインスタンスを公開する前に一度だけ確定する。
+AdaptiveLayout layout{};
+std::once_flag layoutOnce;
+constexpr int stereo = 2, bits24 = 2;
+constexpr uint8_t rateMask = 0x70;
+constexpr uint8_t stereoMask = 0x02 | 0x04 | 0x08 | 0x20;
+
+template<class T> T read(const uint8_t *data, size_t offset) {
+  T value;
+  std::memcpy(&value, data + offset, sizeof(T));
+  return value;
+}
+template<class T> void write(uint8_t *data, size_t offset, T value) {
+  std::memcpy(data + offset, &value, sizeof(T));
+}
+
+struct Rate { int flag, hz; uint8_t mask; };
+constexpr Rate defaultRate{2, 48000, 0x10};
+// 44.1 kHz は QHS リンクに依存するため、自動選択では最後に試す。
+constexpr Rate rates[]{defaultRate, {8, 96000, 0x20}, {1, 44100, 0x40}};
+
+int rateFlags(uint8_t mask) {
+  int flags = 0;
+  for (auto rate : rates)
+    if (mask & rate.mask) flags |= rate.flag;
+  return flags;
+}
+
+// HAL は別のスレッドから呼ばれるため、交渉済みの 6 バイトを一括で公開する。
+uint64_t pack(const Ttp &ttp) {
+  uint64_t value = 0;
+  std::memcpy(&value, ttp.data(), ttp.size());
+  return value;
+}
+std::atomic<uint64_t> negotiatedTtp{pack(defaultTtp)};
+
+void setFormat(uint8_t *obj, size_t offset, int flags) {
+  write(obj, offset, 5);
+  write(obj, offset + 4, read<int>(obj, layout.priorityOff));
+  write(obj, offset + 8, flags);
+  write(obj, offset + 12, bits24);
+  write(obj, offset + 16, stereo);
+}
+
+bool setPeer(void *self, const uint8_t *info) {
+  AdaptiveOta peer;
+  if (!self || !parseAptxAdaptiveOta(info, peer) || !peer.rates || !(peer.modes & stereoMask))
+    return false;
+  auto obj = static_cast<uint8_t *>(self);
+#ifdef __ANDROID__
+  static_assert(sizeof(std::recursive_mutex) == 0x28);
+  std::lock_guard guard(*reinterpret_cast<std::recursive_mutex *>(obj + 8));
+#endif
+  setFormat(obj, layout.selectableOff, rateFlags(peer.rates));
+  std::memmove(obj + layout.peerCapsOff, info, avdtCodecSize);
+  return true;
+}
+
+template<bool returnsStatus>
+uint8_t setConfig(void *self, const uint8_t *info, bool isCapability, uint8_t *result) {
+  // 呼び出し側は戻り値の下位 8 ビットで判定する。成功時の値は ABI によって逆になる。
+  constexpr uint8_t success = returnsStatus ? 0 : 1;  // A2DP_SUCCESS / true
+  constexpr uint8_t invalid = returnsStatus ? 0xc1 : 0;  // A2DP_INVALID_PARAMS / false
+  AdaptiveOta peer;
+  if (!self || !result || !parseAptxAdaptiveOta(info, peer) || !peer.rates ||
+      !(peer.modes & stereoMask)) return invalid;
+  auto obj = static_cast<uint8_t *>(self);
+#ifdef __ANDROID__
+  std::lock_guard guard(*reinterpret_cast<std::recursive_mutex *>(obj + 8));
+#endif
+  const auto available = rateFlags(peer.rates);
+  const auto preferred = available & read<int>(obj, layout.userOff + 8);
+  for (auto rate : rates) {
+    if (!((preferred ? preferred : available) & rate.flag)) continue;
+    peer.rates = rate.mask;
+    setFormat(obj, layout.currentOff, rate.flag);
+    break;
+  }
+  for (auto mode : {2, 8, 4, 32}) {
+    if (!(peer.modes & mode)) continue;
+    peer.modes = mode;
+    break;
+  }
+  setFormat(obj, layout.selectableOff, available);
+  std::memmove(obj + (isCapability ? layout.peerCapsOff : layout.peerConfigOff), info, avdtCodecSize);
+  auto selected = buildAptxAdaptiveOta(peer);
+  write(obj, layout.localOtaOff, selected);
+  std::memcpy(result, selected.data(), selected.size());
+  negotiatedTtp = pack(peer.ttp);
+  return success;
+}
+
+bool init(void *) { return true; }
+// dumpsys から呼ばれる debug_codec_dump(int fd)。aptX HD 固有の情報は出力しない。
+void debugDump(void *, int) {}
+
+template<bool returnsStatus>
+const uintptr_t *adaptiveMethods(uintptr_t vtable) {
+  // 同じ ABI のインスタンス間でのみ仮想関数表を共有し、初期化後は書き換えない。
+  static const auto methods = [vtable] {
+    std::array<uintptr_t, 16> table{};
+    std::memcpy(table.data(), reinterpret_cast<const void *>(vtable), layout.vtableCount * sizeof(uintptr_t));
+    table[layout.setConfigSlot] = reinterpret_cast<uintptr_t>(setConfig<returnsStatus>);
+    table[layout.setPeerSlot] = reinterpret_cast<uintptr_t>(setPeer);
+    table[layout.initSlot] = reinterpret_cast<uintptr_t>(init);
+    table[layout.debugDumpSlot] = reinterpret_cast<uintptr_t>(debugDump);
+    return table;
+  }();
+  return methods.data();
+}
+
+// オフロード開始前の問い合わせ専用。音声データの生成は ADSP に任せる。
+struct Encoder {
+  void (*initialize)(const void *, void *, void *, void *);
+  void (*cleanup)(), (*reset)(), (*flush)();
+  uint64_t (*interval)();
+  int (*frameSize)();
+  void (*send)(uint64_t);
+  void (*queue)(size_t);
+};
+}
+
+const void *adaptiveEncoder() {
+  static const Encoder encoder{
+      [](const void *, void *, void *, void *) {}, [] {}, [] {}, [] {},
+      []() -> uint64_t { return 20; }, [] { return 660; }, [](uint64_t) {}, [](size_t) {}};
+  return &encoder;
+}
+
+bool isAptxAdaptiveCodecInfo(const uint8_t *info) {
+  return info && info[0] >= 10 && info[2] == 0xff && read<uint32_t>(info, 3) == 0xd7 &&
+         read<uint16_t>(info, 7) == 0xad;
+}
+
+bool parseAptxAdaptiveOta(const uint8_t *info, AdaptiveOta &ota) {
+  if (!isAptxAdaptiveCodecInfo(info)) return false;
+  ota.rates = info[9] & rateMask;
+  ota.modes = info[10] & 0x3f;
+  ota.ttp = defaultTtp;
+  // R2.1 では長さが 41 でもスタックが保持する領域は 20 バイトしかない。
+  if (info[0] >= 16)
+    for (size_t i = 0; i < ota.ttp.size(); ++i)
+      if (info[11 + i]) ota.ttp[i] = info[11 + i];
+  return true;
+}
+
+AdaptiveInfo buildAptxAdaptiveOta(const AdaptiveOta &ota) {
+  AdaptiveInfo info{18, 0, 0xff, 0xd7, 0, 0, 0, 0xad, 0, ota.rates, ota.modes};
+  std::copy(ota.ttp.begin(), ota.ttp.end(), info.begin() + 11);
+  return info;
+}
+
+const AdaptiveInfo &aptxAdaptiveSourceCaps() {
+  // 送信側の登録時には交渉前の全対応レートとチャンネルモードを通知する。
+  static const auto caps = buildAptxAdaptiveOta({rateMask, stereoMask});
+  return caps;
+}
+
+bool aptxAdaptiveCodecEquals(const uint8_t *a, const uint8_t *b) {
+  // 呼び出し側で両方の IE を検証済み。再構成の判定には遅延情報を含めない。
+  return a[9] == b[9] && a[10] == b[10];
+}
+
+int adaptiveSampleRate(const uint8_t *info) {
+  for (auto rate : rates)
+    if (info[9] & rate.mask) return rate.hz;
+  return -1;
+}
+
+void *createAptxAdaptive(int priority, AdaptiveAllocator allocate, uintptr_t constructor,
+                         uintptr_t vtable, bool setConfigReturnsStatus, const AdaptiveLayout &verified) {
+  if (!allocate || !constructor || !vtable || !verified.valid()) return nullptr;
+  std::call_once(layoutOnce, [&] { layout = verified; });
+  if (layout != verified) return nullptr;
+  using LegacyConstructor = void (*)(void *, int, const std::string &, int);
+  using Constructor = void (*)(void *, int, uint64_t, const std::string &, int);
+  const auto methods = setConfigReturnsStatus ? adaptiveMethods<true>(vtable)
+                                              : adaptiveMethods<false>(vtable);
+  auto obj = static_cast<uint8_t *>(allocate(layout.objectSize));
+  if (!obj) return nullptr;
+  std::memset(obj, 0, layout.objectSize);
+  // 純正の基底コンストラクタが再帰ミューテックスと短い文字列を構築する。
+  try {
+    if (layout.baseCtorHasCodecId)
+      reinterpret_cast<Constructor>(constructor)(obj, 5, adaptiveCodecId, adaptiveName, priority);
+    else
+      reinterpret_cast<LegacyConstructor>(constructor)(obj, 5, adaptiveName, priority);
+  } catch (...) {
+    ::operator delete(obj);
+    throw;
+  }
+  write(obj, 0, methods);
+  setFormat(obj, layout.currentOff, defaultRate.flag);
+  setFormat(obj, layout.capabilityOff, rateFlags(rateMask));
+  setFormat(obj, layout.selectableOff, rateFlags(rateMask));
+  write(obj, layout.localOtaOff, buildAptxAdaptiveOta({defaultRate.mask, stereo}));
+  return obj;
+}
+
+bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAllocator allocate) {
+  if (!config || !hal || !allocate || read<int>(config, 0x20) != 5) return false;
+  const int tag = read<int>(hal, 0x58);
+  if (tag != 0 && tag != -1) return false;
+  auto rate = defaultRate;
+  for (auto entry : rates)
+    if (entry.flag == read<int>(config, 0x28)) rate = entry;
+  auto mtu = read<uint16_t>(config, 0);
+  auto bitrate = read<uint32_t>(config, 8);
+  // HAL が aptxMode に OR する先頭 2 バイトはゼロのまま、44.1 kHz のみ QTI R2.2 拡張を渡す。
+  std::array<uint8_t, 11> sinkCaps{};
+  if (rate.hz == 44100) sinkCaps = {0x00, 0x00, 0x01, 0x17, 0x00, 0x00, 0x0f};
+  uint8_t *data;
+  try { data = static_cast<uint8_t *>(allocate(sinkCaps.size())); }
+  catch (...) { return false; }
+  if (!data) return false;
+  std::memcpy(data, sinkCaps.data(), sinkCaps.size());
+  // 途中で失敗しても元の共用体に触れない。ベクターの所有権は純正の破棄処理に渡す。
+  std::memset(hal, 0, 96);
+  write(hal, 0, 8);
+  write(hal, 4, bitrate ? bitrate : (rate.hz == 44100 ? 1200000u : 420000u));
+  write(hal, 8, mtu ? int(mtu) : 660);
+  write(hal, 0x18, rate.hz);
+  hal[0x20] = adaptivePcmBits;
+  write(hal, 0x24, 0x1000);
+  write(hal, 0x28, Ttp{20, 50, 20, 50, 20, 50});
+  auto ttp = negotiatedTtp.load();
+  std::memcpy(hal + 0x2e, &ttp, 6);
+  write(hal, 0x38, 255);
+  write(hal, 0x40, data);
+  write(hal, 0x48, data + sinkCaps.size());
+  write(hal, 0x50, data + sinkCaps.size());
+  write(hal, 0x58, 4);
+  return true;
+}
+}

@@ -5,6 +5,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SnapdragonGuardTest {
+    @Test fun losslessNeedsActiveCompanionAndR22Property() {
+        val companion = mapOf(SnapdragonGuard.COMPANION to "1")
+        val r22 = "persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support"
+        assertFalse(SnapdragonGuard.aptxLosslessR22Active(mapOf(r22 to "true")))
+        assertFalse(SnapdragonGuard.aptxLosslessR22Active(companion))
+        assertFalse(SnapdragonGuard.aptxLosslessR22Active(companion + (r22 to "false")))
+        assertTrue(SnapdragonGuard.aptxLosslessR22Active(companion + (r22 to "true")))
+    }
+
     @Test fun samsungSnapdragonGenerations() {
         for (board in listOf("kalama", "pineapple", "sun", "canoe")) {
             val props = mapOf("ro.soc.manufacturer" to "Qualcomm", "ro.board.platform" to board,

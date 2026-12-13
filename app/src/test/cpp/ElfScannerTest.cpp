@@ -1,4 +1,5 @@
 #include "ElfScanner.h"
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 
@@ -12,8 +13,8 @@ constexpr char sinkName[] = "A2DP_IsSinkCodecSupported";
 
 // 命令と文字列を別ページに置き、実際の配置から ADRP と ADD の即値を作る。
 struct Fixture {
-  char strings[512]{};
-  alignas(4096) uint32_t code[512]{};
+  char strings[1024]{};
+  alignas(4096) uint32_t code[1280]{};
   Address halInfo{};
   size_t used = 0, bytes = 0;
 
@@ -24,8 +25,8 @@ struct Fixture {
     emit(0x90000000 | reg | ((pages & 3) << 29) | (((pages >> 2) & 0x7ffff) << 5));
     emit(0x91000000 | (reg << 5) | reg | ((address & 4095) << 10));
   }
-  void reference(const char *name) {
-    addressPair(reinterpret_cast<Address>(strings + bytes), 8);
+  void reference(const char *name, uint32_t reg = 8) {
+    addressPair(reinterpret_cast<Address>(strings + bytes), reg);
     std::strcpy(strings + bytes, name);
     bytes += std::strlen(name) + 1;
   }
@@ -35,21 +36,186 @@ struct Fixture {
     reference("Disable LHDCV5");
     reference("Disable OPUS");
   }
-  Targets scan() const {
+  Image image() const {
     Image image{};
     image.constants[0] = {reinterpret_cast<Address>(strings), reinterpret_cast<Address>(strings + bytes)};
     const auto info = reinterpret_cast<Address>(&halInfo);
     image.writable[0] = {info, info + sizeof(halInfo)};
     image.executable[0] = {reinterpret_cast<Address>(code), next()};
-    return resolve(image);
+    return image;
   }
+  Targets scan() const { return resolve(image()); }
 };
 
 uint32_t call(Address pc, Address target) {
   return 0x94000000 | (((target - pc) >> 2) & 0x3ffffff);
 }
 
+uint32_t tail(Address pc, Address target) { return call(pc, target) & 0x7fffffff; }
+
 constexpr uint32_t movSize(uint32_t size) { return 0x52800000 | (size << 5); }
+
+uint32_t condition(Address pc, Address dest, unsigned cond) {
+  return 0x54000000 | ((((dest - pc) >> 2) & 0x7ffff) << 5) | cond;
+}
+
+void checkInlineTree(bool split) {
+  Fixture f;
+  const auto alloc = f.next();
+  f.emit(paciasp);
+  f.emit(0xd65f03c0);
+  const auto ctor = f.next();
+  f.emit(0xd503245f);
+  f.emit(0xf800865e);
+  f.emit(paciasp);
+  f.emit(0xd65f03c0);
+  const auto ldac = f.next();
+  f.emit(paciasp);
+  f.reference("LDAC SINK");
+  f.emit(0xd65f03c0);
+  const auto opus = f.next();
+  f.emit(paciasp);
+  const auto opusName = f.bytes;
+  f.reference("Opus SINK");
+  f.emit(0xd65f03c0);
+  const auto create = f.next();
+  f.emit(0xd503245f);
+  f.emit(0xf800865e);
+  f.emit(paciasp);
+  const auto tree = f.used;
+  // Android 15 は 14 が LDAC、15 が Opus。最後の番号だけ不一致なら飛ばす。
+  const unsigned last = split ? 4 : 3;
+  for (unsigned i = 0; i <= last; ++i) {
+    const auto index = i == 0 ? 3 : 11 + i;
+    f.emit(0x710002bf | (index << 10));
+    f.emit(0);
+  }
+  for (unsigned n = 0; n <= last; ++n) {
+    const auto i = n ? n - 1 : last;
+    auto pos = tree + 2 * i + 1;
+    f.code[pos] = condition(reinterpret_cast<Address>(f.code + pos), f.next() + (i == last ? 24 : 0), i == last);
+    f.emit(movSize(0x1b8));
+    f.emit(call(f.next(), alloc));
+    f.emit(0x2a1303e1);
+    f.emit(0xaa0003f4);
+    f.emit(call(f.next(), i == last ? opus : i == 3 ? ldac : ctor));
+    f.emit(0x14000001);
+  }
+  f.emit(0xf9402108);
+  f.emit(0xd63f0100);
+  f.emit(0xd65f03c0);
+  f.emit(0xd503245f);
+  f.emit(0xf800865e);
+  f.emit(paciasp);
+  auto skip = f.next();
+  f.emit(0x52806968);
+  f.emit(0xd503201f);
+  f.reference("OPUS codec disabled, updated priority to {}");
+  f.emit(call(f.next(), alloc));
+  f.emit(0xb9404fe0);
+  if (split) {
+    f.emit(0x14000002);
+    f.emit(0x2a1703e0);
+  }
+  f.emit(0x7100141f);
+  const auto lc3 = f.next();
+  f.emit(condition(f.next(), skip, 0));
+  f.emit(0x71000c1f);
+  const auto hd = f.next();
+  const auto hdAt = f.used;
+  f.emit(condition(hd, hd + 12, 1));
+  f.emit(0x52806888);
+  f.emit(tail(f.next(), skip + 4));
+  f.emit(0xb9404be1);
+  f.emit(call(f.next(), create));
+  auto t = f.scan();
+  assert(!t.conflictMask && t.create == create && t.inlineGates() && !t.supported);
+  assert(t.gateMask == 9 && !t.hasLhdcv5Gate && t.hasLc3Gate && t.hasAptxHdGate);
+  assert(t.inlineAptxHdPatch == hd && t.inlineAptxHdReplacement == tail(hd, hd + 12));
+  assert(t.inlineLc3Patch == lc3 && t.inlineLc3Replacement == 0xd503201f);
+  assert(t.sinkSbcIndex == 12 && t.sinkAacIndex == 13 && t.sinkOpusIndex == (split ? 15 : 14));
+  assert(t.initSlot == 8 && t.aacSinkSize == 0x1b8 && t.aacSinkCtor == ctor && t.aacSinkAlloc == alloc);
+  if (split) {
+    f.strings[opusName] = '_';
+    assert(f.scan().sinkOpusIndex == -1);
+    f.strings[opusName] = 'O';
+  }
+  auto ad = resolveAptxAdaptive(f.image(), t);
+  assert(ad.aptxHdCtor == ctor && ad.aptxCodecSize == 0x1b8 && !ad.complete());
+  f.code[tree] ^= 32;
+  assert(f.scan().conflictMask & CtorBit);
+  f.code[tree] ^= 32;
+  f.code[hdAt] ^= 32;
+  assert(!f.scan().inlineGates());
+  f.code[hdAt] ^= 32;
+  f.reference("OPUS codec disabled, updated priority to {}");
+  assert(!f.scan().inlineGates() && (f.scan().conflictMask & CreateBit));
+}
+
+void checkInlineLegacy() {
+  Fixture f;
+  const auto log = f.next();
+  f.emit(paciasp);
+  f.emit(0xd65f03c0);
+  const auto create = f.next();
+  f.emit(0xd503245f);
+  f.emit(0xf800865e);
+  f.emit(paciasp);
+  f.emit(0xd65f03c0);
+  f.emit(0xd503245f);
+  f.emit(0xf800865e);
+  f.emit(paciasp);
+  auto p = f.next();
+  f.emit(0x71000f1f);
+  f.emit(condition(f.next(), p + 52, 0));
+  f.emit(0x7100171f);
+  f.emit(condition(f.next(), p + 40, 0));
+  f.emit(0x71001b1f);
+  f.emit(condition(f.next(), p + 28, 1));
+  f.emit(0xd503201f);
+  f.emit(0x2a1803e0);
+  f.emit(0x2a1c03e1);
+  f.emit(call(f.next(), create));
+  f.emit(0xd503201f);
+  const auto extra = f.used;
+  f.emit(0x71000f1f);
+  f.emit(condition(f.next(), p + 8, 1));
+  f.emit(0x52800289);
+  f.reference("%s:%d %s: %s: OPUS codec disabled, updated priority to %d");
+  f.emit(call(f.next(), log));
+  f.emit(0x528000c0);
+  f.emit(0x12800001);
+  f.emit(call(f.next(), create));
+  auto t = f.scan();
+  assert(t.inlineGates() && t.create == create && t.gateMask == 9);
+  assert(t.inlineAptxHdPatch == p + 52 && t.inlineAptxHdReplacement == tail(p + 52, p + 28));
+  assert(t.inlineLc3Patch == p + 12 && t.inlineLc3Replacement == 0xd503201f);
+  f.code[extra] = f.code[extra + 1] = 0xd503201f;
+  t = f.scan();
+  assert(t.inlineAptxHdPatch == p + 4 && t.inlineAptxHdReplacement == 0xd503201f);
+  --f.bytes;
+  assert(!f.scan().inlineGates());
+  ++f.bytes;
+  f.code[f.used - 1] = call(f.next() - 4, log);
+  assert(!f.scan().inlineGates());
+}
+
+void checkAidl16() {
+  Fixture f;
+  auto start = f.next();
+  f.emit(0xd503245f);
+  f.emit(0xf800865e);
+  f.emit(paciasp);
+  f.reference("BTAudioCodecStatusAIDL");
+  f.reference("Unknown AAC channel_mode={}");
+  auto scan = [&] { return resolveAptxAdaptive(f.image(), {}).a2dpCodecToHalConfig; };
+  assert(!scan());
+  for (auto op : {0xb9405820u, 0xb9005820u, 0xb9402008u}) {
+    f.emit(op);
+    assert(scan() == start);
+    --f.used;
+  }
+}
 
 void checkScheduledHal() {
   Fixture f;
@@ -60,7 +226,7 @@ void checkScheduledHal() {
   const auto update = f.next();
   f.emit(0xd503245f);
   f.emit(0xf800865e);
-  f.reference("disabled APTX HD codec");
+  f.reference("%s: disabled APTX HD codec");
   f.reference("btif_a2dp_source_update_hal_codec_info");
   f.emit(call(f.next(), getter));
   f.emit(0xb4000000);
@@ -89,6 +255,7 @@ void checkSinkCtor(unsigned first = 13) {
   f.emit(0xd65f03c0);
   const auto ctor = f.next();
   f.emit(first == 13 ? paciasp : 0xf800865e);
+  f.emit(0xd65f03c0);
   const auto source = f.next();
   f.source();
   f.emit(paciasp);
@@ -219,9 +386,483 @@ void checkSinkCtor(unsigned first = 13) {
   placeDispatch(0x124);
   rejected();
 }
+
+void checkAdaptiveBounds() {
+  // 関数長と ADD から RET までの距離はいずれも上限を含む。
+  Fixture name;
+  const auto start = name.next();
+  name.emit(paciasp);
+  name.emit(movSize(0xd7ff) | 8);
+  name.emit(0x72a48008);
+  name.reference("aptX-HD", 0);
+  const auto afterAdd = name.used;
+  name.emit(0xd65f03c0);
+  name.used = 0x240 / 4;
+  const auto scanName = [&] { return resolveAptxAdaptive(name.image(), {}).codecName; };
+  assert(scanName() == start);
+  name.emit(0xd503201f);
+  assert(!scanName());
+  --name.used;
+  name.code[afterAdd] = 0xd503201f;
+  name.code[afterAdd + 2] = 0xd65f03c0;
+  assert(!scanName());
+  name.code[afterAdd + 1] = 0xd65f03c0;
+  assert(scanName() == start);
+  name.code[afterAdd] = paciasp; // 次の関数の RET は数えない。
+  assert(!scanName());
+
+  // 共通の検証先を持つ候補が探索範囲の境界、範囲外、複数の場合を確認する。
+  for (int distance : {-0x1004, -0x1000, 0x1000, 0x1004}) {
+    Fixture f;
+    const auto helper = f.next();
+    f.emit(paciasp);
+    f.emit(0xd65f03c0);
+    const auto dispatcher = [&] {
+      const auto entry = f.next();
+      f.emit(paciasp);
+      f.emit(0x7100001f | (0xd7 << 10));
+      f.emit(0x7100001f | (0x24 << 10));
+      f.emit(tail(f.next(), helper));
+      return entry;
+    };
+    const auto first = f.used;
+    const auto lower = dispatcher();
+    f.used = first + (distance < 0 ? -distance : distance) / 4;
+    const auto upper = dispatcher();
+    const auto source = distance < 0 ? upper : lower;
+    const auto peer = distance < 0 ? lower : upper;
+    f.emit(paciasp);
+    f.reference("getCodecSpecificConfig");
+    f.emit(call(f.next(), source));
+    const auto scan = [&] { return resolveAptxAdaptive(f.image(), {}); };
+    auto t = scan();
+    assert(t.vendorIsSourceCodecValid == source);
+    const bool inRange = distance == -0x1000 || distance == 0x1000;
+    assert(t.vendorIsPeerSinkCodecValid == (inRange ? peer : 0));
+    if (!inRange) continue;
+    const auto end = f.used;
+    f.used = first + 0x800 / 4;
+    dispatcher();
+    f.used = end;
+    t = scan();
+    assert(!t.vendorIsPeerSinkCodecValid && t.aptxAdConflictMask == (1u << 2));
+  }
+}
+
+Address emitVendorInit(Fixture &f) {
+  const auto start = f.next();
+  f.emit(0xd503245f);
+  for (unsigned index : {2, 3, 6, 8}) f.emit(0x7100001f | (index << 10));
+  f.emit(0xd65f03c0);
+  return start;
+}
+
+Address emitCodecEquals(Fixture &f, const char *label) {
+  const auto start = f.next();
+  f.emit(paciasp);
+  f.emit(0x39400808); // 第 1 引数から種別を読む。
+  f.emit(0x3940082a); // 第 2 引数から種別を読む。
+  f.reference(label);
+  f.emit(0xd65f03c0);
+  return start;
+}
+
+void checkAdaptiveSepAndEquals() {
+  Fixture f;
+  const auto scan = [&] { return resolveAptxAdaptive(f.image(), {}); };
+  const auto first = emitVendorInit(f);
+  const auto second = emitVendorInit(f);
+  f.emit(paciasp);
+  f.reference("A2DP_InitCodecConfigAac");
+  f.emit(call(f.next(), first));
+  for (auto label : {"A2DP_CodecEqualsSbc", "A2DP_CodecEqualsAac", "A2DP_CodecEquals is true(LDAC)",
+                     "A2DP_CodecTypeEquals", "A2DP_VendorCodecEqualsAptxHd"})
+    emitCodecEquals(f, label);
+  assert(!scan().aptxAdFoundMask && !scan().aptxAdConflictMask);
+
+  f.emit(paciasp);
+  f.reference("A2DP_InitCodecConfig");
+  const auto site = f.used;
+  f.emit(call(f.next(), first));
+  const auto loads = f.used + 1;
+  const auto equals = emitCodecEquals(f, "A2DP_CodecEquals");
+  auto t = scan();
+  assert(t.vendorInitCodecConfig == first && t.a2dpCodecEquals == equals);
+  assert(t.aptxAdFoundMask == (3u << 15) && !t.aptxAdConflictMask && !t.complete());
+  for (auto i : {loads, loads + 1}) {
+    const auto load = f.code[i];
+    f.code[i] ^= 1u << 10; // 読み出し位置が片方でも違えば採用しない。
+    assert(!scan().a2dpCodecEquals);
+    f.code[i] = load | 31; // 読み出した値を破棄する場合も除外する。
+    assert(!scan().a2dpCodecEquals);
+    f.code[i] = load;
+  }
+  // 同一値の重複、別レジスタ、範囲外、単なる即値の代入では 4 種類に達しない。
+  const auto saved = f.code[4];
+  for (auto op : {f.code[1], saved | 32u, 0x7100041fu, movSize(8)}) {
+    f.code[4] = op;
+    assert(!scan().vendorInitCodecConfig);
+  }
+  f.code[4] = saved;
+  f.code[site] &= 0x7fffffff; // 末尾呼び出しにも対応する。
+  assert(scan().vendorInitCodecConfig == first);
+  ++f.code[site]; // 比較が揃っていても関数の途中への分岐は採用しない。
+  assert(!scan().vendorInitCodecConfig);
+  --f.code[site];
+  f.emit(paciasp);
+  f.reference("A2DP_InitCodecConfig");
+  f.emit(call(f.next(), first));
+  assert(!scan().aptxAdConflictMask);
+  f.emit(call(f.next(), second));
+  t = scan();
+  assert(!t.vendorInitCodecConfig && t.a2dpCodecEquals == equals && t.aptxAdConflictMask == (1u << 15));
+  emitCodecEquals(f, "A2DP_CodecEquals");
+  t = scan();
+  assert(!t.aptxAdFoundMask && t.aptxAdConflictMask == (3u << 15));
+}
+
+void checkAdaptive() {
+  Fixture f;
+  std::array<Address, 11> slots{};
+  const auto alloc = f.next();
+  f.emit(paciasp);
+  f.emit(0xd65f03c0);
+  const auto parent = f.next();
+  f.emit(paciasp);
+  f.emit(0x2a0103f4);
+  const auto stores = f.used;
+  const auto emitOffsets = [&](unsigned stride) {
+    for (unsigned i = 0; i < 5; ++i) {
+      const auto offset = 0x60 + stride * i;
+      f.code[stores + i] = i < 3 ? 0x29002274 | ((offset / 4) << 15)
+                                 : 0xb9000274 | ((offset / 4) << 10);
+    }
+  };
+  emitOffsets(0x40);
+  f.used += 5;
+  f.emit(0xd65f03c0);
+  const auto ctor = f.next();
+  f.emit(paciasp);
+  const auto codecId = f.used;
+  f.emit(0x529affe2);
+  f.emit(0x72a48002);
+  f.emit(call(f.next(), parent));
+  f.addressPair(reinterpret_cast<Address>(slots.data()), 8);
+  f.emit(0xf9000268);
+  f.emit(0xd65f03c0);
+  const auto source = f.next();
+  f.source();
+  f.reference("Disable LC3");
+  f.emit(paciasp);
+  f.reference("OPUS codec disabled, updated priority to {}");
+  f.emit(call(f.next(), source));
+  f.emit(call(f.next(), f.next() + 4));
+  f.emit(paciasp);
+  auto table = reinterpret_cast<uint8_t *>(f.strings + f.bytes);
+  f.bytes += 10;
+  table[2] = 4;
+  table[4] = 5;
+  f.addressPair(reinterpret_cast<Address>(table), 9);
+  f.emit(0x1000008a);
+  f.emit(0x3868692b);
+  f.emit(0x8b0b094a);
+  f.emit(0xd61f0140);
+  const auto size = f.used;
+  f.emit(movSize(0x1e0));
+  f.emit(call(f.next(), alloc));
+  f.emit(call(f.next(), ctor));
+  f.emit(0x14000001);
+  const auto init = f.used;
+  f.emit(0xf9402508);
+  f.emit(0xd63f0100);
+  f.emit(0xd65f03c0);
+
+  constexpr const char *labels[]{
+      "A2DP_SourceCodecIndex", "getCodecSpecificConfig", "A2DP_IsSinkCodecSupported",
+      "A2DP_UsesRtpHeader", "A2DP_CodecTypeEquals", "A2DP_BuildCodecHeader",
+      "A2DP_GetEncoderInterface", "A2DP_AdjustCodec", "A2DP_GetCodecBitForBigdata"};
+  const auto validator = f.next();
+  f.emit(paciasp);
+  f.emit(0xd65f03c0);
+  Address caller{};
+  size_t indexMove{}, peerTail{}, encoderTail{}, vendorLoad{}, zeroMove{}, oneMove{}, sscTail{};
+  std::array<Address, 9> dispatch{};
+  for (size_t i = 0; i < dispatch.size(); ++i) {
+    dispatch[i] = f.next();
+    f.emit(paciasp);
+    f.emit(0x7100001f | (0xd7 << 10));
+    f.emit(0x7100001f | (0x24 << 10));
+    if (i == 0) {
+      indexMove = f.used;
+      f.emit(movSize(3));
+      f.emit(tail(f.next(), parent)); // 末尾分岐があってもエンコーダーではない。
+    } else if (i == 1 || i == 2) {
+      if (i == 2) peerTail = f.used;
+      f.emit(tail(f.next(), validator));
+    } else if (i == 3) {
+      vendorLoad = f.used;
+      f.emit(0xb8403035); // ldur w21, [x1, #3]
+      zeroMove = f.used;
+      f.emit(0x2a1f03e8);
+      f.emit(0x7100001f | (0x4f << 10));
+      oneMove = f.used;
+      f.emit(movSize(1) | 8);
+      f.emit(0x2a0803e0); // w8 から w0 へ戻り値を移す。
+      sscTail = f.used;
+      f.emit(tail(f.next(), parent)); // SSC 用の外部関数へ末尾分岐する。
+    } else if (i == 6) {
+      encoderTail = f.used;
+      f.emit(tail(f.next(), parent));
+    }
+    f.emit(0xd65f03c0);
+    if (!i) caller = f.next();
+    f.emit(paciasp);
+    f.reference(labels[i]);
+    // ヘッダー、エンコーダー、統計の呼び出し元にも同じログがある。
+    if (i == 5 || i == 6 || i == 8) f.reference(labels[0]);
+    if (i == 6) f.emit(call(f.next(), dispatch[0]));
+    f.emit(call(f.next(), dispatch[i]) & (i % 2 ? 0x7fffffff : 0xffffffff));
+    f.emit(0xd65f03c0);
+  }
+  const auto hz = f.next();
+  f.emit(paciasp);
+  f.emit(movSize(48000));
+  f.emit(movSize(44100));
+  f.emit(0x39405fe8);
+  f.emit(0xd65f03c0);
+  const auto bits = f.next();
+  f.emit(paciasp);
+  f.emit(movSize(24));
+  f.emit(0x39405fe8);
+  f.emit(0xd65f03c0);
+  const auto channelHelper = f.next();
+  f.emit(paciasp);
+  const auto load = f.used;
+  f.emit(0x39405fe8);
+  f.emit(0xd65f03c0);
+  auto hd = [&] {
+    auto start = f.next();
+    f.emit(paciasp);
+    f.emit(0xd10243ff); // sub sp, sp, #0x90
+    f.emit(movSize(0xd7ff) | 8);
+    f.emit(0x72a48008);
+    return start;
+  };
+  hd(); // setCodecOtaConfig 内の名前参照は x0 を返さない。
+  f.reference("aptX-HD");
+  f.emit(0xd65f03c0);
+  auto name = hd();
+  f.reference("aptX-HD", 0);
+  const auto nameAdd = f.used - 1;
+  f.emit(0xd503201f);
+  const auto nameRet = f.used;
+  f.emit(0xd65f03c0);
+  // 他のコーデックの分岐に同じバイト読み出しがあっても、関数全体で判定する。
+  auto rate = hd();
+  f.emit(tail(f.next(), channelHelper));
+  f.emit(tail(f.next(), hz));
+  f.emit(tail(f.next(), bits));
+  auto depth = hd();
+  f.emit(tail(f.next(), bits));
+  f.emit(tail(f.next(), channelHelper));
+  const auto channelFrame = f.used + 1;
+  auto channels = hd();
+  const auto channelByte = f.used;
+  f.emit(0xd503201f);
+  const auto channelTail = f.used;
+  f.emit(tail(f.next(), channelHelper));
+  hd();
+  const auto timestampLabel = f.bytes;
+  f.reference("A2DP_GetPacketTimestamp");
+  f.emit(tail(f.next(), channelHelper));
+  // SEH と HIDL も AAC のエラー文字列を参照する。
+  constexpr char aac[] = "Unknown AAC channel_mode={}";
+  constexpr char aidl[] = "bluetooth-a2dp-aidl";
+  f.emit(paciasp);
+  f.reference(aac);
+  f.reference("bluetooth-a2dp-seh");
+  f.emit(0xb9402008);
+  f.emit(paciasp);
+  f.reference(aac);
+  f.reference("bluetooth-a2dp-hidl");
+  f.emit(0xb9005829);
+  const auto hal = f.next();
+  f.emit(paciasp);
+  f.reference(aidl);
+  const auto access = f.used;
+  f.emit(0xb9402008);
+  f.reference(aac);
+  const auto offload = f.next();
+  f.emit(paciasp);
+  f.reference("bta_av_offload_codec_builder");
+  const auto sourceCall = f.used;
+  f.emit(call(f.next(), caller));
+  f.emit(0xd65f03c0);
+  const auto vendorInit = emitVendorInit(f);
+  f.emit(paciasp);
+  f.reference("A2DP_InitCodecConfig");
+  f.emit(call(f.next(), alloc));
+  const auto initCall = f.used;
+  f.emit(call(f.next(), vendorInit));
+  const auto typeLoad = f.used + 1;
+  const auto equals = emitCodecEquals(f, "A2DP_CodecEquals");
+  slots.fill(parent);
+  Image image = f.image();
+  image.readable[0] = {reinterpret_cast<Address>(slots.data()), reinterpret_cast<Address>(slots.data() + 11)};
+  const auto core = resolve(image);
+  assert(core.hasLc3Gate && core.supported && core.create);
+  const auto scan = [&] { return resolveAptxAdaptive(image, core); };
+  auto t = scan();
+  assert(t.complete() && t.aptxAdFoundMask == 0x3ffff && !t.aptxAdConflictMask);
+  assert(t.vendorInitCodecConfig == vendorInit && t.a2dpCodecEquals == equals);
+  assert(t.vendorCodecEquals == dispatch[4]);
+  assert(t.aptxAlloc == alloc && t.aptxHdCtor == ctor && t.a2dpCodecConfigCtor == parent);
+  assert(t.aptxHdVtable == reinterpret_cast<Address>(slots.data()));
+  assert(t.layout.valid() && t.layout.baseCtorHasCodecId && t.layout.objectSize == 0x1e0);
+  assert(t.layout.stride == 0x40 && t.layout.localOtaOff == 0x1a0 && t.layout.initSlot == 9);
+  assert(t.layout.setConfigSlot == 5 && t.layout.setPeerSlot == 8 && t.layout.debugDumpSlot == 10);
+  f.code[codecId + 1] = 0xd503201f;
+  assert(!scan().complete());
+  f.code[codecId] = 0x2a0103e3;
+  assert(scan().complete() && !scan().layout.baseCtorHasCodecId);
+  f.code[codecId] = 0x529affe2;
+  f.code[codecId + 1] = 0x72a48002;
+  f.code[size] = movSize(0x1b8);
+  assert(!scan().complete());
+  emitOffsets(0x38);
+  f.code[init] = 0xf9402108;
+  auto older = scan();
+  assert(older.complete() && older.layout.objectSize == 0x1b8 && older.layout.stride == 0x38);
+  assert(older.layout.localOtaOff == 0x178 && older.layout.peerConfigOff == 0x1a0);
+  assert(older.layout.setConfigSlot == 4 && older.layout.setPeerSlot == 7 &&
+         older.layout.initSlot == 8 && older.layout.debugDumpSlot == 9);
+  // 設定が 6 個の版でも末尾のサイズが一致する場合だけ採用する。
+  f.code[stores + 5] = 0xb9017a74;
+  assert(!scan().complete());
+  f.code[size] = movSize(0x1f0);
+  assert(scan().complete() && scan().layout.localOtaOff == 0x1b0);
+  f.code[stores + 5] = 0xd65f03c0;
+  f.code[size] = movSize(0x1b8);
+  f.code[stores + 3] += 1024;
+  assert(!scan().complete());
+  emitOffsets(0x40);
+  f.code[size] = movSize(0x1e0);
+  f.code[init] = 0xf9403d08; // 16 スロットの上限を超える。
+  assert(!scan().complete());
+  f.code[init] = 0xf9402508;
+  static const uint32_t distantMethod = paciasp;
+  const auto far = reinterpret_cast<Address>(&distantMethod);
+  image.executable[1] = {far, far + 4};
+  for (auto i : {5, 8}) {
+    slots[i] = far;
+    assert(!scan().complete());
+    slots[i] = parent;
+  }
+  image.executable[1] = {};
+  assert(t.vendorSourceCodecIndex == dispatch[0] && t.vendorUsesRtpHeader == dispatch[3]);
+  assert(t.vendorIsSourceCodecValid == dispatch[1] && t.vendorIsPeerSinkCodecValid == dispatch[2]);
+  assert(t.vendorBuildCodecHeader == dispatch[5] && t.vendorGetEncoderInterface == dispatch[6]);
+  assert(t.vendorGetCodecBitForBigdata == dispatch[8] && t.codecName == name);
+  assert(t.getTrackSampleRate == rate && t.getTrackBitsPerSample == depth);
+  assert(t.getTrackChannelCount == channels && t.a2dpCodecToHalConfig == hal);
+  assert(t.btaAvVendorOffloadStart == offload);
+  for (auto at : {size, load, sourceCall, indexMove, nameRet, access, initCall, typeLoad}) {
+    auto original = f.code[at];
+    f.code[at] = 0xd503201f;
+    assert(!scan().complete());
+    f.code[at] = original;
+  }
+  f.code[indexMove] |= 8; // w8 に 3 を入れるだけでは不十分。
+  assert(!scan().vendorSourceCodecIndex);
+  f.code[indexMove] = movSize(3);
+  const auto encoderBranch = f.code[encoderTail];
+  f.code[encoderTail] |= 0x80000000; // BL は末尾分岐ではない。
+  assert(!scan().vendorGetEncoderInterface);
+  f.code[encoderTail] = 0x14000001; // 同じ関数内への分岐も除外する。
+  assert(!scan().vendorGetEncoderInterface);
+  f.code[encoderTail] = encoderBranch;
+  f.code[nameAdd] |= 1;
+  assert(!scan().codecName);
+  f.code[nameAdd] &= ~1u;
+  f.code[access] = 0xb9005829; // 書き込みだけでも AIDL を識別できる。
+  assert(scan().a2dpCodecToHalConfig == hal);
+  const auto channelBranch = f.code[channelTail];
+  f.code[channelTail] = 0x39405fe9; // 呼び出し元に読み出しがある旧形式。
+  assert(scan().getTrackChannelCount == channels);
+  f.code[channelTail] = channelBranch;
+  // ログを消して候補を競合させ、ビット深度の直後にある同一フレームの関数で絞り込む。
+  f.strings[timestampLabel] = '_';
+  t = scan();
+  assert(t.complete() && t.getTrackChannelCount == channels); // 末尾分岐先だけで読む場合。
+  f.code[channelByte] = 0x39405fe9;
+  t = scan();
+  assert(t.complete() && t.getTrackChannelCount == channels);
+  f.code[channelFrame] = 0xd10103ff; // フレームの大きさが異なる場合は競合を残す。
+  t = scan();
+  assert(!t.getTrackChannelCount && t.aptxAdConflictMask == (1u << 12));
+  f.code[channelFrame] = 0xd10243ff;
+  f.code[channelByte] = 0xd503201f;
+  f.strings[timestampLabel] = 'A';
+
+  const auto label = [&](size_t i) {
+    auto end = f.strings + f.bytes;
+    auto p = std::search(f.strings, end, labels[i], labels[i] + std::strlen(labels[i]));
+    assert(p != end);
+    return p;
+  };
+  auto rtpLabel = label(3);
+  auto peerLabel = label(2);
+  *rtpLabel = '_';
+  assert(scan().complete() && scan().vendorUsesRtpHeader == dispatch[3]);
+  const auto sscBranch = f.code[sscTail];
+  f.code[sscTail] = 0xd503201f; // SSC への分岐がない場合も対象。
+  assert(scan().vendorUsesRtpHeader == dispatch[3]);
+  f.code[vendorLoad] = 0xb8403015; // 第 1 引数 x0 からの読み出しは除外する。
+  assert(!scan().vendorUsesRtpHeader);
+  f.code[vendorLoad] = 0x39400829; // Equals と同じ ldrb w9, [x1, #2] だけでは除外する。
+  assert(!scan().vendorUsesRtpHeader);
+  f.code[vendorLoad] = 0xb8403035;
+  assert(scan().vendorUsesRtpHeader == dispatch[3]);
+  f.code[sscTail] = sscBranch;
+  *peerLabel = '_';
+  t = scan();
+  assert(t.complete() && t.vendorIsPeerSinkCodecValid == dispatch[2]);
+  f.code[peerTail] |= 0x80000000;
+  t = scan(); // PeerValid がなくても SourceValid を基準に探せる。
+  assert(!t.vendorIsPeerSinkCodecValid && t.vendorUsesRtpHeader == dispatch[3]);
+  *peerLabel = 'A';
+  assert(scan().complete()); // ログで特定できた場合は共通の末尾分岐を要求しない。
+  f.code[peerTail] &= 0x7fffffff;
+  f.code[zeroMove] = movSize(0) | 9;
+  assert(scan().vendorUsesRtpHeader == dispatch[3]);
+  f.code[zeroMove] = 0xd503201f;
+  assert(!scan().vendorUsesRtpHeader);
+  f.code[zeroMove] = 0x2a1f03e8;
+  f.code[oneMove] = 0x7100041f; // 1 との比較だけでは戻り値とみなさない。
+  assert(!scan().vendorUsesRtpHeader);
+  f.code[oneMove] = movSize(1) | 8;
+  *rtpLabel = 'A';
+  slots[10] = f.next();
+  assert(!scan().complete());
+  slots[10] = parent;
+  f.emit(paciasp);
+  f.reference(aac);
+  f.reference(aidl);
+  image.executable[0].end = f.next();
+  image.constants[0].end = reinterpret_cast<Address>(f.strings + f.bytes);
+  assert(scan().complete()); // 両方のログだけでは競合しない。
+  f.emit(0xb940200a);
+  image.executable[0].end = f.next();
+  assert(!scan().complete() && scan().aptxAdConflictMask == (1u << 13));
+  assert(resolve(image).foundMask == core.foundMask && !resolve(image).conflictMask);
+}
 }
 
 int main() {
+  checkInlineTree(false);
+  checkInlineTree(true);
+  checkInlineLegacy();
+  checkAidl16();
   checkScheduledHal();
   checkSinkCtor();
   checkSinkCtor(11);
@@ -271,6 +912,12 @@ int main() {
       assert(!f.scan().supported);
     }
   }
+  Fixture unrelated;
+  unrelated.source();
+  unrelated.strings[sizeof("Disable APTX HD")] = '_';
+  unrelated.emit(paciasp);
+  unrelated.reference("Disable LHDCV5");
+  assert(unrelated.scan().supported && !unrelated.scan().hasLhdcv5Gate);
   Fixture outside;
   outside.reference("Disable APTX HD");
   outside.emit(paciasp);
@@ -384,4 +1031,7 @@ int main() {
   assert(found.gateMask == 7 && !found.conflictMask);
   assert(both.scan().conflictMask == SinkBit);
   assert(decoder.scan().conflictMask == DecoderBit);
+  checkAdaptiveBounds();
+  checkAdaptiveSepAndEquals();
+  checkAdaptive();
 }

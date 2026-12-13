@@ -1,11 +1,12 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(codec_tests LANGUAGES CXX)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
 # ホスト側でのみ実行する。Android アプリにはテスト用コードを含めない。
 enable_testing()
 find_package(JNI REQUIRED)
 set(native_dir ../../main/cpp)
-foreach(test IN ITEMS ElfScannerTest SinkCodecTest AacLatmParserTest AacSinkDecoderTest)
+foreach(test IN ITEMS AptxAdaptiveCodecTest ElfScannerTest SinkCodecTest AacLatmParserTest AacSinkDecoderTest)
     add_executable(${test} ${test}.cpp)
     target_include_directories(${test} PRIVATE ${native_dir})
     target_compile_features(${test} PRIVATE cxx_std_20)
@@ -13,7 +14,8 @@ foreach(test IN ITEMS ElfScannerTest SinkCodecTest AacLatmParserTest AacSinkDeco
     add_test(NAME ${test} COMMAND ${test})
 endforeach()
 target_sources(ElfScannerTest PRIVATE ${native_dir}/ElfScanner.cpp)
-target_sources(SinkCodecTest PRIVATE ${native_dir}/ElfScanner.cpp)
+target_sources(AptxAdaptiveCodecTest PRIVATE ${native_dir}/AptxAdaptiveCodec.cpp)
+target_sources(SinkCodecTest PRIVATE ${native_dir}/AptxAdaptiveCodec.cpp ${native_dir}/ElfScanner.cpp)
 target_include_directories(SinkCodecTest PRIVATE ${JNI_INCLUDE_DIRS})
 target_sources(AacSinkDecoderTest PRIVATE ${native_dir}/AacSinkDecoder.cpp)
 target_include_directories(AacSinkDecoderTest PRIVATE fakes)

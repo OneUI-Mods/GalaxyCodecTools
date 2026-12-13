@@ -75,7 +75,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         settings = settingsFrom(store.read())
-        filter = Category.entries.find { it.name == state?.getString("filter") }
+        filter = CodecCatalog.categories.find { it.name == state?.getString("filter") }
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val root = column()
         val surface = color(M.attr.colorSurface)
@@ -197,6 +197,10 @@ class MainActivity : AppCompatActivity() {
         val hd = unlock.toggle("aptX HD", R.string.unlock_hd, settings.unlockAptxHd) {
             save(settings.copy(unlockAptxHd = it))
         }
+        unlock.toggle(getString(R.string.adaptive_experimental), R.string.unlock_adaptive, settings.unlockAptxAdaptive) {
+            save(settings.copy(unlockAptxAdaptive = it))
+        }
+        val companion = unlock.label("")
         unlock.toggle("LHDC v5", R.string.unlock_lhdc, settings.unlockLhdcv5) {
             save(settings.copy(unlockLhdcv5 = it))
         }
@@ -253,6 +257,7 @@ class MainActivity : AppCompatActivity() {
             }
             summary.text = if (known) "${getString(title)}\n${getString(R.string.native_hooks)} · ${getString(nativeState)}\n${updated(report)}"
                 else getString(title)
+            companion.text = companionStatus(deviceProperties(report))
             master.isEnabled = supported
             listOf(sink, unlock, offload, priority).forEach { panel ->
                 panel.enableTree(supported && master.isChecked)
@@ -362,14 +367,16 @@ class MainActivity : AppCompatActivity() {
             val panel = card()
             panel.label(entry.name, M.style.TextAppearance_Material3_TitleLarge, M.attr.colorOnSurface)
             val badge = panel.label("")
-            panel.label(entry.specs, M.style.TextAppearance_Material3_BodyMedium, androidx.appcompat.R.attr.colorPrimary)
+            val specs = entry.specs { getString(R.string.bitrate_limit, it) }
+            panel.label(specs, M.style.TextAppearance_Material3_BodyMedium, androidx.appcompat.R.attr.colorPrimary)
             panel.section(R.string.stock_label, entry.stock)
-            panel.section(if (entry.index == null) R.string.reason else R.string.change_label, entry.change)
+            panel.section(if (entry.category == Category.UNSUPPORTED) R.string.reason else R.string.change_label, entry.change)
             (panel.parent as View) to badge
         }
         val filters = listOf(null to R.string.all, Category.UNLOCKABLE to R.string.unlockable,
             Category.STOCK_ENHANCEABLE to R.string.standard, Category.UNSUPPORTED to R.string.excluded)
         for ((category, title) in filters) {
+            if (category != null && category !in CodecCatalog.categories) continue
             chips.addView(Chip(this).apply {
                 id = View.generateViewId()
                 setText(title)
@@ -389,7 +396,7 @@ class MainActivity : AppCompatActivity() {
             for ((entry, views) in panels) {
                 val (card, badge) = views
                 card.isVisible = filter == null || entry.category == filter
-                if (waiting && entry.index != null) badge.pill(R.string.unknown, Tone.NEUTRAL)
+                if (waiting && entry.category != Category.UNSUPPORTED) badge.pill(R.string.unknown, Tone.NEUTRAL)
                 else when (CodecCatalog.state(entry, data)) {
                     CodecState.ACTIVE_ADSP -> badge.pill(R.string.active_adsp, Tone.PRIMARY)
                     CodecState.ACTIVE_SW -> badge.pill(R.string.active_sw, Tone.SECONDARY)
@@ -503,6 +510,14 @@ class MainActivity : AppCompatActivity() {
         refreshLog()
     }
 
+    private fun companionStatus(props: Map<String, String>) = getString(
+        when {
+            SnapdragonGuard.aptxLosslessR22Active(props) -> R.string.companion_active_r22
+            SnapdragonGuard.aptxAdaptiveCompanionActive(props) -> R.string.companion_active
+            else -> R.string.companion_missing
+        },
+    )
+
     private fun diagnostics() {
         val hardware = card(R.string.hardware).reportText()
         val native = card(R.string.native_hooks).reportText()
@@ -525,10 +540,12 @@ class MainActivity : AppCompatActivity() {
                 report.properties.ifBlank { props.summary() },
             ).joinToString("\n"))
             native.text = buildString {
+                appendLine(companionStatus(props))
                 appendLine("libbluetooth_jni.so")
                 appendLine("Build ID  ${data["build_id"].orEmpty().ifBlank { "—" }}")
                 appendLine("state  ${data["state"] ?: "—"}")
                 for ((key, name) in listOf("is_supported" to "isSupportedCodecSs",
+                    "aptx_ad_ready" to "aptX Adaptive",
                     "create_codec" to "createCodec", "update_hal" to "updateHalCodecInfo",
                     "sink_supported" to "A2DP_IsSinkCodecSupported",
                     "sink_decoder" to "A2DP_GetDecoderInterface")) {
@@ -540,6 +557,10 @@ class MainActivity : AppCompatActivity() {
                         appendLine("$key  $value")
                 }
                 appendLine("\n${getString(R.string.hits)}")
+                appendLine(getString(R.string.adaptive_hits, data["aptx_ad_hits"] ?: "—",
+                    data["aptx_ad_hal_hits"] ?: "—", data["aptx_ad_offload_hits"] ?: "—"))
+                appendLine(getString(R.string.lossless_hits, data["aptx_ad_lossless_hits"] ?: "—",
+                    data["aptx_ad_rate"]?.takeUnless { it == "0" } ?: "—"))
                 appendLine("aptX HD  ${data["aptx_hd_hits"] ?: "—"}   LHDC v5  ${data["lhdcv5_hits"] ?: "—"}")
                 appendLine("Opus  ${data["opus_hits"] ?: "—"}")
                 appendLine(getString(R.string.sink_aac_hits, data["sink_aac_hits"] ?: "—"))

@@ -1,4 +1,6 @@
 #include "ElfScanner.h"
+#include <algorithm>
+#include <bit>
 #include <cstring>
 #ifdef __ANDROID__
 #include <link.h>
@@ -54,7 +56,7 @@ bool isPrologue(Range segment, Address pc) {
   const auto prev = pc >= segment.start + 4 ? word(pc - 4) : 0;
   // BTI、PAC、シャドウコールスタックが連続する場合は先頭だけを採用する。
   if (isBti(op) || op == paciasp || op == 0xf800865e)
-    return !(isBti(prev) && op == paciasp) &&
+    return !((isBti(prev) || prev == 0xf800865e) && op == paciasp) &&
            !(op == 0xf800865e && (isBti(prev) || prev == paciasp));
   const bool boundary = (prev & 0xfffffc1f) == 0xd65f0000 ||
       (prev & 0xfc000000) == 0x14000000 || prev == 0xd503201f ||
@@ -186,7 +188,8 @@ struct SinkCase {
 };
 
 // 隣の分岐先や共通の初期化処理に入った後の BL は採用しない。
-SinkCase readSinkCase(const Image &image, const std::array<Address, 3> &entries, size_t index) {
+SinkCase readSinkCase(const Image &image, const std::array<Address, 3> &entries, size_t index,
+                      bool requireCtor = true) {
   SinkCase result{};
   const auto start = entries[index];
   const auto segment = codeRange(image, start);
@@ -207,7 +210,7 @@ SinkCase readSinkCase(const Image &image, const std::array<Address, 3> &entries,
         return {};
       if (!result.alloc) {
         result.alloc = target;
-        if (index != 1)
+        if (!requireCtor)
           return result;
       } else {
         if (target == result.alloc || !isPrologue(codeRange(image, target), target))
@@ -220,57 +223,210 @@ SinkCase readSinkCase(const Image &image, const std::array<Address, 3> &entries,
   return {};
 }
 
-void findAacSinkCtor(const Image &image, Address createFn, Targets &out) {
-  SinkCase found{};
-  int foundIndex = -1;
-  const auto segment = codeRange(image, createFn);
-  for (Address pc = createFn + 4; pc - createFn + 24 <= 0x120 && segment.contains(pc, 24); pc += 4) {
-    if (isPrologue(segment, pc))
-      break;
-    Address addPc{};
-    const auto table = dataAddress(segment, pc, addPc);
-    if (!table || addPc - createFn + 20 > 0x120 || !segment.contains(addPc, 20))
-      continue;
-    const auto base = jumpBase(addPc - 4);
-    if (!base)
-      continue;
-    const auto offsets = reinterpret_cast<const uint8_t *>(table);
-    // 直前の CMP と B.HI が示す上限があれば定数領域の終端より優先する。
-    unsigned limit = 18;
-    if (pc >= createFn + 8 && (word(pc - 4) & 0xff00001f) == 0x54000008 &&
-        (word(pc - 8) & 0xffc0001f) == 0x7100001f)
-      limit = (word(pc - 8) >> 10) & 4095;
-    for (unsigned k = 10; k <= 18 && k + 2 <= limit; ++k) {
-      if (!inside(image.constants, table, k + 3))
-        break;
-      std::array<Address, 3> entries{};
-      for (size_t i = 0; i < entries.size(); ++i)
-        entries[i] = base + offsets[k + i] * 4;
-      if (entries[0] == entries[1] || entries[1] == entries[2] || entries[0] == entries[2])
-        continue;
-      const auto aac = readSinkCase(image, entries, 1);
-      if (!aac.ctor)
-        continue;
-      const auto sbc = readSinkCase(image, entries, 0);
-      const auto opus = readSinkCase(image, entries, 2);
-      if (sbc.size != aac.size || opus.size != aac.size ||
-          sbc.alloc != aac.alloc || opus.alloc != aac.alloc)
-        continue;
-      if (found.ctor) {
-        out.conflictMask |= CtorBit;
+Address conditional(Address pc, unsigned condition) {
+  const auto op = word(pc);
+  if ((op & 0xff00001f) != (0x54000000 | condition)) return 0;
+  return pc + signedValue((op >> 5) & 0x7ffff, 19) * 4;
+}
+
+uint32_t jump(Address from, Address to) {
+  return 0x14000000 | (((to - from) >> 2) & 0x3ffffff);
+}
+
+Address directTarget(Address pc);
+Range functionRange(const Image &image, Address start, size_t limit);
+
+void findInline(const Image &image, Address start, Address ref, Targets &out) {
+  const auto fn = functionRange(image, start, 0x800);
+  if (!fn.contains(ref, 4)) return;
+  Address log = ref + 4;
+  while (fn.contains(log, 4) && log <= ref + 0x30 && !branch(log)) log += 4;
+  if (log > ref + 0x30 || !fn.contains(log, 16) || !image.isCode(branch(log))) return;
+  constexpr uint32_t nop = 0xd503201f;
+  Address create{}, hd{}, lc3{};
+  uint32_t replaceHd = nop;
+  if (word(log + 4) == 0x528000c0 && word(log + 8) == 0x12800001) {
+    // Android 14 は無効な Opus と通常の生成経路が同じ関数を呼ぶ。
+    create = branch(log + 12);
+    if (!create) return;
+    for (auto p = std::max(start, log - 0x200); p + 24 <= ref; p += 4) {
+      const auto reg = (word(p) >> 5) & 31;
+      const auto cmp = 0x7100001f | (reg << 5);
+      if (reg == 31 || word(p) != (cmp | (3 << 10)) || word(p + 8) != (cmp | (5 << 10)) ||
+          word(p + 16) != (cmp | (6 << 10))) continue;
+      const auto skip = conditional(p + 4, 0), skip5 = conditional(p + 12, 0);
+      const auto args = conditional(p + 20, 1);
+      if (args < p + 24 || args + 12 > ref || skip < args + 12 || skip >= ref ||
+          skip5 < args + 12 || skip5 >= ref || skip == skip5 ||
+          word(args) != (0x2a0003e0 | (reg << 16)) ||
+          (word(args + 4) & 0xffe0ffff) != 0x2a0003e1 || branch(args + 8) != create) continue;
+      if (hd) {
+        out.conflictMask |= SupportBit;
         return;
       }
-      found = aac;
-      foundIndex = k;
+      hd = p + 4;
+      lc3 = p + 12;
+      // 優先度指定時は別の CMP から同じ拒否処理に合流する。両経路を一命令で戻す。
+      if (word(skip - 8) == word(p)) {
+        if (conditional(skip - 4, 1) != p + 8 || word(skip) != 0x52800289) return;
+        hd = skip;
+        replaceHd = jump(skip, args);
+      }
     }
+  } else {
+    if ((word(log + 4) & 0xffc0001f) != 0xb9400000) return;
+    auto p = log + 8;
+    // Android 15 は別のレジスタから w0 を設定する経路を飛び越える。
+    if (word(p) == 0x14000002 && (word(p + 4) & 0xffe0ffff) == 0x2a0003e0) p += 8;
+    if (!fn.contains(p, 32) || word(p) != 0x7100141f || word(p + 8) != 0x71000c1f ||
+        conditional(p + 12, 1) != p + 24 || (word(p + 16) & 0xffe0001f) != 0x52800008 ||
+        (word(p + 20) & 0xfc000000) != 0x14000000 ||
+        (word(p + 24) & 0xffc0001f) != 0xb9400001) return;
+    const auto skip = conditional(p + 4, 0);
+    if (!fn.contains(skip, 8) || skip >= ref || directTarget(p + 20) != skip + 4 ||
+        (word(skip) & 0xffe0001f) != 0x52800008) return;
+    create = branch(p + 28);
+    hd = p + 12;
+    lc3 = p + 4;
+    replaceHd = jump(hd, p + 24);
+  }
+  if (!hd || !image.isCode(create) || fn.contains(create, 4) || create == branch(log) ||
+      !isPrologue(codeRange(image, create), create)) return;
+  out.create = create;
+  out.inlineAptxHdPatch = hd;
+  out.inlineLc3Patch = lc3;
+  out.inlineAptxHdOriginal = word(hd);
+  out.inlineLc3Original = word(lc3);
+  out.inlineAptxHdReplacement = replaceHd;
+  out.inlineLc3Replacement = nop;
+  out.gateMask = bit(AptxHd) | bit(Lc3);
+}
+
+std::string_view constant(const Image &image, Address address) {
+  for (auto r : image.constants) {
+    if (!r.contains(address, 1)) continue;
+    auto data = reinterpret_cast<const char *>(address);
+    const auto limit = std::min<size_t>(128, r.end - address);
+    auto length = strnlen(data, limit);
+    if (length < limit) return {data, length};
+    break;
+  }
+  return {};
+}
+
+struct CreateCases {
+  std::array<Address, 19> entries{};
+  size_t initSlot{};
+  bool conflict{};
+  std::array<Address, 3> group(unsigned first, unsigned last) const {
+    return {entries[first], entries[first + 1], entries[last]};
+  }
+};
+
+// 分岐表と比較木を同じ番号表に変換する。初期化失敗時のデストラクタは除く。
+CreateCases createCases(const Image &image, Address create) {
+  CreateCases result{};
+  auto fn = functionRange(image, create, 0x400);
+  bool tableFound = false;
+  unsigned indexReg = 31;
+  for (auto pc = fn.start; fn.contains(pc, 8); pc += 4) {
+    const auto op = word(pc);
+    if ((op & 0xffc003ff) == 0xf9400108 && word(pc + 4) == 0xd63f0100) {
+      const auto slot = (op >> 10) & 4095;
+      if (slot >= 4) {
+        if (result.initSlot) result.conflict = true;
+        result.initSlot = slot;
+      }
+    }
+    if ((op & 0xffc0001f) == 0x7100001f) {
+      auto k = (op >> 10) & 4095;
+      const auto reg = (op >> 5) & 31;
+      if (reg == 31 || k >= result.entries.size()) continue;
+      auto entry = conditional(pc + 4, 0);
+      if (!entry && fn.contains(conditional(pc + 4, 1), 4)) entry = pc + 8;
+      if (!fn.contains(entry, 4) || (word(entry) & 0xffe0001f) != 0x52800000) continue;
+      if (tableFound || (indexReg != 31 && indexReg != reg) || result.entries[k]) result.conflict = true;
+      indexReg = reg;
+      result.entries[k] = entry;
+      continue;
+    }
+    Address add{};
+    auto table = dataAddress(fn, pc, add);
+    if (!table || !fn.contains(add, 20)) continue;
+    const auto base = jumpBase(add - 4);
+    if (!base || !fn.contains(base, 4)) continue;
+    unsigned limit = result.entries.size() - 1;
+    if (pc >= create + 8 && conditional(pc - 4, 8) &&
+        (word(pc - 8) & 0xffc0001f) == 0x7100001f)
+      limit = (word(pc - 8) >> 10) & 4095;
+    else if (pc >= create + 16 && conditional(pc - 8, 8) &&
+             (word(pc - 16) & 0xffc0001f) == 0x7100001f &&
+             (word(pc - 4) & 0xffe0ffe0) == 0x2a0003e0 &&
+             ((word(pc - 4) >> 16) & 31) == ((word(pc - 16) >> 5) & 31))
+      limit = (word(pc - 16) >> 10) & 4095;
+    // Android 14 の後段の表は上限 11 で、先頭の表とは別に全コーデックを生成する。
+    if (limit < 10 || limit >= result.entries.size() ||
+        (add + 20 > create + 0x120 && limit != 11)) continue;
+    if (tableFound || indexReg != 31) result.conflict = true;
+    tableFound = true;
+    for (unsigned k = 0; k <= limit && inside(image.constants, table, k + 1); ++k) {
+      auto entry = base + 4 * reinterpret_cast<const uint8_t *>(table)[k];
+      if (fn.contains(entry, 4)) result.entries[k] = entry;
+    }
+  }
+  return result;
+}
+
+bool ctorReferences(const Image &image, Address ctor, std::string_view name) {
+  auto fn = functionRange(image, ctor, 0x80);
+  for (auto p = fn.start; fn.contains(p, 4) && !branch(p); p += 4) {
+    Address add{};
+    if (constant(image, dataAddress(fn, p, add)) == name) return true;
+  }
+  return false;
+}
+
+void findAacSinkCtor(const Image &image, Address createFn, Targets &out) {
+  const auto cases = createCases(image, createFn);
+  if (cases.conflict) {
+    out.conflictMask |= CtorBit;
+    return;
+  }
+  out.initSlot = cases.initSlot;
+  SinkCase found{};
+  int first = -1, last = -1;
+  for (unsigned k = 8; k + 2 < cases.entries.size(); ++k) {
+    // 旧版では AAC と Opus の間に LDAC が入る。両方の名前を確認して区別する。
+    const auto entries = cases.group(k, k + 2);
+    if (!entries[0] || !entries[1] || !entries[2] || entries[0] == entries[1] ||
+        entries[1] == entries[2] || entries[0] == entries[2]) continue;
+    const auto aac = readSinkCase(image, entries, 1);
+    if (!aac.ctor || ctorReferences(image, aac.ctor, "LDAC SINK")) continue;
+    auto opusIndex = k + 2;
+    auto opus = readSinkCase(image, entries, 2);
+    if (opus.ctor && ctorReferences(image, opus.ctor, "LDAC SINK")) {
+      if (++opusIndex >= cases.entries.size()) continue;
+      opus = readSinkCase(image, cases.group(k, opusIndex), 2);
+      if (!opus.ctor || !ctorReferences(image, opus.ctor, "Opus SINK")) continue;
+    } else if (k < 10) continue;
+    const auto sbc = readSinkCase(image, entries, 0, false);
+    if (sbc.size != aac.size || opus.size != aac.size ||
+        sbc.alloc != aac.alloc || opus.alloc != aac.alloc) continue;
+    if (found.ctor) {
+      out.conflictMask |= CtorBit;
+      return;
+    }
+    found = aac;
+    first = k;
+    last = opusIndex;
   }
   if (found.ctor) {
     out.aacSinkSize = found.size;
     out.aacSinkAlloc = found.alloc;
     out.aacSinkCtor = found.ctor;
-    out.sinkSbcIndex = foundIndex;
-    out.sinkAacIndex = foundIndex + 1;
-    out.sinkOpusIndex = foundIndex + 2;
+    out.sinkSbcIndex = first;
+    out.sinkAacIndex = first + 1;
+    out.sinkOpusIndex = last;
   }
 }
 
@@ -290,7 +446,22 @@ void findHal(const Image &image, Address start, Targets &out) {
       continue;
     const auto getter = branch(pc - 8);
     Address addPc{};
-    const auto info = dataAddress(segment, pc + 8, addPc, 0);
+    auto info = dataAddress(segment, pc + 8, addPc, 0);
+    // Android 14 はループ外でアドレスを確定し、保存レジスタから渡す。
+    if ((word(pc + 8) & 0xffe0ffff) == 0xaa0003e0) {
+      const auto reg = (word(pc + 8) >> 16) & 31;
+      if (reg < 19 || reg > 28) continue;
+      for (auto q = start; q < pc; q += 4) {
+        Address add{};
+        if (auto value = dataAddress(segment, q, add, reg)) {
+          info = value;
+          q = add;
+        } else if ((word(q) & 0x1c000000) != 0x14000000 && invalidatesPage(word(q), reg)) {
+          info = 0;
+        }
+      }
+      addPc = pc + 8;
+    }
     if (!info || !segment.contains(addPc, 8) || word(addPc + 4) != 0xd63f0100)
       continue;
     if (!image.isCode(getter) || getter == start || getter == out.supported ||
@@ -392,6 +563,8 @@ Image findImage() {
 
 Targets resolve(const Image &image) {
   Targets result{};
+  Address opusStart{};
+  uint32_t anchorGates{}, supportedGates{};
   Candidate anchor{}, supported{}, opus{}, update{}, sinkSupported{}, getDecoder{};
   // 最新の関数先頭を保持し、後方探索と文字列の照合を一度の走査にまとめる。
   for (auto segment : image.executable) {
@@ -406,15 +579,17 @@ Targets resolve(const Image &image) {
       }
       Address addPc{};
       const Address data = dataAddress(segment, pc, addPc);
-      if (!data || !inside(image.constants, data, 1))
-        continue;
+      if (!data) continue;
+      const auto label = constant(image, data);
+      if (label.empty()) continue;
       for (size_t i = 0; i < texts.size(); ++i) {
-        const auto size = texts[i].size() + (i == OpusPriority ? 0 : 1);
-        if (!inside(image.constants, data, size) ||
-            std::memcmp(reinterpret_cast<const void *>(data), texts[i].data(), size))
-          continue;
-        if (i == OpusPriority)
+        if (i == OpusPriority || i == HalDisabled) {
+          if (label.find(texts[i]) == std::string_view::npos) continue;
+        } else if (label != texts[i]) continue;
+        if (i == OpusPriority) {
           opus.record(addPc);
+          opusStart = start;
+        }
         if (!start || pc - start > scanWindow) {
           // 関数を同定できない参照が残る場合、単独のアンカーには頼らない。
           if (i == AptxHd)
@@ -424,9 +599,14 @@ Targets resolve(const Image &image) {
         mask |= 1u << i;
         if (i == AptxHd)
           anchor.record(start);
-        result.gateMask |= mask & (bit(AptxHd) | otherGates);
-        if ((mask & bit(AptxHd)) && (mask & otherGates))
-          supported.record(start);
+        // 別関数のログから LHDCv5 対応を推定しない。
+        if (mask & bit(AptxHd)) {
+          anchorGates = mask & (bit(AptxHd) | otherGates);
+          if (mask & otherGates) {
+            supported.record(start);
+            supportedGates = anchorGates;
+          }
+        }
         if ((mask & halMarkers) == halMarkers)
           update.record(start);
         if (i == SinkSupport && rejectsUnsupportedCodec(segment, start))
@@ -441,8 +621,13 @@ Targets resolve(const Image &image) {
       }
     }
   }
-  if (!supported.value)
+  if (!supported.value) {
     supported = anchor;
+    supportedGates = anchorGates;
+  }
+  if (supported.unique()) result.gateMask = supportedGates;
+  if (!supported.value && !supported.conflict && opus.unique() && opusStart)
+    findInline(image, opusStart, opus.unique(), result);
   result.hasAptxHdGate = result.gateMask & bit(AptxHd);
   result.hasLhdcv5Gate = result.gateMask & bit(Lhdcv5);
   result.hasOpusGate = result.gateMask & bit(Opus);
@@ -453,9 +638,9 @@ Targets resolve(const Image &image) {
   if (sinkSupported.conflict) result.conflictMask |= SinkBit;
   if (getDecoder.conflict) result.conflictMask |= DecoderBit;
   result.supported = supported.unique();
-  if (result.supported) {
-    if (opus.unique())
-      result.create = findCreate(image, opus.unique(), result.supported);
+  if (result.supported && opus.unique())
+    result.create = findCreate(image, opus.unique(), result.supported);
+  if (result.supported || result.inlineGates()) {
     if (result.create)
       findAacSinkCtor(image, result.create, result);
     findHal(image, update.unique(), result);
@@ -470,12 +655,477 @@ Targets resolve(const Image &image) {
     result.getDecoder = decoder;
   if (sink && !result.sinkSupported) result.conflictMask |= SinkBit;
   if (decoder && !result.getDecoder) result.conflictMask |= DecoderBit;
-  if (result.supported) result.foundMask |= SupportBit;
+  if (result.supported || result.inlineGates()) result.foundMask |= SupportBit;
   if (result.create) result.foundMask |= CreateBit;
   if (result.update) result.foundMask |= HalBit;
   if (result.sinkSupported) result.foundMask |= SinkBit;
   if (result.getDecoder) result.foundMask |= DecoderBit;
   if (result.aacSinkCtor) result.foundMask |= CtorBit;
   return result;
+}
+
+namespace {
+// ビットの順序は診断用のマスクと共通。生成経路は一組として判定する。
+enum AdaptiveBit : size_t {
+  SourceIndex, SourceValid, PeerValid, UsesRtp, Equals, BuildHeader, Encoder, Adjust,
+  BigData, Name, SampleRate, Depth, Channels, HalConfig, Offload,
+  VendorInit, CodecEquals, Factory, Count,
+  // 以下は関数内の照合専用で、診断用のマスクには含めない。
+  AidlTag, HalAccess, ReturnsName, PacketTimestamp
+};
+static_assert(Factory == AptxAdaptiveTargets::hookCount);
+constexpr std::array<Address AptxAdaptiveTargets::*, Factory> fields{
+    &AptxAdaptiveTargets::vendorSourceCodecIndex, &AptxAdaptiveTargets::vendorIsSourceCodecValid,
+    &AptxAdaptiveTargets::vendorIsPeerSinkCodecValid, &AptxAdaptiveTargets::vendorUsesRtpHeader,
+    &AptxAdaptiveTargets::vendorCodecEquals, &AptxAdaptiveTargets::vendorBuildCodecHeader,
+    &AptxAdaptiveTargets::vendorGetEncoderInterface, &AptxAdaptiveTargets::vendorAdjustCodec,
+    &AptxAdaptiveTargets::vendorGetCodecBitForBigdata, &AptxAdaptiveTargets::codecName,
+    &AptxAdaptiveTargets::getTrackSampleRate, &AptxAdaptiveTargets::getTrackBitsPerSample,
+    &AptxAdaptiveTargets::getTrackChannelCount, &AptxAdaptiveTargets::a2dpCodecToHalConfig,
+    &AptxAdaptiveTargets::btaAvVendorOffloadStart, &AptxAdaptiveTargets::vendorInitCodecConfig,
+    &AptxAdaptiveTargets::a2dpCodecEquals};
+constexpr std::array<std::pair<std::string_view, AdaptiveBit>, 18> markers{{
+    {"A2DP_SourceCodecIndex", SourceIndex}, {"getCodecSpecificConfig", SourceValid},
+    {"A2DP_IsSinkCodecSupported", PeerValid}, {"A2DP_UsesRtpHeader", UsesRtp},
+    {"unsupported codec id 0x{:x}", UsesRtp}, {"A2DP_CodecEquals", CodecEquals},
+    {"A2DP_CodecTypeEquals", Equals}, {"A2DP_InitCodecConfig", VendorInit},
+    {"A2DP_BuildCodecHeader", BuildHeader},
+    {"A2DP_GetEncoderInterface", Encoder}, {"A2DP_AdjustCodec", Adjust},
+    {"A2DP_GetCodecBitForBigdata", BigData}, {"aptX-HD", Name},
+    {"Unknown AAC channel_mode={}", HalConfig}, {"bluetooth-a2dp-aidl", AidlTag}, {"BTAudioCodecStatusAIDL", AidlTag},
+    {"bta_av_offload_codec_builder", Offload}, {"A2DP_GetPacketTimestamp", PacketTimestamp}}};
+
+Address directTarget(Address pc) {
+  const auto op = word(pc);
+  if ((op & 0x7c000000) != 0x14000000) return 0;
+  return pc + signedValue(op & 0x3ffffff, 26) * 4;
+}
+
+Range functionRange(const Image &image, Address start, size_t limit) {
+  auto segment = codeRange(image, start);
+  if (!segment.start) return {};
+  auto end = start + 4;
+  while (end - start < limit && segment.contains(end, 4) && !isPrologue(segment, end))
+    end += 4;
+  return {start, end};
+}
+
+bool immediate(uint32_t op, unsigned value) {
+  return (value < 4096 && (op & 0x7ffffc1f) == (0x7100001f | (value << 10))) ||
+         (op & 0x7fffffe0) == (0x52800000 | (value << 5)) ||
+         (value < 32 && (op & 0x7fff0c10) == (0x7a400800 | (value << 16)));
+}
+
+// BL や関数内の分岐を除き、実行領域にある末尾呼び出し先だけを返す。
+Address externalTail(const Image &image, Range fn, Address pc) {
+  if ((word(pc) & 0xfc000000) != 0x14000000) return 0;
+  const auto target = directTarget(pc);
+  return !fn.contains(target, 4) && image.isCode(target) ? target : 0;
+}
+
+constexpr size_t dispatcherLimit = 0x300;
+
+// w0 の比較先を数える。同じインデックスの再比較や他の引数の比較は含めない。
+bool vendorInitDispatcher(Range fn) {
+  uint32_t indices = 0;
+  for (auto pc = fn.start; pc < fn.end; pc += 4) {
+    const auto op = word(pc);
+    // プロローグのない隣の関数の比較を拾わない。
+    if (op == 0xd65f03c0) break;
+    if ((op & 0xffc003ff) != 0x7100001f) continue;
+    const auto index = (op >> 10) & 4095;
+    if (index >= 2 && index <= 8 && index != 5) indices |= 1u << index;
+  }
+  return std::popcount(indices) >= 4;
+}
+
+// 両方の IE からコーデック種別を読む入口に限る。読み出し先のレジスタは固定しない。
+bool readsBothCodecTypes(Range fn) {
+  bool first = false, second = false;
+  for (auto pc = fn.start; pc < fn.end; pc += 4) {
+    const auto op = word(pc);
+    if ((op & 31) == 31) continue;
+    first |= (op & 0xffffffe0) == 0x39400800;  // 第 1 引数のオフセット 2 を読む。
+    second |= (op & 0xffffffe0) == 0x39400820; // 第 2 引数のオフセット 2 を読む。
+  }
+  return first && second;
+}
+
+struct Dispatcher {
+  bool valid{}, rtp{}, index{}, tail{}, zeroMove{}, oneMove{}, secondArgVendor{};
+};
+
+Dispatcher vendorDispatcher(const Image &image, Range fn) {
+  Dispatcher result{};
+  bool vendor = false, hd = false, aptx = false, one = false;
+  for (auto pc = fn.start; pc < fn.end; pc += 4) {
+    const auto op = word(pc);
+    vendor |= immediate(op, 0xd7);
+    hd |= immediate(op, 0x24);
+    aptx |= immediate(op, 0x4f);
+    one |= immediate(op, 1);
+    result.index |= op == 0x52800060; // aptX HD のインデックスを w0 に返す。
+    result.tail |= externalTail(image, fn, pc) != 0;
+    const auto masked = op & 0xffffffe0;
+    // Equals も [x1, #2] を読むため、[x1, #3] からのベンダー ID 読み出しに限定する。
+    result.secondArgVendor |= masked == 0xb8403020;
+    // 戻り値を一時レジスタで組み立ててから w0 に移す場合もある。
+    result.zeroMove |= masked == 0x2a1f03e0 || masked == 0x52800000;
+    result.oneMove |= masked == 0x52800020;
+  }
+  result.valid = vendor && hd;
+  result.rtp = aptx && one;
+  return result;
+}
+
+// 基底コンストラクタで第 2 引数を保存したレジスタから、各設定の先頭を追跡する。
+AdaptiveLayout deriveLayout(Range parent, size_t size, size_t init, bool codecId) {
+  std::array<size_t, 6> offsets{};
+  size_t count = 0;
+  unsigned index = 1;
+  bool saved = false;
+  unsigned savedOffset = 0;
+  for (auto p = parent.start; parent.contains(p, 4); p += 4) {
+    const auto op = word(p);
+    if (!saved && (op & 0xffffffe0) == 0x2a0103e0 && (op & 31) >= 19 && (op & 31) <= 28) {
+      index = op & 31;
+      saved = true;
+    }
+    // Android 14 では文字列の構築後に元の番号を別レジスタへ読み直す。
+    if (savedOffset && (op & 0xffffffe0) == (0xb9400260 | (savedOffset << 10)))
+      index = op & 31;
+    if ((op & 31) != index || index == 31) continue;
+    size_t offset;
+    if ((op & 0xffc003e0) == 0x29000260 && !(op & (1u << 21))) offset = ((op >> 15) & 63) * 4;
+    else if ((op & 0xffc003e0) == 0xb9000260) offset = ((op >> 10) & 4095) * 4;
+    else continue;
+    if (offset < 0x50) {
+      if ((op & 0xffc003e0) == 0xb9000260) savedOffset = offset / 4;
+      continue;
+    }
+    if (count == offsets.size()) return {};
+    offsets[count++] = offset;
+  }
+  if (count < 5 || init < 4 || init > 14) return {};
+  std::sort(offsets.begin(), offsets.begin() + count);
+  const auto stride = offsets[1] - offsets[0];
+  for (size_t i = 2; i < count; ++i)
+    if (offsets[i] != offsets[0] + i * stride) return {};
+  const auto ota = offsets[0] + count * stride;
+  AdaptiveLayout layout{size, stride, offsets[0] - 8, offsets[0], offsets[1], offsets[2], offsets[3],
+                        ota, ota + avdtCodecSize, ota + 2 * avdtCodecSize,
+                        init + 2, init - 4, init - 1, init, init + 1, codecId};
+  return layout.valid() ? layout : AdaptiveLayout{};
+}
+
+void adaptiveFactory(const Image &image, const Targets &core, AptxAdaptiveTargets &out) {
+  if (!core.create || !core.hasLc3Gate) return;
+  const auto cases = createCases(image, core.create);
+  const auto entries = cases.group(2, 4);
+  if (cases.conflict || !entries[1] || entries[1] == entries[0] || entries[1] == entries[2]) return;
+  const auto hd = readSinkCase(image, entries, 1);
+  if (!hd.ctor || (core.aacSinkAlloc && core.aacSinkAlloc != hd.alloc)) return;
+  out.aptxCodecSize = hd.size;
+  out.aptxAlloc = hd.alloc;
+  out.aptxHdCtor = hd.ctor;
+  auto ctor = functionRange(image, hd.ctor, 0x180);
+  Address parent = 0;
+  bool low = false, codecId = false, legacy = false;
+  AdaptiveLayout layout{};
+  Candidate table{};
+  for (auto p = ctor.start; ctor.contains(p, 4); p += 4) {
+    if (!parent) {
+      const auto op = word(p);
+      // 5 引数版は w2 に aptX HD の ID、4 引数版は w3 に優先度を渡す。
+      if (op == 0x529affe2) low = true;
+      else if (op == 0x72a48002 && low) codecId = true;
+      else if (op == 0x2a0103e3) legacy = true;
+      else if (low && !branch(p) && invalidatesPage(op, 2)) return;
+      parent = branch(p);
+      if (!parent) continue;
+      if (!image.isCode(parent) || parent == hd.ctor || parent == hd.alloc ||
+          codecId == legacy || low != codecId) return;
+      layout = deriveLayout(functionRange(image, parent, 0x240), hd.size, cases.initSlot, codecId);
+      if (!layout.valid()) return;
+      continue;
+    }
+    Address add{};
+    const auto methods = dataAddress(ctor, p, add);
+    const auto bytes = layout.vtableCount * sizeof(Address);
+    if (!methods || methods % sizeof(Address) || !image.canRead(methods, bytes)) continue;
+    const auto reg = word(add) & 31;
+    for (auto q = add + 4; q <= add + 24 && ctor.contains(q, 4); q += 4) {
+      if (word(q) == (0xf9000260 | reg)) {
+        std::array<Address, 16> slots{};
+        std::memcpy(slots.data(), reinterpret_cast<const void *>(methods), bytes);
+        for (size_t i = 0; i < layout.vtableCount; ++i)
+          if (!image.isCode(slots[i])) return;
+        for (auto i : {layout.setConfigSlot, layout.setPeerSlot})
+          if (std::max(slots[i], hd.ctor) - std::min(slots[i], hd.ctor) > 0x10000) return;
+        table.record(methods);
+        break;
+      }
+      if (invalidatesPage(word(q), reg)) break;
+    }
+  }
+  if (table.conflict) out.aptxAdConflictMask |= 1u << Factory;
+  if (!table.unique()) return;
+  out.layout = layout;
+  out.a2dpCodecConfigCtor = parent;
+  out.aptxHdVtable = table.unique();
+  out.aptxAdFoundMask |= 1u << Factory;
+}
+
+struct AdaptiveScan {
+  const Image &image;
+  std::array<Candidate, Count> matches{};
+  Candidate sourceCaller{}, channelSibling{};
+  Address previousHd{}, previousFrame{};
+  std::array<Address, 16> starts{};
+  size_t startCount{};
+
+  void tracks(Range fn) {
+    bool fnSampleRate = false, fnDepth = false, fnChannels = false;
+    bool byte = false;
+    uint32_t frame = 0;
+    for (auto pc = fn.start; pc < fn.end; pc += 4) {
+      auto op = word(pc);
+      if ((op & 0xffffffe0) == 0x39405fe0) byte = true;
+      if ((op & 0xff8003ff) == 0xd10003ff) frame = op;
+      const auto target = externalTail(image, fn, pc);
+      if (!target) continue;
+      auto helper = functionRange(image, target, 0x180);
+      bool hz48 = false, hz44 = false, depth = false, chByte = false;
+      for (auto p = target; p < helper.end; p += 4) {
+        auto instruction = word(p);
+        hz48 |= immediate(instruction, 48000);
+        hz44 |= immediate(instruction, 44100);
+        depth |= instruction == 0x52800300;
+        chByte |= (instruction & 0xffffffe0) == 0x39405fe0;
+      }
+      fnSampleRate |= hz48 && hz44;
+      fnDepth |= depth && !hz48 && !hz44;
+      fnChannels |= chByte && !hz48 && !hz44 && !depth;
+    }
+    // 別コーデックの分岐でも同じバイトを読むため、全分岐を調べてから入口を一つに分類する。
+    if (fnSampleRate) matches[SampleRate].record(fn.start);
+    else if (fnDepth) matches[Depth].record(fn.start);
+    else {
+      if (fnChannels) matches[Channels].record(fn.start);
+      // チャンネル数を示すバイトは、関数本体または末尾分岐先で読み出す。
+      if (previousHd && previousHd == matches[Depth].unique() && frame && frame == previousFrame &&
+          (byte || fnChannels) && fn.start - previousHd <= 0x800) channelSibling.record(fn.start);
+    }
+    previousHd = fn.start;
+    previousFrame = frame;
+  }
+
+  void inspect(Range fn, uint32_t mask, bool hd) {
+    if (!fn.start || fn.end - fn.start > 0x4000) return;
+    if (mask & (1u << CodecEquals)) {
+      // 比較関数にも aptX HD の識別子があるが、トラック情報の取得関数ではない。
+      if (readsBothCodecTypes(fn)) matches[CodecEquals].record(fn.start);
+    } else if (mask & (1u << Name)) {
+      if ((mask & (1u << ReturnsName)) && fn.end - fn.start <= 0x240 &&
+          (hd || vendorDispatcher(image, fn).valid)) matches[Name].record(fn.start);
+    } else if (hd && !(mask & (1u << PacketTimestamp))) {
+      // 隣接するパケット時刻の取得関数も aptX HD の識別子を持つため除外する。
+      tracks(fn);
+    }
+    if (!mask) return;
+    constexpr auto halMask = (1u << HalConfig) | (1u << AidlTag) | (1u << HalAccess);
+    if ((mask & halMask) == halMask) matches[HalConfig].record(fn.start);
+    if ((mask & (1u << Offload)) && startCount < starts.size()) starts[startCount++] = fn.start;
+    else if (mask & (1u << Offload)) matches[Offload].conflict = true;
+    const auto callers = mask & ((1u << Name) - 1);
+    const bool init = mask & (1u << VendorInit);
+    if (!callers && !init) return;
+    for (auto pc = fn.start; pc < fn.end; pc += 4) {
+      auto target = directTarget(pc);
+      if (!target || fn.contains(target, 4) || !image.isCode(target)) continue;
+      const auto callee = functionRange(image, target, dispatcherLimit);
+      // BL のほか、関数先頭への末尾分岐でも同じ比較条件を要求する。
+      if (init && (branch(pc) || isPrologue(codeRange(image, target), target)) &&
+          vendorInitDispatcher(callee)) matches[VendorInit].record(target);
+      if (!callers) continue;
+      const auto dispatcher = vendorDispatcher(image, callee);
+      if (!dispatcher.valid) continue;
+      for (unsigned i = 0; i < Name; ++i) {
+        if (!(callers & (1u << i))) continue;
+        // 同じ呼び出し元がインデックス取得とエンコーダー取得の両方を行う。
+        // 隣接するプロローグなしの RTP 判定は第 2 引数からベンダー ID を読む。
+        if (i == PeerValid && dispatcher.secondArgVendor) continue;
+        if (i == SourceIndex && !dispatcher.index) continue;
+        if (i == Encoder && (dispatcher.index || !dispatcher.tail)) continue;
+        if (i == UsesRtp && !dispatcher.rtp) continue;
+        matches[i].record(target);
+        // オフロードの照合には、別の入口にも同じログがある場合を含めない。
+        if (callers == (1u << SourceIndex)) sourceCaller.record(fn.start);
+      }
+    }
+  }
+
+  void scan(Range segment) {
+    Address start = 0;
+    uint32_t mask = 0;
+    bool hd = false;
+    for (auto pc = segment.start; segment.contains(pc, 4); pc += 4) {
+      if (isPrologue(segment, pc)) {
+        inspect({start, pc}, mask, hd);
+        mask = 0;
+        hd = false;
+        start = pc;
+      }
+      if (!start) continue;
+      auto op = word(pc);
+      const auto access = op & 0xffffffe0;
+      if (access == 0xb9402000 || access == 0xb9405820 || access == 0xb9005820)
+        mask |= 1u << HalAccess;
+      if ((op & 0xffffffe0) == (0x52800000 | (0xd7ff << 5))) {
+        for (auto p = pc + 4; p <= pc + 16 && segment.contains(p, 4); p += 4) {
+          auto next = word(p);
+          if (next == (0x72a00000u | (0x2400 << 5) | (op & 31))) hd = true;
+          if (invalidatesPage(next, op & 31) || isPrologue(segment, p)) break;
+        }
+      }
+      Address add = pc;
+      auto data = (op & 0x9f000000) == 0x10000000 ? pc + adrOffset(op) :
+                  dataAddress(segment, pc, add);
+      if (!data || !inside(image.constants, data, 1)) continue;
+      for (auto [label, index] : markers) {
+        if (!inside(image.constants, data, label.size() + 1) ||
+            std::memcmp(reinterpret_cast<const void *>(data), label.data(), label.size() + 1))
+          continue;
+        mask |= 1u << index;
+        // 比較処理が別関数に分かれている版では、従来通り呼び出し先も調べる。
+        if (index == CodecEquals) mask |= 1u << Equals;
+        // インライン展開された名前の参照と、x0 で名前を返す関数を区別する。
+        if (index == Name && (word(add) & 31) == 0) {
+          // Android 16 は保存レジスタを復帰する共通の出口に分岐する。
+          if (segment.contains(add, 8) && (word(add + 4) & 0xfc000000) == 0x14000000) {
+            auto exit = directTarget(add + 4);
+            if (exit > add && exit - start < 0x240 && segment.contains(exit, 16) &&
+                word(exit) == 0xf9400bf3 && word(exit + 4) == 0xa8c27bfd) {
+              auto restore = exit + (word(exit + 8) == 0xd50323bf ? 12 : 8);
+              if (segment.contains(restore, 8) && word(restore) == 0xf85f8e5e &&
+                  word(restore + 4) == 0xd65f03c0) mask |= 1u << ReturnsName;
+            }
+          }
+          for (auto p = add + 4; p <= add + 8 && segment.contains(p, 4); p += 4) {
+            if (isPrologue(segment, p)) break;
+            if (word(p) == 0xd65f03c0) mask |= 1u << ReturnsName;
+          }
+        }
+        break;
+      }
+    }
+    inspect({start, segment.end & ~Address{3}}, mask, hd);
+  }
+
+  // ログのない関数は同じ実行領域内で前後 0x1000 バイトまで探す。
+  template <typename Visit>
+  void nearby(Address anchor, Visit visit) {
+    const auto segment = codeRange(image, anchor);
+    const auto begin = anchor - std::min<Address>(anchor - segment.start, 0x1000);
+    for (auto pc = begin; segment.contains(pc, 4) && pc <= anchor + 0x1000; pc += 4) {
+      if (pc == anchor || !isPrologue(segment, pc)) continue;
+      const auto fn = functionRange(image, pc, dispatcherLimit);
+      const auto dispatcher = vendorDispatcher(image, fn);
+      if (dispatcher.valid) visit(fn, dispatcher);
+    }
+  }
+
+  void nearbyPeer() {
+    const auto source = matches[SourceValid].unique();
+    if (!source || matches[PeerValid].value) return;
+    // 両方の検証関数が同じヘルパーに末尾分岐することを確認する。
+    const auto fn = functionRange(image, source, dispatcherLimit);
+    std::array<Address, dispatcherLimit / 4> helpers{};
+    size_t count = 0;
+    for (auto pc = source; pc < fn.end; pc += 4)
+      if (auto target = externalTail(image, fn, pc)) helpers[count++] = target;
+    if (!count) return;
+    const auto end = helpers.begin() + count;
+    nearby(source, [&](Range other, Dispatcher dispatcher) {
+      if (!dispatcher.tail) return;
+      for (auto pc = other.start; pc < other.end; pc += 4) {
+        const auto target = externalTail(image, other, pc);
+        if (target && std::find(helpers.begin(), end, target) != end) {
+          matches[PeerValid].record(other.start);
+          break;
+        }
+      }
+    });
+  }
+
+  void nearbyRtp() {
+    const auto peer = matches[PeerValid].unique();
+    const auto source = matches[SourceValid].unique();
+    if ((!peer && !source) || matches[UsesRtp].value) return;
+    nearby(peer ? peer : source, [&](Range fn, Dispatcher dispatcher) {
+      // SSC への末尾分岐がある場合も、第 2 引数の読み出しで識別できる。
+      if (fn.start != source && fn.start != peer && fn.start != matches[Equals].unique() &&
+          dispatcher.rtp && dispatcher.zeroMove && dispatcher.oneMove && dispatcher.secondArgVendor)
+        matches[UsesRtp].record(fn.start);
+    });
+  }
+
+  void finish() {
+    nearbyPeer();
+    nearbyRtp();
+    // 候補がない場合や競合時は、ビット深度と同じフレームを持つ直後の関数に絞る。
+    if (!matches[Channels].unique() && channelSibling.unique()) matches[Channels] = channelSibling;
+    for (size_t i = 0; i < startCount; ++i) {
+      auto fn = functionRange(image, starts[i], 0x4000);
+      unsigned comparisons = 0;
+      bool callsSource = false;
+      for (auto pc = fn.start; pc < fn.end; pc += 4) {
+        const auto callee = branch(pc);
+        if (callee && callee == sourceCaller.unique()) callsSource = true;
+        // Android 16 の呼び出し元にはログがない。ベンダー番号取得への末尾分岐で照合する。
+        if (callee && !callsSource && matches[SourceIndex].unique()) {
+          const auto helper = functionRange(image, callee, dispatcherLimit);
+          for (auto p = helper.start; p < helper.end; p += 4) {
+            if (externalTail(image, helper, p) == matches[SourceIndex].unique()) {
+              callsSource = true;
+              break;
+            }
+          }
+        }
+        auto op = word(pc);
+        if ((op & 0x7fc0001f) == 0x7100001f) {
+          unsigned value = (op >> 10) & 4095;
+          if (value <= 8) comparisons |= 1u << value;
+        }
+      }
+      if (callsSource || (comparisons & 0x15c) == 0x15c) matches[Offload].record(fn.start);
+    }
+  }
+};
+}
+
+AptxAdaptiveTargets resolveAptxAdaptive(const Image &image, const Targets &core) {
+  AptxAdaptiveTargets out{};
+  adaptiveFactory(image, core, out);
+  AdaptiveScan scan{image};
+  for (auto segment : image.executable)
+    if (segment.start) scan.scan(segment);
+  // 個別の HAL 変換しかない旧版では部分一致したフック候補を公開しない。
+  if (core.inlineGates() && !scan.matches[HalConfig].value) return out;
+  scan.finish();
+  for (size_t i = 0; i < fields.size(); ++i) {
+    auto candidate = scan.matches[i];
+    auto target = candidate.unique();
+    if (candidate.conflict) out.aptxAdConflictMask |= 1u << i;
+    if (!target) continue;
+    for (auto p : {core.supported, core.create, core.update, core.getInterface, core.sinkSupported,
+                   core.getDecoder, core.aacSinkCtor, out.aptxAlloc, out.aptxHdCtor, out.a2dpCodecConfigCtor})
+      if (p == target) out.aptxAdConflictMask |= 1u << i;
+    for (size_t j = 0; j < i; ++j)
+      if (out.*fields[j] == target) out.aptxAdConflictMask |= (1u << i) | (1u << j);
+    out.*fields[i] = target;
+    out.aptxAdFoundMask |= 1u << i;
+  }
+  return out;
 }
 }

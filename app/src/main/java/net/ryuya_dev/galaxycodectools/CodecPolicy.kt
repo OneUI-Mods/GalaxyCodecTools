@@ -4,6 +4,7 @@ internal enum class PriorityPreset { STOCK_ORDER, UNIVERSAL_HQ, CUSTOM }
 
 internal data class CodecSettings(
     val masterEnabled: Boolean = true,
+    val unlockAptxAdaptive: Boolean = false,
     val unlockAptxHd: Boolean = true,
     val unlockLhdcv5: Boolean = true,
     val unlockOpus: Boolean = false,
@@ -15,16 +16,19 @@ internal data class CodecSettings(
     val a2dpSinkMode: Boolean = false,
     val unlockSinkOpus: Boolean = false,
     val unlockSinkAac: Boolean = true,
+    // ネイティブの探索結果。ユーザー設定としては保存しない。
+    val lhdcv5Supported: Boolean = true,
 ) {
+    val sscIndex get() = if (lhdcv5Supported) 8 else 7
     val sinkEnabled get() = masterEnabled && a2dpSinkMode
 }
 
 internal object CodecPolicy {
-    // 配列の位置とコーデック番号は Opus 以降でずれる。SSC UHQ の末尾は予約枠。
-    val order = listOf(0, 1, 2, 3, 4, 6, 7, 8, 9)
-    val stock = order.zip(listOf(1001, 2001, 3001, -1, 5001, -1, 5002, 8001, 0)).toMap()
-    val defaults = stock + mapOf(3 to 4001, 6 to 4501)
-    private val universal = mapOf(4 to 9003, 7 to 9002, 3 to 9001, 8 to 8001)
+    // 実機の配列では番号 5 が省略されることがある。SSC UHQ の末尾は予約枠。
+    val order = listOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
+    val stock = order.zip(listOf(1001, 2001, 3001, -1, 5001, -1, -1, 5002, 8001, 0)).toMap()
+    val defaults = stock + mapOf(3 to 4001, 5 to 4201, 6 to 4501)
+    private val universal = mapOf(5 to 9004, 4 to 9003, 7 to 9002, 3 to 9001, 8 to 8001)
 
     // サービス側のマスクは上記の番号と別体系。
     const val CODEC_SBC = 0
@@ -33,6 +37,7 @@ internal object CodecPolicy {
     const val CODEC_APTX_HD = 32
     const val CODEC_LDAC = 64
     const val SSC_UHQ = 512 or 1024
+    const val CODEC_APTX_ADAPTIVE = 2048
     const val CODEC_UNKNOWN = 16384
 
     fun shouldUnlockSinkOpus(settings: CodecSettings): Boolean =
@@ -44,17 +49,31 @@ internal object CodecPolicy {
     // 1000000 は端末側の強制選択に予約されている。
     fun clamp(priority: Int) = priority.coerceIn(1, 999999)
 
-    fun unlock(s: CodecSettings, index: Int) = s.masterEnabled && when (index) {
+    fun hasLhdcv5Gate(status: String): Boolean {
+        val gates = status.split(';').singleOrNull { it.startsWith("gates=0x") } ?: return false
+        val mask = gates.substringAfter("0x").toUIntOrNull(16) ?: return false
+        return mask and 2u != 0u
+    }
+
+    fun unlock(
+        s: CodecSettings, index: Int, lhdcv5Supported: Boolean = s.lhdcv5Supported,
+    ) = s.masterEnabled && when (index) {
         3 -> s.unlockAptxHd
+        5 -> s.unlockAptxAdaptive
         6 -> s.unlockOpus
-        7 -> s.unlockLhdcv5
+        7 -> lhdcv5Supported && s.unlockLhdcv5
         else -> false
     }
 
-    fun priority(s: CodecSettings, index: Int, original: Int = stock[index] ?: 0): Int {
+    fun priority(
+        s: CodecSettings, index: Int, original: Int = stock[index] ?: 0,
+        lhdcv5Supported: Boolean = s.lhdcv5Supported,
+    ): Int {
+        if (!lhdcv5Supported && index >= 7) return original
         if (!s.masterEnabled || index == 9 || index !in stock) return original
-        val unlockable = index == 3 || index == 6 || index == 7
-        if (unlockable && !unlock(s, index)) return -1
+        if (index == 5 && !s.unlockAptxAdaptive) return original
+        val unlockable = index == 3 || index == 5 || index == 6 || (index == 7 && lhdcv5Supported)
+        if (unlockable && !unlock(s, index, lhdcv5Supported)) return -1
         val baseline = if (unlockable && original <= 0) defaults.getValue(index) else original
         return when (s.preset) {
             PriorityPreset.STOCK_ORDER -> baseline
@@ -67,8 +86,9 @@ internal object CodecPolicy {
         source.map { (type, original) -> priority(s, type, original) }
 
     // Samsung が未認識のコーデックに SBC の ID を渡すため、実際の設定から補正する。
-    fun normalizeBigDataCodecId(codecIndex: Int, rawCodecId: Int): Int {
-        if (codecIndex == 6 || codecIndex == 7) return CODEC_UNKNOWN
+    fun normalizeBigDataCodecId(codecIndex: Int, rawCodecId: Int, lhdcv5Supported: Boolean = true): Int {
+        if (codecIndex == 5) return CODEC_APTX_ADAPTIVE
+        if (codecIndex == 6 || (codecIndex == 7 && lhdcv5Supported)) return CODEC_UNKNOWN
         if (rawCodecId != CODEC_SBC && rawCodecId != CODEC_UNKNOWN) return rawCodecId
         return when (codecIndex) {
             1 -> CODEC_AAC
@@ -78,24 +98,31 @@ internal object CodecPolicy {
         }
     }
 
-    fun isOffloadAllowedForCodecIndex(settings: CodecSettings, codecIndex: Int): Boolean? {
+    fun isOffloadAllowedForCodecIndex(
+        settings: CodecSettings, codecIndex: Int, lhdcv5Supported: Boolean = settings.lhdcv5Supported,
+    ): Boolean? {
+        if (!lhdcv5Supported && codecIndex >= 7) return null
         if (!settings.masterEnabled) return null
         return when (codecIndex) {
             6, 7, 9 -> false
             1 -> settings.offloadAac
             3 -> settings.unlockAptxHd && settings.offloadAptxHd
             4 -> settings.offloadLdac
+            5 -> settings.unlockAptxAdaptive
             else -> null
         }
     }
 
     fun isOffloadSupportedCodec(
         s: CodecSettings, id: Int, original: Boolean, activeIndex: Int? = null,
+        lhdcv5Supported: Boolean = s.lhdcv5Supported,
     ): Boolean {
+        if (!lhdcv5Supported && activeIndex == 7) return original
         if (!s.masterEnabled) return original
         // 切り替え中に古いアクティブ設定が残っていても、未知の ID はオフロードしない。
         if (id == CODEC_UNKNOWN) return false
-        if (activeIndex != null) isOffloadAllowedForCodecIndex(s, activeIndex)?.let { return it }
+        if (id == CODEC_APTX_ADAPTIVE) return isOffloadAllowedForCodecIndex(s, 5) == true
+        if (activeIndex != null) isOffloadAllowedForCodecIndex(s, activeIndex, lhdcv5Supported)?.let { return it }
         return original || when (id) {
             CODEC_AAC -> isOffloadAllowedForCodecIndex(s, 1) == true
             CODEC_APTX_HD -> isOffloadAllowedForCodecIndex(s, 3) == true
@@ -117,13 +144,16 @@ internal object CodecPolicy {
         if (s.masterEnabled && s.offloadLdac) uhq else original
 
     fun offloadOrder(s: CodecSettings, original: List<Int?>): List<Int?> {
-        if (!s.masterEnabled || original.isEmpty()) return original
+        if (!s.masterEnabled || (original.isEmpty() && !s.unlockAptxAdaptive)) return original
         val result = original.toMutableList()
-        for ((index, bit) in listOf(1 to CODEC_AAC, 3 to CODEC_APTX_HD, 4 to CODEC_LDAC)) {
+        val candidates = listOf(1 to CODEC_AAC, 3 to CODEC_APTX_HD, 4 to CODEC_LDAC,
+            5 to CODEC_APTX_ADAPTIVE)
+        for ((index, bit) in candidates) {
             if (index in result || !isOffloadSupportedCodec(s, bit, false)) continue
             val slot = result.indexOf(null)
-            if (slot < 0) break
-            result[slot] = index
+            if (slot >= 0) result[slot] = index
+            else if (s.unlockAptxAdaptive) result.add(index)
+            else break
         }
         return result
     }

@@ -11,14 +11,14 @@ Snapdragon 搭載 Samsung Galaxy 向けに、純正 Bluetooth スタック（`li
   - **LHDC v5**（純正スタック内蔵エンコーダを解放）
   - **Opus (A2DP)**（純正 `libopus` エンコーダ解放＋優先度 `-1` 無効化を解除）
   - 既存の **SBC / AAC / aptX / LDAC / SSC** と合わせ、端末内蔵の **全 8 コーデック** を利用可能にします。
-  - ※ **aptX Adaptive / aptX Lossless** は実機解析（Galaxy S26 Ultra / WCN7881）の結果、ADSP エンコーダ（`aptx_adaptive_enc_module.so.1`）・PAL（`CODEC_TYPE_APTX_AD`）・`btaudio_offload_if.so` は `/vendor` に存在するものの、① ARM64 SW エンコーダが存在しない（ADSP 側バイナリは Hexagon DSP 専用）、② `com.android.bluetooth`（`libbluetooth_jni.so`）に `a2dp_vendor_aptx_adaptive` が未収録、③ ベンダー Audio HAL（`audiohalservice.qti` / `libbluetooth_audio_session_aidl.so`）が `CodecType::APTX_ADAPTIVE` を拒否し `getProviderInfo` も `-74` を返す（Zygote 外プロセスのため Xposed/Vector 単体では介入不可）、④ BT コントローラ FW 自体が `a2dp_source_offload_capability_mask = 31 (0x1f)`・`a2dp_offload_v2_support = 0` を返すため、Vector モジュール単体での解放対象外としています。
+  - **aptX Adaptive / Lossless（R2.2）** は追加モジュールを使う ADSP 専用の送信機能です。初期状態ではオフです。Lossless は Adaptive と優先度を共有します。
 - **Snapdragon ADSP ハードウェアオフロード拡張**
   - **aptX HD / AAC / LDAC** の ADSP ハードウェアオフロード経路を有効化できます（`aptX HD` / `aptX` / `AAC` / `SBC` オフロードは実機 RF 検証で `session_type=2` 動作を確認済み。`LDAC` オフロードは QTI Audio HAL の `IsOffloadLdacConfigurationValid` が拒否して無音になる機種があるため既定 OFF・非推奨）。
   - Opus / LHDC v5 使用時の Samsung BigData ID 誤分類（`CODEC_SBC` 誤認による無音化）を自動補正します。
 - **コーデック優先度プリセット＆カスタム順序**
   - `純正順` / `汎用高音質優先` / `カスタム` から選択でき、コーデックごとの優先度を細かく調整できます。
-- **開発者向けオプションの全 8 コーデック一覧表示（`com.android.settings`）**
-  - 開発者向けオプションの「Bluetooth オーディオコーデック」ダイアログに端末対応の全 8 コーデックを表示し、接続先が非対応のコーデックはグレーアウト＋選択不可（`（非対応）`）として安全に表示します。
+- **開発者向けオプションのコーデック一覧表示（`com.android.settings`）**
+  - 開発者向けオプションの「Bluetooth オーディオコーデック」ダイアログに端末側で利用できるコーデックを表示し、接続先が非対応のコーデックはグレーアウト＋選択不可（`（非対応）`）として安全に表示します。
 - **Bluetooth 受信側（A2DP Sink）モード（送信側と共存・BT 再起動不要）**
   - Samsung 標準の `InstantProfile` 機構を利用し、**イヤホン送信（A2DP Source）を生かしたまま** Galaxy を Bluetooth オーディオ受信側として動作させます。
   - **SBC**（純正内蔵）に加え、**AAC（RFC 3016 LATM パーサ＋Android NDK `AMediaCodec` デコーダ注入）** および **Opus（純正内蔵デコーダ解放）** の受信に対応します。iPhone・Mac・Android 端末から AAC で高音質受信できます。
@@ -43,10 +43,26 @@ Snapdragon 搭載 Samsung Galaxy 向けに、純正 Bluetooth スタック（`li
 1. Releases から署名済み release APK をインストールします。
 2. Vector で **Galaxy Codec Tools** を有効にし、適用範囲に以下を選択します：
    - **Bluetooth**（`com.android.bluetooth`）— 必須
-   - **設定**（`com.android.settings`）— 開発者向けオプションの 8 コーデック一覧拡張を使う場合
+   - **設定**（`com.android.settings`）— 開発者向けオプションのコーデック一覧拡張を使う場合
 3. Bluetooth を一度 OFF → ON（または再起動）し、アプリ内の「診断」タブでネイティブフックと Java フックが有効になっていることを確認します。
 
+### aptX Adaptive / Lossless を使う場合
+
+1. Magisk または KernelSU の管理アプリで `GalaxyCodecTools-AptXAdaptive-Companion-v0.3.0.zip` を導入します。[KernelSU](https://kernelsu.org/guide/module.html) では、システムの置換に対応するメタモジュールも必要です。
+2. 端末を再起動し、「追加モジュールの HAL：有効」を確認してから「aptX Adaptive / Lossless（R2.2）」をオンにします。Bluetooth を入れ直し、対応するイヤホンを接続します。
+3. 診断画面でフックの状態を確認します。再生時に HAL 設定とオフロード開始の回数が増えるか確認してください。音が出ない場合はスイッチをオフにして Bluetooth を入れ直します。HAL も元に戻すには追加モジュールを無効化または削除して端末を再起動します。
+
+初回接続時は、イヤホンが Lossless に対応していても、**48 kHz → 96 kHz → 44.1 kHz** の順で最初に対応する周波数を選びます。開発者向けオプションで接続先が対応する周波数を指定すると、その設定が優先されます。
+
+**aptX Lossless（R2.2）は試験機能です。** 「有効（R2.1 / R2.2）」と表示されたら、Lossless 対応イヤホンを接続し、開発者向けオプションで **44.1 kHz** を選択してください。ロスレス伝送（最大 1.2 Mbps）の可否は、端末とイヤホンの QHS 対応状況や電波環境に依存します。無音になる場合は 48 kHz に戻してください。
+
+ADSP への PCM 入力は全レートで **24 ビット固定**です。ADSP は下位 8 ビットがゼロの音声を 16 ビット音源と判別します。診断画面の Lossless カウンターは 44.1 kHz で HAL を設定した回数です。実際の伝送ビットレートやロスレス伝送の成否は確認できません。
+
+追加モジュールは端末内の HAL のコピーに変更を加えます。R2.2 を有効にできない場合も R2.1 は引き続き利用できます。OTA 後に判定箇所を特定できない場合は置換ファイルを削除します。Bluetooth 側の必要なフックが揃わない場合も aptX Adaptive は有効になりません。
+
 ## ビルド
+
+追加モジュールは Android NDK 29 で `bash companion/build_companion.sh` を実行すると `artifacts/` に生成されます。
 
 - 署名付きビルド時は環境変数 `GALAXY_CODEC_SIGNING_PROPERTIES` にリポジトリ外の署名プロパティファイルを指定します。
 
@@ -54,7 +70,7 @@ Snapdragon 搭載 Samsung Galaxy 向けに、純正 Bluetooth スタック（`li
 ./gradlew -Pkotlin.incremental=false :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
 ```
 
-C++ 単体テスト（`ElfScannerTest` / `SinkCodecTest` / `AacLatmParserTest` / `AacSinkDecoderTest`）は `app/src/test/cpp` に配置しています。
+C++ 単体テスト（`AptxAdaptiveCodecTest` / `ElfScannerTest` / `SinkCodecTest` / `AacLatmParserTest` / `AacSinkDecoderTest`）は `app/src/test/cpp` に配置しています。
 
 ## ライセンス
 

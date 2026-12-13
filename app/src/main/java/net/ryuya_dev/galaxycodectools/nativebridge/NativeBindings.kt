@@ -13,6 +13,8 @@ object NativeBindings {
         opusPriority: Int,
     )
 
+    @JvmStatic external fun configureAptxAdaptive(enableAptxAdaptive: Boolean)
+
     @JvmStatic external fun configureSink(enableSinkOpus: Boolean, enableSinkAac: Boolean)
 
     @JvmStatic external fun nativeStatus(): String

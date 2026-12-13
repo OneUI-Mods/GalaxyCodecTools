@@ -14,28 +14,43 @@ internal data class CodecEntry(
     val stock: Int,
     val change: Int,
 ) {
-    val specs get() = "$bitrate kbps  ·  $sampleRate kHz  ·  $depth bit\n$path"
+    fun specs(formatLimit: (String) -> String): String {
+        val rate = if (bitrate.startsWith("up to ")) formatLimit(bitrate.removePrefix("up to ")) else bitrate
+        return "$rate kbps  ·  $sampleRate kHz  ·  $depth bit\n$path"
+    }
 }
 
 internal data class CodecEvidence(
     val supported: Set<Int>,
     val priorities: Map<Int, Int>,
     val offloaded: Set<Int>,
+    val losslessReady: Boolean = false,
 ) {
     companion object {
         fun from(snapshot: Snapshot): CodecEvidence {
+            // 表示用の番号だけを揃え、旧版の SSC を LHDCv5 の利用実績に数えない。
+            val status = snapshot.status
+            val legacy = if ("gates" in status) !CodecPolicy.hasLhdcv5Gate(snapshot.nativeStatus)
+                else snapshot.supportedCodecTypes.split(',').any {
+                    it.startsWith("7=") && SettingsCodecListPolicy.codecIndex(-1, it.substringAfter('=')) == 8
+                }
             fun pairs(text: String) = text.split(',').mapNotNull {
                 val key = it.substringBefore('=').toIntOrNull() ?: return@mapNotNull null
-                key to it.substringAfter('=', "")
+                val displayIndex = if (legacy && key in 7..8) key + 1 else key
+                displayIndex to it.substringAfter('=', "")
             }
             fun priorities(text: String) = pairs(text).mapNotNull { (key, value) ->
                 value.toIntOrNull()?.let { key to it }
             }.toMap()
-            return CodecEvidence(
-                pairs(snapshot.supportedCodecTypes).map { it.first }.toSet(),
-                priorities(snapshot.prioritiesSummary),
-                priorities(snapshot.offloadingSummary).filterValues { it > 0 }.keys,
-            )
+            val supported = pairs(snapshot.supportedCodecTypes).filter { (index, name) ->
+                index != 5 || SettingsCodecListPolicy.codecIndex(-1, name) == 5
+            }.map { it.first }.toSet()
+            val priority = priorities(snapshot.prioritiesSummary)
+            val offloaded = priorities(snapshot.offloadingSummary).filterValues { it > 0 }.keys
+            val r22 = snapshot.properties.lineSequence().any { it == "${SnapdragonGuard.APTX_R22}=true" } ||
+                status["aptx_ad_rate"] == "44100" || (status["aptx_ad_lossless_hits"]?.toLongOrNull() ?: 0L) > 0
+            return CodecEvidence(supported, priority, offloaded,
+                losslessReady = r22 && 5 in supported && 5 in offloaded && (priority[5] ?: 0) > 0)
         }
     }
 }
@@ -82,11 +97,13 @@ internal object CodecCatalog {
             R.string.stock_opus, R.string.change_opus),
         CodecEntry("SSC / SSC UHQ", 8, Category.STOCK_ENHANCEABLE, "88–512¹", "48 / 96", "24", "ADSP / SW",
             R.string.stock_ssc, R.string.change_ssc),
-        CodecEntry("aptX Adaptive", null, Category.UNSUPPORTED, "276–420", "48 / 96", "24", "HAL v2",
+        CodecEntry("aptX Adaptive", 5, Category.UNLOCKABLE, "276–420", "48 / 96", "24", "ADSP (Companion)",
             R.string.stock_adaptive, R.string.change_adaptive),
-        CodecEntry("aptX Lossless", null, Category.UNSUPPORTED, "1000", "44.1", "16", "HAL v2",
+        // Lossless は Adaptive と優先度を共有するため、個別の設定欄は作らない。
+        CodecEntry("aptX Lossless", null, Category.UNLOCKABLE, "up to 1200", "44.1", "24", "ADSP (Companion R2.2)",
             R.string.stock_lossless, R.string.change_lossless),
     )
+    val categories = entries.map { it.category }.toSet()
 
     fun sourceCodecs(report: Snapshot): List<String> {
         val evidence = CodecEvidence.from(report)
@@ -99,11 +116,14 @@ internal object CodecCatalog {
     }
 
     fun state(entry: CodecEntry, evidence: CodecEvidence): CodecState {
+        if (entry.index == null && entry.category == Category.UNLOCKABLE)
+            return if (evidence.losslessReady) CodecState.UNLOCKED_ADSP else CodecState.DISABLED
         val index = entry.index ?: return CodecState.UNSUPPORTED
         val active = if (index == 8) listOf(8, 9) else listOf(index)
         val matches = active.filter { it in evidence.supported && (evidence.priorities[it] ?: -1) > 0 }
         if (matches.isEmpty()) return CodecState.DISABLED
         val adsp = matches.any { it in evidence.offloaded }
+        if (index == 5 && !adsp) return CodecState.DISABLED
         return when (entry.category) {
             Category.UNLOCKABLE -> if (adsp) CodecState.UNLOCKED_ADSP else CodecState.UNLOCKED_SW
             Category.STOCK_ENHANCEABLE -> if (adsp) CodecState.ACTIVE_ADSP else CodecState.ACTIVE_SW

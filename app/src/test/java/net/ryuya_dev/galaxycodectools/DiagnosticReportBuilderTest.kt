@@ -21,10 +21,10 @@ class DiagnosticReportBuilderTest {
             prioritiesSummary = "0=1001", offloadingSummary = "1=2001", supportedCodecTypes = "0=SBC",
             sinkMode = true)
         val logs = List(400) { "event=$it $mac" }
-        val text = DiagnosticReportBuilder.build("0.2.0", 11, device, settings, snapshot, logs, time, Locale.JAPAN)
-        for (field in listOf("Galaxy Codec Tools 0.2.0 (11)", "2026-01-02T03:04:05+09:00", "locale=ja-JP",
+        val text = DiagnosticReportBuilder.build("0.3.0", 12, device, settings, snapshot, logs, time, Locale.JAPAN)
+        for (field in listOf("Galaxy Codec Tools 0.3.0 (12)", "2026-01-02T03:04:05+09:00", "locale=ja-JP",
             "Model=SM-S928", "One UI=6.1", "Fingerprint=<MAC>", "com.android.bluetooth=14", "com.android.settings=14",
-            "masterEnabled=true", "preset=CUSTOM", "custom={4=100}", "offloadLdac=false", "unlockSinkAac=true",
+            "masterEnabled=true", "unlockAptxAdaptive=false", "preset=CUSTOM", "custom={4=100}", "offloadLdac=false", "unlockSinkAac=true",
             "state=partial", "scan_mask=0x3", "rva_sup=0x100", "opus_hits=2", "peer=<MAC>", "radio=<MAC>",
             "hooks=codec.init", "missingHooks=codec.cleanup", "supportedCodecTypes=0=SBC", "prioritiesSummary=0=1001",
             "offloadingSummary=1=2001", "sinkMode=true", "event=0 <MAC>", "event=399 <MAC>")) {
@@ -36,5 +36,19 @@ class DiagnosticReportBuilderTest {
 
     @Test fun suggestedFileName() {
         assertEquals("galaxy-codec-tools-diag-20260102-030405.txt", DiagnosticReportBuilder.fileName(time))
+    }
+
+    @Test fun adaptiveDiagnosticsIncludeCompanionAndNativeCounters() {
+        val props = mapOf("debug.galaxycodectools.aptx_ad_hal" to "1")
+        assertTrue(SnapdragonGuard.aptxAdaptiveCompanionActive(props))
+        assertFalse(SnapdragonGuard.aptxAdaptiveCompanionActive(emptyMap()))
+        val status = "aptx_ad_ready=1;aptx_ad_mask=0x3ffff;aptx_ad_conflicts=0;aptx_ad_hits=3;" +
+            "aptx_ad_hal_hits=2;aptx_ad_offload_hits=1;rva_vendor_init=0x100;rva_codec_equals=0x200;" +
+            "aptx_ad_lossless_hits=1;aptx_ad_rate=44100"
+        val report = DiagnosticReportBuilder.build("0.3.0", 12, props, CodecSettings(unlockAptxAdaptive = true),
+            Snapshot(pid = 1, nativeStatus = status), emptyList())
+        assertTrue("15:vendor_init 16:codec_equals 17:factory" in report)
+        for (field in status.split(';') + "unlockAptxAdaptive=true" + "debug.galaxycodectools.aptx_ad_hal=1")
+            assertTrue(field, field in report.lines())
     }
 }

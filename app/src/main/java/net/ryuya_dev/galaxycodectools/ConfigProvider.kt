@@ -66,7 +66,15 @@ class ConfigProvider : ContentProvider() {
             throw SecurityException("UID $uid")
         }
         return when (method) {
-            "read" -> store.read()
+            "read" -> store.read().apply {
+                if (uid == Process.SYSTEM_UID) {
+                    val report = store.snapshot()
+                    val status = report.status
+                    putBoolean("adaptiveReady", status["aptx_ad_ready"] == "1" &&
+                        status["state"] in setOf("installed", "partial") &&
+                        report.properties.lineSequence().any { it == "${SnapdragonGuard.COMPANION}=1" })
+                }
+            }
             "report" -> {
                 store.report(Snapshot.from(extras ?: return null))
                 Bundle.EMPTY

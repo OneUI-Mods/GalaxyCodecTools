@@ -1,13 +1,19 @@
 #include "ElfScanner.h"
+#include "AptxAdaptiveCodec.h"
 #include "NativeHookApi.h"
 #include "AacSinkDecoder.h"
 #include "SinkCodecPolicy.h"
 #include <algorithm>
+#ifdef __ANDROID__
+#include <android/api-level.h>
+#endif
 #include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <jni.h>
 #include <new>
+#include <sys/mman.h>
+#include <unistd.h>
 
 using namespace codec;
 
@@ -41,6 +47,114 @@ Targets targets{};
 
 bool enabled() { return ready.load() && masterEnabled.load(); }
 
+std::atomic<bool> unlockAptxAdaptive{false}, aptxAdReady{false}, adaptiveExamined{false};
+std::atomic<uint64_t> aptxAdHits{}, aptxAdHalHits{}, aptxAdOffloadHits{};
+std::atomic<uint64_t> aptxAdInitHits{}, aptxAdEqualsHits{}, aptxAdLosslessHits{};
+std::atomic<int> aptxAdRate{0};
+AptxAdaptiveTargets adaptive{};
+using Info = const uint8_t *;
+using IntQuery = int (*)(Info);
+using Valid = bool (*)(Info);
+std::atomic<IntQuery> originalIndex{}, originalBit{}, originalRate{}, originalDepth{}, originalChannels{};
+std::atomic<Valid> originalSourceValid{}, originalPeerValid{};
+std::atomic<bool (*)(bool, Info)> originalRtp{};
+std::atomic<bool (*)(Info, Info)> originalVendorCodecTypeEquals{}, originalA2dpCodecEquals{};
+std::atomic<bool (*)(int, uint8_t *)> originalVendorInitCodecConfig{};
+std::atomic<bool (*)(Info, void *, uint16_t)> originalHeader{};
+std::atomic<const void *(*)(Info)> originalEncoder{};
+std::atomic<bool (*)(uint8_t *)> originalAdjust{};
+std::atomic<const char *(*)(Info)> originalName{};
+std::atomic<bool (*)(Info, uint8_t *)> originalHalConfig{};
+std::atomic<void (*)(void *, void *)> originalOffload{};
+thread_local bool g_inOffloadStart{};
+
+bool adaptiveEnabled() { return enabled() && unlockAptxAdaptive && aptxAdReady; }
+bool adaptiveInfo(Info info) { return adaptiveEnabled() && isAptxAdaptiveCodecInfo(info); }
+
+// 登録中は元関数が未公開の場合がある。失敗時は追加経路を使わない。
+template<class F, class... Args> auto delegate(const std::atomic<F> &slot, Args... args) {
+  auto original = slot.load();
+  return original ? original(args...) : decltype(original(args...)){};
+}
+
+void btaAvVendorOffloadStartHook(void *control, void *data) {
+  struct Scope {
+    bool saved = g_inOffloadStart;
+    Scope() { g_inOffloadStart = true; }
+    ~Scope() { g_inOffloadStart = saved; }
+  } scope;
+  if (auto original = originalOffload.load()) original(control, data);
+}
+
+int vendorSourceCodecIndexHook(Info info) {
+  if (!adaptiveInfo(info)) return delegate(originalIndex, info);
+  if (!g_inOffloadStart) return 5;
+  // コントローラに渡すフレーム形式の選択時だけ aptX HD と同じ番号を使う。
+  ++aptxAdOffloadHits;
+  return 3;
+}
+
+bool sourceValid(Info info) { return adaptiveInfo(info) || delegate(originalSourceValid, info); }
+bool peerValid(Info info) { return adaptiveInfo(info) || delegate(originalPeerValid, info); }
+bool usesRtp(bool protection, Info info) {
+  return adaptiveInfo(info) || delegate(originalRtp, protection, info);
+}
+bool vendorCodecTypeEquals(Info a, Info b) {
+  // ローカル SEP の検索では送信能力と交渉済み設定を照合するため、種別だけを比較する。
+  const bool left = adaptiveInfo(a);
+  const bool right = adaptiveInfo(b);
+  if (left || right) return left && right;
+  return delegate(originalVendorCodecTypeEquals, a, b);
+}
+bool vendorInitCodecConfigHook(int index, uint8_t *config) {
+  if (!adaptiveEnabled() || index != 5) return delegate(originalVendorInitCodecConfig, index, config);
+  if (!config) return false;
+  // AvdtpSepConfig の先頭にある codec_info だけを書き換える。
+  const auto &caps = aptxAdaptiveSourceCaps();
+  std::memcpy(config, caps.data(), caps.size());
+  ++aptxAdInitHits;
+  return true;
+}
+bool a2dpCodecEqualsHook(Info a, Info b) {
+  if (!adaptiveInfo(a) || !isAptxAdaptiveCodecInfo(b)) return delegate(originalA2dpCodecEquals, a, b);
+  ++aptxAdEqualsHits;
+  return aptxAdaptiveCodecEquals(a, b);
+}
+bool buildHeader(Info info, void *buffer, uint16_t frames) {
+  return adaptiveInfo(info) || delegate(originalHeader, info, buffer, frames);
+}
+const void *getEncoder(Info info) {
+  return adaptiveInfo(info) ? adaptiveEncoder() : delegate(originalEncoder, info);
+}
+bool adjust(uint8_t *info) { return adaptiveInfo(info) || delegate(originalAdjust, info); }
+int bigDataBit(Info info) { return adaptiveInfo(info) ? 2048 : delegate(originalBit, info); }
+const char *codecName(Info info) {
+  return adaptiveInfo(info) ? adaptiveName : delegate(originalName, info);
+}
+int trackRate(Info info) {
+  return adaptiveInfo(info) ? adaptiveSampleRate(info) : delegate(originalRate, info);
+}
+int trackDepth(Info info) { return adaptiveInfo(info) ? adaptivePcmBits : delegate(originalDepth, info); }
+int trackChannels(Info info) { return adaptiveInfo(info) ? 2 : delegate(originalChannels, info); }
+
+bool a2dpCodecToHalConfigHook(Info config, uint8_t *hal) {
+  if (adaptiveEnabled() && config && hal) {
+    int type;
+    std::memcpy(&type, config + 0x20, sizeof(type));
+    if (type == 5) {
+      if (!buildAptxAdaptiveHalConfig(config, hal, reinterpret_cast<Alloc>(adaptive.aptxAlloc)))
+        return false;
+      ++aptxAdHalHits;
+      int sampleRateHz;
+      std::memcpy(&sampleRateHz, hal + 0x18, sizeof(sampleRateHz));
+      aptxAdRate = sampleRateHz;
+      if (sampleRateHz == 44100) ++aptxAdLosslessHits;
+      return true;
+    }
+  }
+  return delegate(originalHalConfig, config, hal);
+}
+
 bool hasAacSinkCtor() {
   return targets.sinkAacIndex >= 0 && targets.aacSinkAlloc && targets.aacSinkCtor && targets.aacSinkSize;
 }
@@ -52,11 +166,15 @@ bool hasAacSinkPath() {
 
 bool supported(int index) noexcept {
   if (enabled()) {
+    if (index == 5 && unlockAptxAdaptive && aptxAdReady) {
+      ++aptxAdHits;
+      return true;
+    }
     if (index == 3 && unlockAptxHd) {
       ++hdHits;
       return true;
     }
-    if (index == 7 && unlockLhdcv5) {
+    if (index == 7 && targets.hasLhdcv5Gate && unlockLhdcv5) {
       ++lhdcHits;
       return true;
     }
@@ -119,10 +237,36 @@ void *createCodec(int index, int priority) noexcept {
   }
   void *obj = nullptr;
   try {
+    // インラインの拒否分岐を通過した場合も、無効な番号を純正の生成処理に渡さない。
+    const bool inlined = targets.inlineGates();
+    if (inlined && index == 3) {
+      if (!enabled() || !unlockAptxHd) return nullptr;
+      ++hdHits;
+    }
+    const bool useAdaptive = index == 5 && adaptiveEnabled();
+    if (inlined && index == 5 && !useAdaptive) return nullptr;
+    if (useAdaptive) {
+      if (inlined) ++aptxAdHits;
+#ifdef __ANDROID__
+      // 実行端末の API レベルで setCodecConfig の戻り値を切り替える。
+      const bool setConfigReturnsStatus = android_get_device_api_level() >= 35;
+#else
+      constexpr bool setConfigReturnsStatus = true;
+#endif
+      return createAptxAdaptive(priority, reinterpret_cast<Alloc>(adaptive.aptxAlloc),
+                                adaptive.a2dpCodecConfigCtor, adaptive.aptxHdVtable,
+                                setConfigReturnsStatus, adaptive.layout);
+    }
     auto original = originalCreate.load();
     if (!original)
       return nullptr;
     auto result = original(index, priority);
+    // 独立した対応判定がない世代は生成成功時に登録数を記録する。
+    if (inlined && result && enabled()) {
+      if (index == 6 && unlockOpus) ++opusHits;
+      if (index == targets.sinkOpusIndex && unlockSinkOpus) ++sinkOpusHits;
+      if (index == targets.sinkAacIndex && unlockSinkAac && hasAacSinkPath()) ++sinkAacHits;
+    }
     if (result || !enabled() || !unlockSinkAac || !hasAacSinkPath() ||
         index != targets.sinkAacIndex)
       return result;
@@ -132,6 +276,7 @@ void *createCodec(int index, int priority) noexcept {
     if (!obj)
       return nullptr;
     reinterpret_cast<SinkCtor>(targets.aacSinkCtor)(obj, priority);
+    if (inlined) ++sinkAacHits;
     ++sinkAacCtorHits;
     return obj;
   } catch (...) {
@@ -165,12 +310,13 @@ void updateHal(void *info) noexcept {
 }
 
 struct Transaction {
-  void *installed[5]{};
+  void *installed[AptxAdaptiveTargets::hookCount]{};
   size_t count{};
 
   template <class F, class G> bool add(Address address, F replacement, std::atomic<G> &original) {
     if (!address)
       return true;
+    if (count == std::size(installed)) return false;
     void *backup = nullptr;
     auto entry = reinterpret_cast<void *>(address);
     if (installHook.load()(entry, reinterpret_cast<void *>(replacement), &backup) != 0)
@@ -194,6 +340,78 @@ struct Transaction {
   }
 };
 
+void installAdaptiveHooks(const AptxAdaptiveTargets &t) noexcept {
+  if (!t.complete()) return;
+  Transaction tx{};
+  try {
+    if (tx.add(t.vendorSourceCodecIndex, vendorSourceCodecIndexHook, originalIndex) &&
+        tx.add(t.vendorIsSourceCodecValid, sourceValid, originalSourceValid) &&
+        tx.add(t.vendorIsPeerSinkCodecValid, peerValid, originalPeerValid) &&
+        tx.add(t.vendorUsesRtpHeader, usesRtp, originalRtp) &&
+        tx.add(t.vendorCodecEquals, vendorCodecTypeEquals, originalVendorCodecTypeEquals) &&
+        tx.add(t.vendorBuildCodecHeader, buildHeader, originalHeader) &&
+        tx.add(t.vendorGetEncoderInterface, getEncoder, originalEncoder) &&
+        tx.add(t.vendorAdjustCodec, adjust, originalAdjust) &&
+        tx.add(t.vendorGetCodecBitForBigdata, bigDataBit, originalBit) &&
+        tx.add(t.codecName, codecName, originalName) &&
+        tx.add(t.getTrackSampleRate, trackRate, originalRate) &&
+        tx.add(t.getTrackBitsPerSample, trackDepth, originalDepth) &&
+        tx.add(t.getTrackChannelCount, trackChannels, originalChannels) &&
+        tx.add(t.a2dpCodecToHalConfig, a2dpCodecToHalConfigHook, originalHalConfig) &&
+        tx.add(t.btaAvVendorOffloadStart, btaAvVendorOffloadStartHook, originalOffload) &&
+        tx.add(t.vendorInitCodecConfig, vendorInitCodecConfigHook, originalVendorInitCodecConfig) &&
+        tx.add(t.a2dpCodecEquals, a2dpCodecEqualsHook, originalA2dpCodecEquals) &&
+        tx.count == AptxAdaptiveTargets::hookCount) {
+      aptxAdReady = true;
+      return;
+    }
+  } catch (...) {
+  }
+  tx.rollback();
+}
+
+// 無効時は探索も登録もしない。起動後の初回有効化でも既存フックは再登録しない。
+void attemptAdaptive() noexcept {
+  if (!enabled() || !targets.create || !unlockAptxAdaptive || adaptiveExamined) return;
+  adaptive = resolveAptxAdaptive(image, targets);
+  adaptiveExamined = true;
+  installAdaptiveHooks(adaptive);
+}
+
+// 二つの分岐を同じ保護範囲で処理し、途中で失敗した場合は両方とも元に戻す。
+using Protect = int (*)(void *, size_t, int);
+bool patchInlineGates(const Image &im, const Targets &t, Protect protect = mprotect) noexcept {
+  const auto hd = t.inlineAptxHdPatch, lc3 = t.inlineLc3Patch;
+  const auto first = std::min(hd, lc3), last = std::max(hd, lc3);
+  const auto pageSize = sysconf(_SC_PAGESIZE);
+  if (!t.inlineGates() || pageSize <= 0 || first == last || last - first > 0x200 ||
+      !im.isCode(first) || !im.isCode(last)) return false;
+  const auto page = first - first % pageSize;
+  auto memory = reinterpret_cast<void *>(page);
+  const auto length = (1 + (last - page) / pageSize) * pageSize;
+  auto a = reinterpret_cast<uint32_t *>(hd), b = reinterpret_cast<uint32_t *>(lc3);
+  const auto rx = PROT_READ | PROT_EXEC;
+  if (protect(memory, length, rx | PROT_WRITE) != 0) return false;
+  const auto flush = [&] {
+    __builtin___clear_cache(reinterpret_cast<char *>(first), reinterpret_cast<char *>(last + 4));
+  };
+  // 他の変更と競合した場合はその命令を上書きしない。
+  const auto swap = [](uint32_t *p, uint32_t before, uint32_t after) {
+    return __atomic_compare_exchange_n(p, &before, after, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+  };
+  if (swap(a, t.inlineAptxHdOriginal, t.inlineAptxHdReplacement)) {
+    if (swap(b, t.inlineLc3Original, t.inlineLc3Replacement)) {
+      flush();
+      if (protect(memory, length, rx) == 0) return true;
+      swap(b, t.inlineLc3Replacement, t.inlineLc3Original);
+    }
+    swap(a, t.inlineAptxHdReplacement, t.inlineAptxHdOriginal);
+    flush();
+  }
+  protect(memory, length, rx);
+  return false;
+}
+
 void installTargets() noexcept {
   Transaction tx{};
   try {
@@ -201,10 +419,12 @@ void installTargets() noexcept {
         tx.add(targets.create, createCodec, originalCreate) &&
         tx.add(targets.update, updateHal, originalUpdate) &&
         tx.add(targets.sinkSupported, sinkCodecSupported, originalSinkSupported) &&
-        tx.add(targets.getDecoder, getDecoderInterface, originalGetDecoder)) {
+        tx.add(targets.getDecoder, getDecoderInterface, originalGetDecoder) &&
+        (targets.supported || patchInlineGates(image, targets))) {
       ready = true;
       state = targets.create && targets.update && targets.sinkSupported && targets.getDecoder
                   ? "installed" : "partial";
+      attemptAdaptive();
       return;
     }
   } catch (...) {
@@ -214,8 +434,11 @@ void installTargets() noexcept {
 }
 
 void attempt() noexcept {
-  if (!masterEnabled || !installHook.load() || examined)
+  if (!masterEnabled || !installHook.load()) return;
+  if (examined) {
+    attemptAdaptive();
     return;
+  }
   const auto candidate = findImage();
   if (!candidate.found) {
     state = "waiting_library";
@@ -224,7 +447,7 @@ void attempt() noexcept {
   image = candidate;
   targets = resolve(image);
   examined = true;
-  if (!targets.supported) {
+  if (!targets.supported && (!targets.inlineGates() || targets.conflictMask)) {
     state = "signature_not_found";
     return;
   }
@@ -282,9 +505,17 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureSink(
   unlockSinkAac = enableSinkAac;
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxAdaptive(
+    JNIEnv *, jclass, jboolean enable) {
+  unlockAptxAdaptive = enable;
+  if (enable && !adaptiveExamined) requestInstall();
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JNIEnv *env, jclass) {
-  char buffer[1536];
+  char buffer[2048];
+  const auto ad = adaptiveExamined ? adaptive : AptxAdaptiveTargets{};
   // 探索完了が公開されるまでは書き込み中の構造体に触れない。
   const bool scanned = examined.load();
   const Targets scan = scanned ? targets : Targets{};
@@ -294,16 +525,21 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
   const bool active = ready.load();
   std::snprintf(
       buffer, sizeof(buffer),
-      "state=%s;build_id=%s;is_supported=%d;create_codec=%d;update_hal=%d;"
+      "state=%s;build_id=%s;is_supported=%d;inline_gates=%d;create_codec=%d;update_hal=%d;"
       "sink_sbc_idx=%d;sink_aac_idx=%d;sink_opus_idx=%d;scan_mask=0x%x;conflicts=0x%x;gates=0x%x;"
       "rva_sup=0x%llx;rva_create=0x%llx;rva_hal=0x%llx;rva_sink_sup=0x%llx;"
       "rva_sink_dec=0x%llx;rva_aac_ctor=0x%llx;"
       "aptx_hd_hits=%llu;lhdcv5_hits=%llu;opus_hits=%llu;priority_hits=%llu;hal_hits=%llu;"
+      "aptx_ad_ready=%d;aptx_ad_mask=0x%x;aptx_ad_conflicts=0x%x;aptx_ad_hits=%llu;"
+      "aptx_ad_hal_hits=%llu;aptx_ad_offload_hits=%llu;rva_hal_cfg=0x%llx;rva_offload_start=0x%llx;"
+      "aptx_ad_init_hits=%llu;aptx_ad_equals_hits=%llu;rva_vendor_init=0x%llx;rva_codec_equals=0x%llx;"
       "sink_opus_hits=%llu;sink_supported=%d;sink_codec_hits=%llu"
       ";sink_aac_hits=%llu;sink_decoder=%d;sink_aac_decoder_hits=%llu"
-      ";sink_aac_ctor=%d;sink_aac_ctor_hits=%llu",
+      ";sink_aac_ctor=%d;sink_aac_ctor_hits=%llu"
+      ";aptx_ad_lossless_hits=%llu;aptx_ad_rate=%d",
       masterEnabled ? state.load() : "disabled", scanned ? image.buildId : "",
-      active && originalSupport.load(), active && originalCreate.load(),
+      active && ((scan.supported && originalSupport.load()) || (scan.inlineGates() && originalCreate.load())),
+      active && scan.inlineGates(), active && originalCreate.load(),
       active && originalUpdate.load(), scan.sinkSbcIndex, scan.sinkAacIndex, scan.sinkOpusIndex,
       scan.foundMask, scan.conflictMask, scan.gateMask, rva(scan.supported), rva(scan.create),
       rva(scan.update), rva(scan.sinkSupported), rva(scan.getDecoder), rva(scan.aacSinkCtor),
@@ -312,10 +548,19 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       static_cast<unsigned long long>(opusHits.load()),
       static_cast<unsigned long long>(priorityHits.load()),
       static_cast<unsigned long long>(halHits.load()),
+      aptxAdReady.load(), ad.aptxAdFoundMask, ad.aptxAdConflictMask,
+      static_cast<unsigned long long>(aptxAdHits.load()),
+      static_cast<unsigned long long>(aptxAdHalHits.load()),
+      static_cast<unsigned long long>(aptxAdOffloadHits.load()),
+      rva(ad.a2dpCodecToHalConfig), rva(ad.btaAvVendorOffloadStart),
+      static_cast<unsigned long long>(aptxAdInitHits.load()),
+      static_cast<unsigned long long>(aptxAdEqualsHits.load()),
+      rva(ad.vendorInitCodecConfig), rva(ad.a2dpCodecEquals),
       static_cast<unsigned long long>(sinkOpusHits.load()), active && originalSinkSupported.load(),
       static_cast<unsigned long long>(sinkCodecHits.load()),
       static_cast<unsigned long long>(sinkAacHits.load()), active && originalGetDecoder.load(),
       static_cast<unsigned long long>(sinkAacDecoderHits.load()), active && hasAacSinkCtor(),
-      static_cast<unsigned long long>(sinkAacCtorHits.load()));
+      static_cast<unsigned long long>(sinkAacCtorHits.load()),
+      static_cast<unsigned long long>(aptxAdLosslessHits.load()), aptxAdRate.load());
   return env->NewStringUTF(buffer);
 }

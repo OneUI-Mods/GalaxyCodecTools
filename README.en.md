@@ -11,14 +11,14 @@ A Vector (libxposed API 102) + native hook module for Snapdragon-powered Samsung
   - **LHDC v5** (unlocks the built-in stack encoder)
   - **Opus (A2DP)** (unlocks the built-in `libopus` encoder and removes the forced `-1` priority override)
   - Together with **SBC / AAC / aptX / LDAC / SSC**, all **8 built-in codecs** become available.
-  - *Note:* **aptX Adaptive / aptX Lossless** remain outside the scope of a standalone Vector module. Live binary inspection on Galaxy S26 Ultra (WCN7881) confirmed that while Hexagon ADSP (`aptx_adaptive_enc_module.so.1`), PAL (`CODEC_TYPE_APTX_AD`), and `btaudio_offload_if.so` are present in `/vendor`, four independent blockers prevent pure Xposed/Vector activation: (1) no ARM64 software encoder exists (`libaptXAdaptiveEnc*.so` are `EM_QDSP6` Hexagon DSP ELFs), (2) `libbluetooth_jni.so` does not include `a2dp_vendor_aptx_adaptive`, (3) vendor `audiohalservice.qti` (`libbluetooth_audio_session_aidl.so`, outside Zygote) hard-rejects `CodecType::APTX_ADAPTIVE` and returns `STATUS_UNKNOWN_TRANSACTION (-74)` for `getProviderInfo`, and (4) BT controller firmware reports `a2dp_source_offload_capability_mask = 31 (0x1f)` and `a2dp_offload_v2_support = 0`.
+  - **aptX Adaptive / Lossless (R2.2)** adds an ADSP-only Source option with the HAL companion. It defaults to off. Lossless shares the Adaptive priority setting.
 - **Snapdragon ADSP Hardware Offload Extensions**
   - Enables ADSP hardware offload paths for **aptX HD**, **AAC**, and **LDAC** (`aptX HD`, `aptX`, `AAC`, and `SBC` offload verified live over RF with `session_type=2` on SM8850; `LDAC` offload defaults to OFF because QTI Audio HAL's `IsOffloadLdacConfigurationValid` rejects it on affected builds, resulting in silence).
   - Normalizes Samsung BigData codec IDs for Opus / LHDC v5 so AudioFlinger never opens a mismatched offload session.
 - **Codec Priority Presets & Custom Ordering**
   - Choose between `Stock Order`, `Universal HQ`, or per-codec `Custom` priorities.
-- **Full 8-Codec Developer Options Dialog (`com.android.settings`)**
-  - Lists all 8 device-supported codecs in Developer Options → *Bluetooth Audio Codec*, with unsupported codecs for the connected device safely grayed out and non-selectable.
+- **Developer Options Codec Dialog (`com.android.settings`)**
+  - Lists device-supported codecs in Developer Options → *Bluetooth Audio Codec*, with unsupported codecs for the connected device safely grayed out and non-selectable.
 - **Bluetooth Receiver (A2DP Sink) Mode (Coexists with A2DP Source, No BT Reboot Required)**
   - Uses Samsung's built-in `InstantProfile` mechanism so Galaxy can act as an A2DP Sink **without disabling normal A2DP Source earphone playback**.
   - Supports **SBC** (built-in), **AAC** (via custom RFC 3016 LATM bitstream parser + Android NDK `AMediaCodec` decoder injection — ideal for iPhone, Mac, and Android senders), and **Opus** (unlocks the built-in decoder).
@@ -43,10 +43,26 @@ A Vector (libxposed API 102) + native hook module for Snapdragon-powered Samsung
 1. Install the signed release APK from Releases.
 2. Enable **Galaxy Codec Tools** in Vector and select the scopes:
    - **Bluetooth** (`com.android.bluetooth`) — required
-   - **Settings** (`com.android.settings`) — optional, for the 8-codec Developer Options dialog
+   - **Settings** (`com.android.settings`) — optional, for the Developer Options codec dialog
 3. Toggle Bluetooth OFF and ON once, then check the **Diagnostics** tab inside the app to confirm hooks are active.
 
+### Using aptX Adaptive / Lossless
+
+1. Install `GalaxyCodecTools-AptXAdaptive-Companion-v0.3.0.zip` in Magisk or KernelSU Manager. [KernelSU](https://kernelsu.org/guide/module.html) also needs a metamodule that mounts system overlays.
+2. Reboot, check for **Companion HAL: Active**, then enable **aptX Adaptive / Lossless (R2.2)**. Restart Bluetooth and connect compatible headphones.
+3. Check the Adaptive hook status in Diagnostics. During playback, look for increases in the HAL configuration and offload start counters. If audio is silent, turn the switch off and restart Bluetooth. To restore the stock HAL, disable or remove the companion and reboot.
+
+On first connection, Adaptive prefers **48 kHz**, then **96 kHz**, then **44.1 kHz**, even with Lossless headphones. A sample rate selected in Developer options takes priority if the headphones support it.
+
+**aptX Lossless (R2.2) is experimental.** When the app shows **Active (R2.1/R2.2)**, connect Lossless headphones and select **44.1 kHz** in Developer options. Lossless transmission (up to 1.2 Mbps) depends on QHS support on both devices and radio conditions. If you hear no audio, switch back to 48 kHz.
+
+The ADSP always receives **24-bit PCM**. It identifies 16-bit audio by checking that the lowest eight bits are zero. The Lossless counter records successful HAL configurations at 44.1 kHz. It cannot confirm the actual bitrate or lossless playback.
+
+The companion patches a copy of the local HAL. R2.1 remains available if enabling R2.2 fails. If an OTA introduces an unsupported HAL, the boot script removes the overlay. Adaptive stays disabled if the Bluetooth stack hooks cannot all be installed.
+
 ## Build
+
+Run `bash companion/build_companion.sh` with Android NDK 29 to generate the companion ZIP in `artifacts/`.
 
 Point `GALAXY_CODEC_SIGNING_PROPERTIES` to an external signing properties file for signed release builds:
 
@@ -54,7 +70,7 @@ Point `GALAXY_CODEC_SIGNING_PROPERTIES` to an external signing properties file f
 ./gradlew -Pkotlin.incremental=false :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
 ```
 
-Native C++ unit tests (`ElfScannerTest`, `SinkCodecTest`, `AacLatmParserTest`, `AacSinkDecoderTest`) live under `app/src/test/cpp`.
+Native C++ unit tests (`AptxAdaptiveCodecTest`, `ElfScannerTest`, `SinkCodecTest`, `AacLatmParserTest`, `AacSinkDecoderTest`) live under `app/src/test/cpp`.
 
 ## License
 

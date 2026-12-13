@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AptxAdaptiveCodec.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -31,7 +32,13 @@ enum ScanBit : uint32_t {
 
 struct Targets {
   Address supported{}, create{}, update{}, getInterface{}, halInfo{}, sinkSupported{}, getDecoder{};
-  size_t aacSinkSize{};
+  Address inlineAptxHdPatch{}, inlineLc3Patch{};
+  uint32_t inlineAptxHdReplacement{}, inlineLc3Replacement{}, inlineAptxHdOriginal{}, inlineLc3Original{};
+  bool inlineGates() const {
+    return !supported && create && inlineAptxHdPatch && inlineLc3Patch &&
+        inlineAptxHdReplacement && inlineLc3Replacement;
+  }
+  size_t aacSinkSize{}, initSlot{};
   Address aacSinkAlloc{};
   Address aacSinkCtor{};
   uint32_t foundMask{}, conflictMask{};
@@ -43,4 +50,22 @@ struct Targets {
 bool isBluetooth(std::string_view name);
 Image findImage();
 Targets resolve(const Image &image);
+
+struct AptxAdaptiveTargets {
+  AdaptiveLayout layout{};
+  size_t aptxCodecSize{};
+  Address aptxAlloc{}, aptxHdCtor{}, a2dpCodecConfigCtor{}, aptxHdVtable{};
+  Address vendorSourceCodecIndex{}, vendorIsSourceCodecValid{}, vendorIsPeerSinkCodecValid{};
+  Address vendorUsesRtpHeader{}, vendorCodecEquals{}, vendorBuildCodecHeader{};
+  Address vendorGetEncoderInterface{}, vendorAdjustCodec{}, vendorGetCodecBitForBigdata{};
+  Address codecName{}, getTrackSampleRate{}, getTrackBitsPerSample{}, getTrackChannelCount{};
+  Address a2dpCodecToHalConfig{}, btaAvVendorOffloadStart{};
+  Address vendorInitCodecConfig{}, a2dpCodecEquals{};
+  uint32_t aptxAdFoundMask{}, aptxAdConflictMask{};
+  static constexpr size_t hookCount = 17;
+  static constexpr uint32_t required = (1u << (hookCount + 1)) - 1;
+  bool complete() const { return aptxAdFoundMask == required && !aptxAdConflictMask && layout.valid(); }
+};
+
+AptxAdaptiveTargets resolveAptxAdaptive(const Image &image, const Targets &core);
 }

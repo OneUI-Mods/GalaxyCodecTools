@@ -76,6 +76,9 @@ internal class NativeBridge(val loader: ClassLoader) {
     private val configure = bindings.getMethod("configure", Boolean::class.javaPrimitiveType,
         Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
         Boolean::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+    private val configureAdaptive = runCatching {
+        bindings.getMethod("configureAptxAdaptive", Boolean::class.javaPrimitiveType)
+    }.getOrNull()
     private val configureSink = bindings.getMethod("configureSink",
         Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
     private val status = bindings.getMethod("nativeStatus")
@@ -84,6 +87,9 @@ internal class NativeBridge(val loader: ClassLoader) {
     fun configure(s: CodecSettings) {
         configure.invoke(null, s.masterEnabled, s.unlockAptxHd, s.unlockLhdcv5, s.unlockOpus,
             s.offloadAptxHd, CodecPolicy.priority(s, 6))
+        // ホット更新前のライブラリに追加の JNI 入口がなくても従来の設定を適用する。
+        runCatching { configureAdaptive?.invoke(null, s.masterEnabled && s.unlockAptxAdaptive) }
+            .onFailure { hookWarning("configureAptxAdaptive", it) }
         configureSink.invoke(null, CodecPolicy.shouldUnlockSinkOpus(s), CodecPolicy.shouldUnlockSinkAac(s))
     }
     fun status() = runCatching { status.invoke(null) as String }.getOrDefault("state=jni_error")

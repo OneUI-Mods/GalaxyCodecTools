@@ -27,7 +27,15 @@ internal fun isSamsungSnapdragon(manufacturer: String, props: Map<String, String
 }
 
 internal object SnapdragonGuard {
+    const val COMPANION = "debug.galaxycodectools.aptx_ad_hal"
+    const val APTX_R22 = "persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support"
+
+    fun aptxAdaptiveCompanionActive(props: Map<String, String> = properties()) = props[COMPANION] == "1"
+    fun aptxLosslessR22Active(props: Map<String, String> = properties()) =
+        aptxAdaptiveCompanionActive(props) && props[APTX_R22] == "true"
+
     private val keys = listOf(
+        COMPANION, "persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support", APTX_R22,
         "ro.soc.manufacturer", "ro.soc.model", "ro.board.platform",
         "persist.vendor.qcom.bluetooth.soc", "vendor.bluetooth_fw_ver",
         "ro.build.version.oneui", "ro.product.model", "ro.product.device", "ro.hardware", "ro.build.display.id",

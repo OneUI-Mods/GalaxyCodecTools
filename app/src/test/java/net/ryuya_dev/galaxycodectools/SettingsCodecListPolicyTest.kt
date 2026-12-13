@@ -28,7 +28,7 @@ class SettingsCodecListPolicyTest {
             assertEquals(option, SettingsCodecListPolicy.legacyOption(type))
             assertEquals(type, SettingsCodecListPolicy.codecIndex(option.first, option.second))
         }
-        for (type in listOf(-1, 5, 9, 22)) assertNull(SettingsCodecListPolicy.legacyOption(type))
+        for (type in listOf(-1, 9, 22)) assertNull(SettingsCodecListPolicy.legacyOption(type))
         assertEquals(4, SettingsCodecListPolicy.codecIndex(-1442763265L, "LDAC"))
         assertEquals(9, SettingsCodecListPolicy.codecIndex(4345329151L, "SSC UHQ"))
     }
@@ -82,5 +82,19 @@ class SettingsCodecListPolicyTest {
             assertNull(plan.activeValue)
             assertNull(plan.summary)
         }
+    }
+
+    @Test fun adaptiveUsesUnsignedIdImmediatelyAfterHd() {
+        val adaptive = 2902513663L to "aptX Adaptive"
+        assertEquals(adaptive, SettingsCodecListPolicy.legacyOption(5))
+        assertEquals(5, SettingsCodecListPolicy.codecIndex(adaptive.first, "vendor"))
+        for (name in listOf("AptX-Adaptive", "APTXADAPTIVE", "aptX Adaptive"))
+            assertEquals(5, SettingsCodecListPolicy.codecIndex(-1, name))
+        val plan = plan(standard + adaptive, allIds + adaptive.first, adaptive)
+        assertEquals("aptX Adaptive", plan.entries[4])
+        assertEquals("2902513663", plan.entryValues[4])
+        assertEquals("2902513663", plan.activeValue)
+        assertEquals(true, plan.enabled[4])
+        assertEquals(false, plan(standard + adaptive).enabled[4])
     }
 }

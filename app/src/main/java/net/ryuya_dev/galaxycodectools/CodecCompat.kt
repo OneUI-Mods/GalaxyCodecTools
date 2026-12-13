@@ -9,35 +9,73 @@ import androidx.annotation.RequiresApi
 
 @Suppress("DEPRECATION")
 internal object CodecCompat {
-    fun option(config: BluetoothCodecConfig): Pair<Long, String>? {
+    fun option(config: BluetoothCodecConfig, adaptive: Boolean): Pair<Long, String>? {
+        if (adaptive && index(config) == 5) return SettingsCodecListPolicy.legacyOption(5)
         if (Build.VERSION.SDK_INT >= 35) CodecApi35.option(config)?.let { return it }
-        return SettingsCodecListPolicy.legacyOption(config.codecType)
+        if (config.codecType == 5) return null
+        // 設定アプリではネイティブ探索結果を参照できない。旧世代の番号 7 は SSC。
+        val type = if (Build.VERSION.SDK_INT < 37 && config.codecType == 7) 8 else config.codecType
+        return SettingsCodecListPolicy.legacyOption(type)
     }
 
-    fun index(config: BluetoothCodecConfig): Int =
-        if (Build.VERSION.SDK_INT >= 35 && CodecApi35.isLhdc(config)) 7 else config.codecType
+    fun index(config: BluetoothCodecConfig, lhdcv5Supported: Boolean = Build.VERSION.SDK_INT >= 37): Int =
+        if (Build.VERSION.SDK_INT >= 35) CodecApi35.extendedIndex(config, lhdcv5Supported) ?: config.codecType
+        else config.codecType
 
-    fun setType(builder: BluetoothCodecConfig.Builder, index: Int, source: BluetoothCodecConfig?) {
-        if (Build.VERSION.SDK_INT >= 35 && index == 7 && source != null && CodecApi35.isLhdc(source)) {
-            CodecApi35.copyLhdc(builder, source)
+    fun setType(
+        builder: BluetoothCodecConfig.Builder, index: Int, source: BluetoothCodecConfig?,
+        lhdcv5Supported: Boolean,
+    ) {
+        if (Build.VERSION.SDK_INT >= 35 && source != null && CodecApi35.extendedIndex(source, lhdcv5Supported) == index) {
+            CodecApi35.copyExtended(builder, source)
+        } else if (Build.VERSION.SDK_INT >= 35 && index == 5) {
+            CodecApi35.setAdaptiveType(builder)
         } else builder.setCodecType(index)
     }
 
     fun supported(a2dp: BluetoothA2dp) =
         if (Build.VERSION.SDK_INT >= 35) CodecApi35.supported(a2dp) else emptyList()
 
-    fun types(value: Any?) =
-        if (Build.VERSION.SDK_INT >= 35) CodecApi35.types(value) else ""
+    fun types(value: Any?, lhdcv5Supported: Boolean) =
+        if (Build.VERSION.SDK_INT >= 35) CodecApi35.types(value, lhdcv5Supported) else ""
 }
 
 // Android 14 でのクラス検証時に拡張型を解決させない。公開境界にも拡張型を含めない。
 @RequiresApi(35)
 internal object CodecApi35 {
     private const val LHDC_ID = 327307049727L
+    private val adaptiveType by lazy { createAdaptiveType() }
 
-    fun isLhdc(config: BluetoothCodecConfig) = config.extendedCodecType?.codecId == LHDC_ID
+    // Android 15 以降では setCodecType(5) から aptX Adaptive の拡張型を復元できない。
+    // 優先度・オフロード設定でコピー元がない場合は、実機の公開コンストラクタで生成する。
+    private fun createAdaptiveType(): BluetoothCodecType? = runCatching {
+        BluetoothCodecType::class.java.getConstructor(
+            Int::class.javaPrimitiveType, Long::class.javaPrimitiveType, String::class.java,
+        ).newInstance(5, SettingsCodecListPolicy.CODEC_ID_APTX_ADAPTIVE, "AptX-Adaptive")
+    }.getOrNull()
 
-    fun copyLhdc(builder: BluetoothCodecConfig.Builder, config: BluetoothCodecConfig) {
+    @Suppress("DEPRECATION")
+    fun setAdaptiveType(builder: BluetoothCodecConfig.Builder) {
+        val type = adaptiveType
+        if (type != null) builder.setExtendedCodecType(type) else builder.setCodecType(BluetoothCodecConfig.SOURCE_CODEC_TYPE_LC3)
+    }
+
+    fun extendedIndex(config: BluetoothCodecConfig, lhdcv5Supported: Boolean) =
+        config.extendedCodecType?.let { type ->
+            when (type.codecId) {
+                LHDC_ID -> if (lhdcv5Supported) 7 else null
+                SettingsCodecListPolicy.CODEC_ID_APTX_ADAPTIVE -> 5
+                else -> samsungIndex(type, lhdcv5Supported)
+            }
+        }
+
+    private fun samsungIndex(type: BluetoothCodecType, lhdcv5Supported: Boolean): Int? {
+        val index = SettingsCodecListPolicy.codecIndex(type.codecId, type.codecName)
+        if (index != 8 && index != 9) return null
+        return if (lhdcv5Supported) index else index - 1
+    }
+
+    fun copyExtended(builder: BluetoothCodecConfig.Builder, config: BluetoothCodecConfig) {
         builder.setExtendedCodecType(requireNotNull(config.extendedCodecType))
     }
 
@@ -46,9 +84,10 @@ internal object CodecApi35 {
     @SuppressLint("MissingPermission")
     fun supported(a2dp: BluetoothA2dp) = a2dp.supportedCodecTypes.map { it.codecId to it.codecName }
 
-    fun types(value: Any?) = (value as? Collection<*>)?.filterIsInstance<BluetoothCodecType>()
+    fun types(value: Any?, lhdcv5Supported: Boolean) = (value as? Collection<*>)?.filterIsInstance<BluetoothCodecType>()
         ?.joinToString(",") { type ->
-            val index = SettingsCodecListPolicy.codecIndex(type.codecId, type.codecName)
+            val index = samsungIndex(type, lhdcv5Supported)
+                ?: SettingsCodecListPolicy.codecIndex(type.codecId, type.codecName)
             "$index=${type.codecName.replace(',', ' ')}"
         }.orEmpty()
 }

@@ -20,6 +20,7 @@ internal object SettingsCodecListPolicy {
     private const val CODEC_ID_AAC = 2L
     private const val CODEC_ID_APTX = 16797695L
     private const val CODEC_ID_APTX_HD = 604035071L
+    const val CODEC_ID_APTX_ADAPTIVE = 0xAD00D7FFL
     private const val CODEC_ID_SONY_LDAC = 2852204031L
     private const val CODEC_ID_LDAC = -1442763265L
     private const val CODEC_ID_LHDCV5 = 327307049727L
@@ -28,6 +29,7 @@ internal object SettingsCodecListPolicy {
     private val legacy = mapOf(
         0 to (CODEC_ID_SBC to "SBC"), 1 to (CODEC_ID_AAC to "AAC"),
         2 to (CODEC_ID_APTX to "aptX"), 3 to (CODEC_ID_APTX_HD to "aptX HD"),
+        5 to (CODEC_ID_APTX_ADAPTIVE to "aptX Adaptive"),
         4 to (CODEC_ID_SONY_LDAC to "LDAC"), 6 to (CODEC_ID_OPUS to "Opus"),
         7 to (CODEC_ID_LHDCV5 to "LHDCv5"), 8 to (4345329151L to "SSC"),
     )
@@ -37,6 +39,7 @@ internal object SettingsCodecListPolicy {
     fun codecIndex(id: Long, name: String): Int {
         if (id == CODEC_ID_LDAC) return 4
         val normalized = name.uppercase().replace(" ", "")
+        if (normalized == "APTX-ADAPTIVE" || normalized == "APTXADAPTIVE") return 5
         if (normalized == "SSCUHQ" || normalized == "SSC_UHQ") return 9
         return legacy.entries.firstOrNull { it.value.first == id }?.key ?: when (normalized) {
             "SSC", "SAMSUNGSCALABLE", "SAMSUNGSEAMLESS", "SAMSUNGSCALABLECODEC",
@@ -50,12 +53,13 @@ internal object SettingsCodecListPolicy {
         CODEC_ID_AAC -> 1
         CODEC_ID_APTX -> 2
         CODEC_ID_APTX_HD -> 3
-        CODEC_ID_SONY_LDAC, CODEC_ID_LDAC -> 4
-        CODEC_ID_LHDCV5 -> 5
-        CODEC_ID_OPUS -> 6
+        CODEC_ID_APTX_ADAPTIVE -> 4
+        CODEC_ID_SONY_LDAC, CODEC_ID_LDAC -> 5
+        CODEC_ID_LHDCV5 -> 6
+        CODEC_ID_OPUS -> 7
         else -> {
             val name = option.name.uppercase()
-            if ("SSC" in name || "SCALABLE" in name || "SEAMLESS" in name) 7 else 8
+            if ("SSC" in name || "SCALABLE" in name || "SEAMLESS" in name) 8 else 9
         }
     }
 

@@ -30,6 +30,13 @@
     <string name="sink_opus">受信側で Opus を使う</string>
     <string name="sink_opus_hint">送信機器が対応していれば、SBC に加えて Opus も使えます。変更時は受信接続が一度切れます。</string>
     <string name="unlock">コーデック解放</string>
+    <string name="adaptive_experimental">aptX Adaptive / Lossless（R2.2）</string>
+    <string name="unlock_adaptive">KernelSU / Magisk 用の追加モジュールが必要です。導入後に端末を再起動し、この設定を変更したら Bluetooth を入れ直してください。ADSP 専用です。</string>
+    <string name="companion_active">追加モジュールの HAL：有効</string>
+    <string name="companion_active_r22">追加モジュールの HAL：有効（R2.1 / R2.2）</string>
+    <string name="companion_missing">追加モジュールの HAL：未導入</string>
+    <string name="adaptive_hits">aptX Adaptive · 許可 %1$s · HAL 設定 %2$s · オフロード開始 %3$s</string>
+    <string name="lossless_hits">aptX Lossless の HAL 設定 %1$s 回 · 直近の Adaptive サンプリング周波数 %2$s Hz</string>
     <string name="unlock_hd">対応ヘッドホンで 24 ビット音声を利用できます。</string>
     <string name="unlock_lhdc">端末内蔵の LHDC v5 ソフトウェアエンコーダーを使います。</string>
     <string name="unlock_opus">A2DP の Opus に対応した受信機向けです。通話音声には影響しません。</string>
@@ -40,7 +47,7 @@
     <string name="offload_ldac">SSC UHQ の動作を維持しながら LDAC をオフロードします。機種や QTI Audio HAL によっては無音になる場合があります。音が出ないときは OFF を推奨します。</string>
     <string name="preset">優先度プリセット</string>
     <string name="stock_order">純正順（解放のみ）</string>
-    <string name="universal">汎用高音質優先（LDAC / LHDC v5 / aptX HD ＞ SSC）</string>
+    <string name="universal">汎用高音質優先（aptX Adaptive / LDAC / LHDC v5 / aptX HD ＞ SSC）</string>
     <string name="custom">カスタム</string>
     <string name="custom_hint">数値が大きいほど優先します。1〜999999 で入力してください。</string>
     <string name="appearance">外観・アプリ情報</string>
@@ -49,7 +56,8 @@
     <string name="unlockable">解放対象</string>
     <string name="standard">標準・拡張</string>
     <string name="excluded">対象外</string>
-    <string name="counts">送信側　解放可能 3  /  標準・ADSP 拡張 5  /  対象外 2</string>
+    <string name="counts">送信側　解放可能 5  /  標準・ADSP 拡張 5</string>
+    <string name="bitrate_limit">最大 %1$s</string>
     <string name="evidence">バッジは前回報告された構成を示します。再生中の経路は確認できません。仕様は代表値で、接続機器により異なります。</string>
     <string name="no_data">送信側のコーデック情報を待っています。</string>
     <string name="unlocked_adsp">解放済み (ADSP)</string>
@@ -77,10 +85,10 @@
     <string name="change_opus">エンコーダー作成時に選択した優先度を復元します。</string>
     <string name="stock_ssc">対応する Galaxy Buds で優先されます。¹ビットレートは通常の SSC の参考値です。</string>
     <string name="change_ssc">SSC UHQ の制御を維持します。SSC の優先度は変更できます。</string>
-    <string name="stock_adaptive">調査端末の FW は a2dp_offload_v2_support=0 です。</string>
-    <string name="change_adaptive">従来の A2DP 実装がなく、拡張可能な AIDL オーディオ HAL が必要です。</string>
-    <string name="stock_lossless">aptX Adaptive の伝送経路に依存します。</string>
-    <string name="change_lossless">対応する FW と HAL が必要で、優先度の変更だけでは利用できません。</string>
+    <string name="stock_adaptive">純正の Bluetooth スタックとベンダーのオーディオ HAL では利用できません。</string>
+    <string name="change_adaptive">追加モジュールと対応イヤホンで ADSP エンコードを試せます。入力は 24 ビット固定で、接続先が対応する周波数を 48 → 96 → 44.1 kHz の順に選びます。</string>
+    <string name="stock_lossless">純正では aptX Adaptive が無効なため、Lossless モードも利用できません。</string>
+    <string name="change_lossless">R2.2 の試験機能です。開発者向けオプションで 44.1 kHz を選択してください。ADSP は 24 ビット入力から 16 ビット音源を判別します。ロスレス伝送の可否は端末とイヤホンの QHS 対応状況や電波環境に依存します。</string>
     <string name="hardware">SoC・Bluetooth チップ・FW</string>
     <string name="profiles">報告された A2DP コーデック</string>
     <string name="profile_summary">送信（Source）　%1$s\n受信（Sink）　%2$s</string>

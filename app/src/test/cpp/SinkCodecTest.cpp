@@ -80,6 +80,96 @@ void readStatus() {
   Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(&env, nullptr);
 }
 
+void checkInlineHooks() {
+  alignas(8) uint32_t code[]{0x54000061, 0x54fff720};
+  const auto start = reinterpret_cast<Address>(code);
+  Image im{};
+  im.executable[0] = {start, start + sizeof(code)};
+  targets = {.create = 1, .inlineAptxHdPatch = start, .inlineLc3Patch = start + 4,
+             .inlineAptxHdReplacement = 0x14000003, .inlineLc3Replacement = 0xd503201f,
+             .inlineAptxHdOriginal = code[0], .inlineLc3Original = code[1]};
+  static unsigned calls{}, fail{};
+  auto protect = +[](void *, size_t, int mode) {
+    ++calls;
+    assert(mode == (PROT_READ | PROT_EXEC | (calls == 1 ? PROT_WRITE : 0)));
+    return fail == calls ? -1 : 0;
+  };
+  for (fail = 1; fail <= 2; ++fail) {
+    calls = 0;
+    assert(!patchInlineGates(im, targets, protect));
+    assert(calls == (fail == 1 ? 1 : 3));
+    assert(code[0] == targets.inlineAptxHdOriginal && code[1] == targets.inlineLc3Original);
+  }
+  fail = calls = 0;
+  code[1] = 0;
+  assert(!patchInlineGates(im, targets, protect));
+  assert(code[0] == targets.inlineAptxHdOriginal && !code[1]);
+  code[1] = targets.inlineLc3Original;
+  calls = 0;
+  assert(patchInlineGates(im, targets, protect) && calls == 2);
+  assert(code[0] == targets.inlineAptxHdReplacement && code[1] == targets.inlineLc3Replacement);
+  originalSupport = stockSupport;
+  originalCreate = stockCreate;
+  ready = examined = true;
+  readStatus();
+  assert(status.find("is_supported=1;inline_gates=1;create_codec=1;") != status.npos);
+  const auto before = createCalls;
+  const auto hits = hdHits.load();
+  masterEnabled = false;
+  assert(!createCodec(3, 11) && !createCodec(5, 22));
+  masterEnabled = true;
+  unlockAptxHd = unlockAptxAdaptive = false;
+  assert(!createCodec(3, 11) && !createCodec(5, 22) && createCalls == before);
+  unlockAptxHd = unlockLhdcv5 = true;
+  assert(!supported(7));
+  stockResult = code;
+  assert(createCodec(3, 11) == code && createCalls == before + 1 && lastPriority == 11);
+  assert(hdHits == hits + 1 && createCodec(7, 33) == code && lastIndex == 7);
+  // Android 16 の短い仮想関数表とオブジェクトを実際に使用して交渉する。
+  const auto adHits = aptxAdHits.load();
+  uintptr_t methods[10]{};
+  adaptive.layout = {0x1b8, 0x38, 0x58, 0x60, 0x98, 0xd0, 0x108,
+                     0x178, 0x18c, 0x1a0, 10, 4, 7, 8, 9, true};
+  adaptive.aptxHdVtable = reinterpret_cast<Address>(methods);
+  adaptive.aptxAlloc = reinterpret_cast<Address>(+[](size_t bytes) {
+    assert(bytes == 0x1b8);
+    return ::operator new(bytes);
+  });
+  adaptive.a2dpCodecConfigCtor = reinterpret_cast<Address>(
+      +[](void *p, int index, uint64_t id, const std::string &name, int priority) {
+        assert(index == 5 && id == adaptiveCodecId && name == adaptiveName && priority == 4201);
+        std::memcpy(static_cast<uint8_t *>(p) + 0x58, &priority, 4);
+      });
+  unlockAptxAdaptive = true;
+  aptxAdReady = false;
+  assert(!createCodec(5, 4201) && aptxAdHits == adHits);
+  aptxAdReady = true;
+  const auto obj = static_cast<uint8_t *>(createCodec(5, 4201));
+  assert(obj && aptxAdHits == adHits + 1 && createCalls == before + 2);
+  const uintptr_t *table;
+  std::memcpy(&table, obj, sizeof(table));
+  assert(reinterpret_cast<bool (*)(void *)>(table[8])(obj));
+  auto setPeer = reinterpret_cast<bool (*)(void *, Info)>(table[7]);
+  auto setConfig = reinterpret_cast<uint8_t (*)(void *, Info, bool, uint8_t *)>(table[4]);
+  auto caps = aptxAdaptiveSourceCaps();
+  AdaptiveInfo negotiated{};
+  assert(setPeer(obj, caps.data()) && !std::memcmp(obj + 0x18c, caps.data(), caps.size()));
+  assert(!setConfig(obj, caps.data(), false, negotiated.data()));
+  assert(trackRate(negotiated.data()) == 48000 && trackDepth(negotiated.data()) == 24);
+  obj[adaptive.layout.userOff + 12] = 1;
+  obj[adaptive.layout.userOff + 8] = 1;
+  assert(!setConfig(obj, caps.data(), false, negotiated.data()));
+  assert(trackRate(negotiated.data()) == 44100 && trackDepth(negotiated.data()) == 24);
+  obj[adaptive.layout.userOff + 8] = 8;
+  assert(!setConfig(obj, caps.data(), false, negotiated.data()));
+  assert(trackRate(negotiated.data()) == 96000 && trackDepth(negotiated.data()) == 24);
+  assert(!std::memcmp(obj + 0x178, negotiated.data(), negotiated.size()));
+  assert(!std::memcmp(obj + 0x1a0, caps.data(), caps.size()));
+  ::operator delete(obj);
+  targets.hasLhdcv5Gate = true;
+  assert(supported(7));
+}
+
 void checkInstallation() {
   static unsigned installed{};
   static unsigned failAt{};
@@ -154,7 +244,7 @@ void checkInstallation() {
     assert(getDecoderInterface(aac.data()) == &stockInterface);
     if (field == &targets.aacSinkCtor) {
       readStatus();
-      assert(status.ends_with(";sink_aac_ctor=0;sink_aac_ctor_hits=0"));
+      assert(status.ends_with(";sink_aac_ctor=0;sink_aac_ctor_hits=0;aptx_ad_lossless_hits=0;aptx_ad_rate=0"));
     }
     *field = saved;
   }
@@ -231,6 +321,196 @@ void checkAac() {
   assert(getDecoderInterface(mono) == aacSinkDecoderInterface());
   assert(sinkAacHits == 1 && sinkAacDecoderHits == 2 && sinkOpusHits == 1);
 }
+
+unsigned initCalls{}, equalsCalls{};
+uint8_t *lastConfig{};
+Info lastLeft{}, lastRight{};
+
+bool stockInit(int index, uint8_t *config) {
+  ++initCalls;
+  lastIndex = index;
+  lastConfig = config;
+  return index == 5;
+}
+
+bool stockEquals(Info a, Info b) {
+  ++equalsCalls;
+  lastLeft = a;
+  lastRight = b;
+  return a != b;
+}
+
+void checkAdaptiveDelegation(const AdaptiveInfo &info) {
+  std::array<uint8_t, avdtCodecSize + 2> sep;
+  sep.fill(0xaa);
+  auto config = sep.data() + 1;
+  auto a = info.data();
+  auto expectInit = [&](int index, uint8_t *out) {
+    const auto before = initCalls;
+    assert(vendorInitCodecConfigHook(index, out) == (index == 5));
+    assert(initCalls == before + 1 && lastIndex == index && lastConfig == out);
+  };
+  auto expectDelegation = [](auto hook, Info left, Info right) {
+    const auto before = equalsCalls;
+    assert(hook(left, right) == (left != right));
+    assert(equalsCalls == before + 1 && lastLeft == left && lastRight == right);
+  };
+  for (auto gate : {&masterEnabled, &ready, &unlockAptxAdaptive, &aptxAdReady}) {
+    *gate = false;
+    expectInit(5, config);
+    expectInit(5, nullptr);
+    expectDelegation(vendorCodecTypeEquals, a, a);
+    expectDelegation(a2dpCodecEqualsHook, a, a);
+    *gate = true;
+  }
+  for (int index : {-1, 2, 3, 4, 6, 7, 8, 15}) expectInit(index, config);
+  expectInit(3, nullptr);
+  assert(std::all_of(sep.begin(), sep.end(), [](uint8_t byte) { return byte == 0xaa; }));
+  const auto beforeInit = initCalls;
+  assert(!vendorInitCodecConfigHook(5, nullptr));
+  assert(vendorInitCodecConfigHook(5, config) && initCalls == beforeInit);
+  assert(sep.front() == 0xaa && sep.back() == 0xaa);
+  assert(!std::memcmp(config, aptxAdaptiveSourceCaps().data(), avdtCodecSize));
+
+  const uint8_t shortInfo[]{9};
+  constexpr std::array<uint8_t, 15> aptxHd{14, 0, 0xff, 0xd7, 0, 0, 0, 0x24, 0, 0x12};
+  for (Info other : {Info{}, opus.data(), aptxHd.data(), static_cast<Info>(shortInfo)}) {
+    expectDelegation(a2dpCodecEqualsHook, other, a);
+    expectDelegation(a2dpCodecEqualsHook, a, other);
+    expectDelegation(a2dpCodecEqualsHook, other, other);
+    expectDelegation(vendorCodecTypeEquals, other, other);
+    assert(!vendorCodecTypeEquals(other, a) && !vendorCodecTypeEquals(a, other));
+  }
+  expectDelegation(vendorCodecTypeEquals, opus.data(), aac.data());
+  const auto beforeEquals = equalsCalls;
+  auto b = info;
+  b[11] ^= 1;
+  // ローカル SEP の検索では、送信能力と交渉済み設定でレート・モード・TTP が異なる。
+  assert(vendorCodecTypeEquals(config, b.data()) && vendorCodecTypeEquals(b.data(), config));
+  assert(vendorCodecTypeEquals(a, b.data()) && a2dpCodecEqualsHook(a, b.data()));
+  b[9] = 0x20;
+  assert(!a2dpCodecEqualsHook(a, b.data()));
+  b[9] = a[9];
+  b[10] = 8;
+  assert(!a2dpCodecEqualsHook(a, b.data()) && equalsCalls == beforeEquals);
+}
+
+void checkAdaptiveHooks() {
+  const auto info = buildAptxAdaptiveOta({0x10, 2});
+  originalSupport = stockSupport;
+  static int count{};
+  static int failure{};
+  installHook = [](void *entry, void *replacement, void **backup) {
+    if (++count == failure) {
+      --count;
+      return -1;
+    }
+    assert(reinterpret_cast<Address>(entry) == Address(count));
+    *backup = reinterpret_cast<void *>(stockSupport);
+    if (count == 5) {
+      assert(replacement == reinterpret_cast<void *>(vendorCodecTypeEquals));
+      *backup = reinterpret_cast<void *>(stockEquals);
+    } else if (count == 16) {
+      assert(replacement == reinterpret_cast<void *>(vendorInitCodecConfigHook));
+      *backup = reinterpret_cast<void *>(stockInit);
+    } else if (count == 17) {
+      assert(replacement == reinterpret_cast<void *>(a2dpCodecEqualsHook));
+      *backup = reinterpret_cast<void *>(stockEquals);
+    }
+    return 0;
+  };
+  removeHook = [](void *entry) {
+    assert(reinterpret_cast<Address>(entry) == Address(count--));
+    return 0;
+  };
+  AptxAdaptiveTargets t{
+      .layout = {0x1b8, 0x38, 0x58, 0x60, 0x98, 0xd0, 0x108, 0x178, 0x18c, 0x1a0, 10, 4, 7, 8, 9, true},
+      .vendorSourceCodecIndex = 1, .vendorIsSourceCodecValid = 2, .vendorIsPeerSinkCodecValid = 3,
+      .vendorUsesRtpHeader = 4, .vendorCodecEquals = 5, .vendorBuildCodecHeader = 6,
+      .vendorGetEncoderInterface = 7, .vendorAdjustCodec = 8, .vendorGetCodecBitForBigdata = 9,
+      .codecName = 10, .getTrackSampleRate = 11, .getTrackBitsPerSample = 12,
+      .getTrackChannelCount = 13, .a2dpCodecToHalConfig = 14, .btaAvVendorOffloadStart = 15,
+      .vendorInitCodecConfig = 16, .a2dpCodecEquals = 17};
+  unlockAptxAdaptive = true;
+  installAdaptiveHooks(t);
+  assert(!count && !aptxAdReady);
+  for (unsigned bit = 0; bit < 18; ++bit) {
+    t.aptxAdFoundMask = AptxAdaptiveTargets::required ^ (1u << bit);
+    t.aptxAdConflictMask = 0;
+    installAdaptiveHooks(t);
+    assert(!count && !aptxAdReady);
+    t.aptxAdFoundMask = AptxAdaptiveTargets::required;
+    t.aptxAdConflictMask = 1u << bit;
+    installAdaptiveHooks(t);
+    assert(!count && !aptxAdReady);
+  }
+  t.aptxAdConflictMask = 0;
+  for (failure = 1; failure <= 17; ++failure) {
+    installAdaptiveHooks(t);
+    assert(!count && !aptxAdReady && !supported(5));
+    assert(ready && std::string_view(state.load()) == "installed" && supported(13));
+    assert(originalGetDecoder == stockDecoder);
+  }
+  installAdaptiveHooks(t);
+  assert(count == 17 && aptxAdReady);
+  checkAdaptiveDelegation(info);
+  originalIndex = [](Info) { return 77; };
+  originalHalConfig = [](Info, uint8_t *) { return false; };
+  unlockAptxAdaptive = false;
+  assert(!supported(5) && vendorSourceCodecIndexHook(info.data()) == 77);
+  unlockAptxAdaptive = true;
+  assert(supported(5) && aptxAdHits == 1);
+  assert(vendorSourceCodecIndexHook(info.data()) == 5);
+  assert(vendorSourceCodecIndexHook(opus.data()) == 77);
+  assert(vendorCodecTypeEquals(info.data(), info.data()));
+  assert(sourceValid(info.data()) && peerValid(info.data()) && usesRtp(false, info.data()));
+  assert(bigDataBit(info.data()) == 2048 && trackRate(info.data()) == 48000);
+  assert(trackDepth(info.data()) == 24 && trackChannels(info.data()) == 2);
+  assert(std::string_view(codecName(info.data())) == "AptX-Adaptive");
+  assert(getEncoder(info.data()) && buildHeader(info.data(), nullptr, 0));
+  originalOffload = [](void *p, void *nested) {
+    assert(g_inOffloadStart && vendorSourceCodecIndexHook(static_cast<Info>(p)) == 3);
+    if (nested) btaAvVendorOffloadStartHook(p, nullptr);
+    assert(g_inOffloadStart);
+  };
+  auto copy = info;
+  btaAvVendorOffloadStartHook(copy.data(), copy.data());
+  assert(!g_inOffloadStart && aptxAdOffloadHits == 2 && vendorSourceCodecIndexHook(info.data()) == 5);
+  adaptive = t;
+  adaptive.aptxAlloc = reinterpret_cast<Address>(+[](size_t n) { return ::operator new(n); });
+  uint8_t config[96]{}, hal[96]{};
+  assert(!a2dpCodecToHalConfigHook(config, hal));
+  config[0x20] = 5;
+  config[0x2c] = 1; // 上位から 16-bit を指定されても、ADSP には 24-bit を渡す。
+  assert(a2dpCodecToHalConfigHook(config, hal) && aptxAdHalHits == 1);
+  assert(hal[0x20] == 24);
+  assert(!a2dpCodecToHalConfigHook(config, hal) && aptxAdHalHits == 1);
+  void *data;
+  std::memcpy(&data, hal + 0x40, sizeof(data));
+  ::operator delete(data);
+  adaptiveExamined = true;
+  examined = true;
+  image.baseAddress = 1;
+  readStatus();
+  assert(status.find("aptx_ad_ready=1;aptx_ad_mask=0x3ffff;aptx_ad_conflicts=0x0;") != status.npos);
+  assert(status.find("aptx_ad_init_hits=1;aptx_ad_equals_hits=3;") != status.npos);
+  assert(status.find("rva_vendor_init=0xf;rva_codec_equals=0x10;") != status.npos);
+  assert(status.find("aptx_ad_hits=1;aptx_ad_hal_hits=1;aptx_ad_offload_hits=2;") != status.npos);
+  assert(status.ends_with(";aptx_ad_lossless_hits=0;aptx_ad_rate=48000"));
+  for (int flag : {1, 8}) {
+    std::memset(hal, 0, sizeof(hal));
+    config[0x28] = flag;
+    assert(a2dpCodecToHalConfigHook(config, hal));
+    assert(hal[0x20] == 24);
+    assert(!a2dpCodecToHalConfigHook(config, hal));
+    readStatus();
+    assert(status.ends_with(flag == 1 ? ";aptx_ad_lossless_hits=1;aptx_ad_rate=44100"
+                                     : ";aptx_ad_lossless_hits=1;aptx_ad_rate=96000"));
+    std::memcpy(&data, hal + 0x40, sizeof(data));
+    ::operator delete(data);
+  }
+  assert(aptxAdHalHits == 3);
+}
 }
 
 int main() {
@@ -279,7 +559,7 @@ int main() {
   readStatus();
   assert(status.ends_with(";sink_opus_hits=1;sink_supported=1;sink_codec_hits=4"
                           ";sink_aac_hits=1;sink_decoder=1;sink_aac_decoder_hits=2"
-                          ";sink_aac_ctor=1;sink_aac_ctor_hits=1"));
+                          ";sink_aac_ctor=1;sink_aac_ctor_hits=1;aptx_ad_lossless_hits=0;aptx_ad_rate=0"));
   targets.sinkSbcIndex = 11;
   targets.sinkAacIndex = 12;
   targets.sinkOpusIndex = 13;
@@ -303,4 +583,6 @@ int main() {
   targets.sinkAacIndex = targets.sinkOpusIndex = -1;
   assert(!supported(-1) && !supported(15) && !createCodec(-1, 123));
   expectStock(opus.data());
+  checkAdaptiveHooks();
+  checkInlineHooks();
 }

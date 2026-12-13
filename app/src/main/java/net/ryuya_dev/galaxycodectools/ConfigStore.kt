@@ -61,6 +61,7 @@ internal fun Bundle.sinkMode(): Boolean? = if (containsKey("sinkMode")) getBoole
 
 internal fun settingsFrom(data: Bundle) = CodecSettings(
     masterEnabled = data.getBoolean("masterEnabled", true),
+    unlockAptxAdaptive = data.getBoolean("unlockAptxAdaptive", false),
     unlockAptxHd = data.getBoolean("unlockAptxHd", true),
     unlockLhdcv5 = data.getBoolean("unlockLhdcv5", true),
     unlockOpus = data.getBoolean("unlockOpus"),
@@ -87,6 +88,7 @@ internal class ConfigStore(context: Context) {
         val s = settingsFrom(bundleOfValues(values))
         putBoolean("masterEnabled", s.masterEnabled)
         putBoolean("unlockAptxHd", s.unlockAptxHd)
+        putBoolean("unlockAptxAdaptive", s.unlockAptxAdaptive)
         putBoolean("unlockLhdcv5", s.unlockLhdcv5)
         putBoolean("unlockOpus", s.unlockOpus)
         putBoolean("a2dpSinkMode", s.a2dpSinkMode)
@@ -104,6 +106,7 @@ internal class ConfigStore(context: Context) {
         prefs.edit().apply {
             putBoolean("masterEnabled", s.masterEnabled)
             putBoolean("unlockAptxHd", s.unlockAptxHd)
+            putBoolean("unlockAptxAdaptive", s.unlockAptxAdaptive)
             putBoolean("unlockLhdcv5", s.unlockLhdcv5)
             putBoolean("unlockOpus", s.unlockOpus)
             putBoolean("a2dpSinkMode", s.a2dpSinkMode)
