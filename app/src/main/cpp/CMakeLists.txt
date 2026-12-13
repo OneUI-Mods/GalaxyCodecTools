@@ -1,6 +1,5 @@
 cmake_minimum_required(VERSION 3.22.1)
-# 指定の NDK 29 は API 35 までのため、ネイティブ側だけ同梱の最新 API を使う。
-set(ANDROID_PLATFORM latest)
+# ネイティブ側も Gradle から渡される minSdk に合わせる。
 project(galaxycodectools LANGUAGES CXX)
 add_library(galaxycodectools SHARED BluetoothCodecHook.cpp ElfScanner.cpp AacSinkDecoder.cpp)
 target_compile_features(galaxycodectools PRIVATE cxx_std_20)

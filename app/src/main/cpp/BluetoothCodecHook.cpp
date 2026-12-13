@@ -42,7 +42,7 @@ Targets targets{};
 bool enabled() { return ready.load() && masterEnabled.load(); }
 
 bool hasAacSinkCtor() {
-  return targets.aacSinkAlloc && targets.aacSinkCtor && targets.aacSinkSize;
+  return targets.sinkAacIndex >= 0 && targets.aacSinkAlloc && targets.aacSinkCtor && targets.aacSinkSize;
 }
 
 // 登録完了後も、受信判定・デコーダ・生成経路がすべて揃うまでは AAC を開放しない。
@@ -64,13 +64,13 @@ bool supported(int index) noexcept {
       ++opusHits;
       return true;
     }
-    if (index == 14 && unlockSinkAac) {
+    if (targets.sinkAacIndex >= 0 && index == targets.sinkAacIndex && unlockSinkAac) {
       if (!hasAacSinkPath())
         return false;
       ++sinkAacHits;
       return true;
     }
-    if (index == 15 && unlockSinkOpus) {
+    if (targets.sinkOpusIndex >= 0 && index == targets.sinkOpusIndex && unlockSinkOpus) {
       ++sinkOpusHits;
       return true;
     }
@@ -84,7 +84,7 @@ bool supported(int index) noexcept {
 }
 
 uint8_t sinkCodecSupported(const uint8_t *info) noexcept {
-  if (enabled() && ((unlockSinkOpus && isOpusSinkCodecInfo(info)) ||
+  if (enabled() && ((unlockSinkOpus && targets.sinkOpusIndex >= 0 && isOpusSinkCodecInfo(info)) ||
                     (unlockSinkAac && hasAacSinkPath() && isAacSinkCodecInfo(info)))) {
     ++sinkCodecHits;
     return 0;
@@ -123,7 +123,8 @@ void *createCodec(int index, int priority) noexcept {
     if (!original)
       return nullptr;
     auto result = original(index, priority);
-    if (result || index != 14 || !enabled() || !unlockSinkAac || !hasAacSinkPath())
+    if (result || !enabled() || !unlockSinkAac || !hasAacSinkPath() ||
+        index != targets.sinkAacIndex)
       return result;
 
     // 純正の init() が失敗した場合のみ、同じ確保関数とコンストラクタで再生成する。
@@ -283,18 +284,30 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureSink(
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JNIEnv *env, jclass) {
-  char buffer[768];
+  char buffer[1536];
+  // 探索完了が公開されるまでは書き込み中の構造体に触れない。
+  const bool scanned = examined.load();
+  const Targets scan = scanned ? targets : Targets{};
+  const auto rva = [scanned](Address target) -> unsigned long long {
+    return scanned ? image.rva(target) : 0;
+  };
   const bool active = ready.load();
   std::snprintf(
       buffer, sizeof(buffer),
       "state=%s;build_id=%s;is_supported=%d;create_codec=%d;update_hal=%d;"
+      "sink_sbc_idx=%d;sink_aac_idx=%d;sink_opus_idx=%d;scan_mask=0x%x;conflicts=0x%x;gates=0x%x;"
+      "rva_sup=0x%llx;rva_create=0x%llx;rva_hal=0x%llx;rva_sink_sup=0x%llx;"
+      "rva_sink_dec=0x%llx;rva_aac_ctor=0x%llx;"
       "aptx_hd_hits=%llu;lhdcv5_hits=%llu;opus_hits=%llu;priority_hits=%llu;hal_hits=%llu;"
       "sink_opus_hits=%llu;sink_supported=%d;sink_codec_hits=%llu"
       ";sink_aac_hits=%llu;sink_decoder=%d;sink_aac_decoder_hits=%llu"
       ";sink_aac_ctor=%d;sink_aac_ctor_hits=%llu",
-      masterEnabled ? state.load() : "disabled", examined ? image.buildId : "",
+      masterEnabled ? state.load() : "disabled", scanned ? image.buildId : "",
       active && originalSupport.load(), active && originalCreate.load(),
-      active && originalUpdate.load(), static_cast<unsigned long long>(hdHits.load()),
+      active && originalUpdate.load(), scan.sinkSbcIndex, scan.sinkAacIndex, scan.sinkOpusIndex,
+      scan.foundMask, scan.conflictMask, scan.gateMask, rva(scan.supported), rva(scan.create),
+      rva(scan.update), rva(scan.sinkSupported), rva(scan.getDecoder), rva(scan.aacSinkCtor),
+      static_cast<unsigned long long>(hdHits.load()),
       static_cast<unsigned long long>(lhdcHits.load()),
       static_cast<unsigned long long>(opusHits.load()),
       static_cast<unsigned long long>(priorityHits.load()),

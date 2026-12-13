@@ -42,6 +42,24 @@ internal class A2dpBinding(val method: Method, val status: Field? = null, val va
 
 /** 起動中に直接登録できたフックを維持し、残りだけを一つのブリッジで解決する。 */
 internal class A2dpSymbols(private val loader: ClassLoader) {
+    // init の整数やフラグ引数は世代ごとに位置が変わる。構成配列の出現順だけを使う。
+    fun nativeMethods(owner: String, name: String): List<Method> = runCatching {
+        val namespace = if (owner == "A2dpSinkNativeInterface") "a2dpsink" else "a2dp"
+        loader.loadClass("com.android.bluetooth.$namespace.$owner").declaredMethods.filter { method ->
+            method.name == name && !Modifier.isStatic(method.modifiers) &&
+                !Modifier.isAbstract(method.modifiers) && !method.isBridge && when (name) {
+                    "getSupportedCodecTypes" -> method.parameterCount == 0 &&
+                        Collection::class.java.isAssignableFrom(method.returnType)
+                    "init" -> owner == "A2dpSinkNativeInterface" || configPositions(method).size == 2
+                    "cleanup" -> method.parameterCount == 0
+                    else -> false
+                }
+        }.sortedBy { it.parameterTypes.joinToString { type -> type.name } }
+    }.getOrDefault(emptyList())
+
+    fun configPositions(method: Method): List<Int> = method.parameterTypes.withIndex()
+        .filter { it.value == Array<BluetoothCodecConfig>::class.java }.map { it.index }
+
     private fun bind(
         target: A2dpTarget, method: Method, names: Map<String, String>, dex: DexKitBridge? = null,
     ): A2dpBinding {

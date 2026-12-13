@@ -37,7 +37,7 @@
     <string name="offload_hint">Move encoding to the audio DSP. If audio cuts out, turn off the affected codec here.</string>
     <string name="offload_hd">Requires aptX HD to be unlocked.</string>
     <string name="offload_aac">Add AAC to the offload list.</string>
-    <string name="offload_ldac">Allow LDAC offload while preserving SSC UHQ.</string>
+    <string name="offload_ldac">Allow LDAC offload while preserving SSC UHQ. On some devices, the QTI Audio HAL may reject LDAC offload and cause silence. Turn this off if you lose audio.</string>
     <string name="preset">Codec priority</string>
     <string name="stock_order">Stock order (unlock only)</string>
     <string name="universal">Prefer LDAC, LHDC v5 and aptX HD over SSC</string>
@@ -100,4 +100,19 @@
     <string name="signature_missing">Unknown Bluetooth build</string>
     <string name="hook_failed">Hook setup failed</string>
     <string name="config_unavailable">Settings unavailable</string>
+    <string name="diagnostic_log">Diagnostic Log</string>
+    <string name="diagnostic_count">%1$d events · Showing the latest %2$d. Reports include all events.</string>
+    <string name="diagnostic_empty">No events recorded.</string>
+    <string name="diagnostic_export">Export to file</string>
+    <string name="diagnostic_share">Share report</string>
+    <string name="diagnostic_clear">Clear log</string>
+    <string name="diagnostic_saved">Report saved.</string>
+    <string name="diagnostic_save_failed">Could not save the report.</string>
+    <string name="diagnostic_share_failed">Could not share the report.</string>
+    <string name="diagnostic_copy_failed">Could not copy the report.</string>
+    <string name="diagnostic_read_failed">Could not read the log.</string>
+    <string name="diagnostic_cleared">Log cleared.</string>
+    <string name="diagnostic_clear_failed">Could not clear the log.</string>
+    <string name="diagnostic_model">Model: %1$s · One UI: %2$s</string>
+    <string name="diagnostic_missing_hooks">Missing hooks</string>
 </resources>

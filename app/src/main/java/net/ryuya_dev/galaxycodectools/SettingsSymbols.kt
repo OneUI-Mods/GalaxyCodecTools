@@ -14,6 +14,8 @@ import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 
 internal const val CODEC_KEY = "bluetooth_audio_codec_settings_list"
+private val codecKeys = setOf(CODEC_KEY, "bluetooth_select_a2dp_codec")
+private const val LEGACY_CONTROLLER = "com.android.settings.development.bluetooth.BluetoothCodecDialogPreferenceController"
 private const val CONTROLLER = "com.android.settings.development.bluetooth.BluetoothCodecListPreferenceController"
 private const val PREFERENCE = "androidx.preference."
 private const val ALERT = "androidx.appcompat.app.AlertDialog"
@@ -32,7 +34,7 @@ private fun Method.takes(vararg types: Class<*>) = parameterTypes.contentEquals(
 /** 標準名・保存名・探索結果に同じ型検査を適用する。探索時だけ名前を収集し、再接続時に引き直す。 */
 internal class SettingsSymbols(
     private val loader: ClassLoader,
-    private val names: MutableMap<String, String> = mutableMapOf(),
+    private val names: MutableMap<String, String>,
     private val dex: DexKitBridge? = null,
 ) {
     private fun load(name: String) = runCatching { loader.loadClass(name) }.getOrNull()
@@ -94,11 +96,7 @@ internal class SettingsSymbols(
         return selected.apply { isAccessible = true }
     }
 
-    private val controller = type(CONTROLLER) { bridge ->
-        bridge.findClass { matcher { usingStrings(CODEC_KEY) } }.mapNotNull { load(it.name) }
-            .filter { host -> host.instanceFields().any { it.type == BluetoothA2dp::class.java } }
-            .single()
-    }
+    val controller = requireNotNull(load(names[CONTROLLER] ?: CONTROLLER))
     val a2dp = field(controller, "mBluetoothA2dp") { it == BluetoothA2dp::class.java }
     private val preference = type(PREFERENCE + "Preference") {
         // 引数型と一覧の格納先の両方が一致する Preference 基底を探す。
@@ -110,7 +108,8 @@ internal class SettingsSymbols(
             }.single()
     }
     val update = method(controller, "updateState") {
-        it.declaringClass == controller && it.takes(preference) && it.returnType == Void.TYPE
+        it.takes(preference) && it.returnType == Void.TYPE &&
+            (it.declaringClass == controller || it.name == "updateState")
     }
     val status = method(controller, "getBluetoothCodecStatus", update) {
         it.parameterCount == 0 && it.returnType == BluetoothCodecStatus::class.java
@@ -171,9 +170,10 @@ internal class SettingsSymbols(
         .map { it.apply { isAccessible = true } }.toList()
     fun isCodecPreference(pref: Any): Boolean {
         if (!listPreference.isInstance(pref)) return false
-        if (keyGetter != null) return keyGetter.invoke(pref) == CODEC_KEY
+        if (keyGetter != null) return (keyGetter.invoke(pref) as? String) in codecKeys
         val key = keys.firstOrNull { it.name == "mKey" }
-        return if (key != null) key.get(pref) == CODEC_KEY else keys.any { it.get(pref) == CODEC_KEY }
+        return if (key != null) (key.get(pref) as? String) in codecKeys
+            else keys.any { (it.get(pref) as? String) in codecKeys }
     }
 
     val listFragment = type(PREFERENCE + "ListPreferenceDialogFragmentCompat") { bridge ->
@@ -238,16 +238,35 @@ internal class SettingsSymbols(
     }
 
     companion object {
+        private val controllers = if (android.os.Build.VERSION.SDK_INT >= 35)
+            listOf(CONTROLLER, LEGACY_CONTROLLER) else listOf(LEGACY_CONTROLLER, CONTROLLER)
+
+        fun standard(loader: ClassLoader) = controllers.firstNotNullOfOrNull { name ->
+            runCatching { SettingsSymbols(loader, mutableMapOf(CONTROLLER to name)) }.getOrNull()
+        }
+
         fun scan(loader: ClassLoader, bridge: DexKitBridge): Map<String, String> {
-            val names = mutableMapOf<String, String>()
-            return try {
-                SettingsSymbols(loader, names, bridge)
-                names
-            } catch (_: NoSuchElementException) {
-                emptyMap()
-            } catch (_: IllegalArgumentException) {
-                emptyMap()
+            fun resolve(name: String): Map<String, String>? {
+                val names = mutableMapOf(CONTROLLER to name)
+                return try {
+                    SettingsSymbols(loader, names, bridge)
+                    names
+                } catch (_: NoSuchElementException) {
+                    null
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
             }
+            // 標準名が残っていてもメンバーが異なる場合は文字列から再探索する。
+            controllers.firstNotNullOfOrNull(::resolve)?.let { return it }
+            val candidates = codecKeys.flatMap { key ->
+                bridge.findClass { matcher { usingStrings(key) } }.map { it.name }
+            }.distinct().filter { name ->
+                runCatching {
+                    loader.loadClass(name).instanceFields().any { it.type == BluetoothA2dp::class.java }
+                }.getOrDefault(false)
+            }
+            return candidates.mapNotNull(::resolve).singleOrNull().orEmpty()
         }
     }
 }

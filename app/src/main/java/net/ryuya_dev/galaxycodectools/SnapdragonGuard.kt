@@ -16,10 +16,21 @@ internal fun isSnapdragonEnvironment(
     return vendor == "qti" || vendor.contains("qualcomm") || qcomBtSoc.isNotBlank()
 }
 
+internal fun isSamsungSnapdragon(manufacturer: String, props: Map<String, String>): Boolean {
+    if (!manufacturer.equals("samsung", true)) return false
+    val vendor = props["ro.soc.manufacturer"].orEmpty()
+    val radio = props["persist.vendor.qcom.bluetooth.soc"].orEmpty()
+    // 無線チップだけが Qualcomm 製の場合は型番やハードウェア名の除外判定も優先する。
+    return listOf("ro.board.platform", "ro.soc.model", "ro.hardware").all {
+        isSnapdragonEnvironment(vendor, radio, props[it].orEmpty())
+    }
+}
+
 internal object SnapdragonGuard {
     private val keys = listOf(
         "ro.soc.manufacturer", "ro.soc.model", "ro.board.platform",
         "persist.vendor.qcom.bluetooth.soc", "vendor.bluetooth_fw_ver",
+        "ro.build.version.oneui", "ro.product.model", "ro.product.device", "ro.hardware", "ro.build.display.id",
         "ro.bluetooth.a2dp_offload.supported", "persist.bluetooth.a2dp_offload.cap",
         "persist.bluetooth.samsung.a2dp_offload.cap", "persist.bluetooth.samsung.a2dp.cap",
     )
@@ -33,14 +44,21 @@ internal object SnapdragonGuard {
                 when (key) {
                     "ro.soc.manufacturer" -> Build.SOC_MANUFACTURER
                     "ro.soc.model" -> Build.SOC_MODEL
+                    "ro.product.model" -> Build.MODEL
+                    "ro.product.device" -> Build.DEVICE
+                    "ro.hardware" -> Build.HARDWARE
+                    "ro.build.display.id" -> Build.DISPLAY
                     else -> ""
                 }
             }
         }
     }
 
-    fun supported(props: Map<String, String>) =
-        Build.MANUFACTURER.equals("samsung", true) && isSnapdragonEnvironment(
-            props.getValue(keys[0]), props.getValue(keys[3]), props.getValue(keys[2]),
-        )
+    fun oneUi(props: Map<String, String>): String {
+        val raw = props["ro.build.version.oneui"].orEmpty()
+        val code = raw.toIntOrNull() ?: return raw.ifBlank { "—" }
+        return if (code >= 10000) "${code / 10000}.${code / 100 % 100} ($raw)" else raw
+    }
+
+    fun supported(props: Map<String, String>) = isSamsungSnapdragon(Build.MANUFACTURER, props)
 }

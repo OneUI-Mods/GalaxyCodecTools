@@ -7,14 +7,18 @@
 namespace codec {
 namespace {
 constexpr uint32_t paciasp = 0xd503233f;
-constexpr std::array<std::string_view, 8> texts{
-    "Disable APTX HD",        "Disable LHDCV5",
-    "Disable OPUS",           "OPUS codec disabled, updated priority to {}",
-    "disabled APTX HD codec", "btif_a2dp_source_update_hal_codec_info",
-    "A2DP_IsSinkCodecSupported", "A2DP_GetDecoderInterface"};
-constexpr size_t sinkText = 6;
-constexpr size_t decoderText = 7;
-constexpr Address scanWindow = 0x300;
+// 最初の四つは診断用ゲートマスクのビット順と一致させる。
+enum TextIndex : size_t {
+  AptxHd, Lhdcv5, Opus, Lc3, OpusPriority, HalDisabled, HalUpdate, SinkSupport, Decoder, TextCount,
+};
+constexpr std::array<std::string_view, TextCount> texts{
+    "Disable APTX HD", "Disable LHDCV5", "Disable OPUS", "Disable LC3",
+    "OPUS codec disabled, updated priority to ", "disabled APTX HD codec",
+    "btif_a2dp_source_update_hal_codec_info", "A2DP_IsSinkCodecSupported", "A2DP_GetDecoderInterface"};
+constexpr uint32_t bit(TextIndex index) { return 1u << index; }
+constexpr uint32_t otherGates = bit(Lhdcv5) | bit(Opus) | bit(Lc3);
+constexpr uint32_t halMarkers = bit(HalDisabled) | bit(HalUpdate);
+constexpr Address scanWindow = 0x500;
 
 bool inside(const std::array<Range, 16> &ranges, Address p, size_t size) {
   for (auto r : ranges) {
@@ -41,18 +45,68 @@ int64_t adrOffset(uint32_t op) {
   return signedValue(((op >> 3) & 0x1ffffc) | ((op >> 29) & 3), 21);
 }
 
-// ADRP の出力を直後の ADD が使うことを確認する。レジスタ指定時は出力先も固定する。
-Address dataAddress(Address pc, int reg = -1) {
+bool isBti(uint32_t op) { return op == 0xd503245f || op == 0xd50324df; }
+
+bool isPrologue(Range segment, Address pc) {
+  if (!segment.contains(pc, 4))
+    return false;
+  const auto op = word(pc);
+  const auto prev = pc >= segment.start + 4 ? word(pc - 4) : 0;
+  // BTI、PAC、シャドウコールスタックが連続する場合は先頭だけを採用する。
+  if (isBti(op) || op == paciasp || op == 0xf800865e)
+    return !(isBti(prev) && op == paciasp) &&
+           !(op == 0xf800865e && (isBti(prev) || prev == paciasp));
+  const bool boundary = (prev & 0xfffffc1f) == 0xd65f0000 ||
+      (prev & 0xfc000000) == 0x14000000 || prev == 0xd503201f ||
+      (prev & 0xffe0001f) == 0xd4200000;
+  return boundary && ((op & 0xff8003ff) == 0xd10003ff ||
+                      (op & 0xffe003e0) == 0xa9a003e0);
+}
+
+Range codeRange(const Image &image, Address pc) {
+  for (auto segment : image.executable)
+    if (segment.contains(pc, 4))
+      return segment;
+  return {};
+}
+
+// 分岐を越えず、ロードペアの第 2 出力やベースの書き戻しも考慮する。
+bool invalidatesPage(uint32_t op, unsigned reg) {
+  if ((op & 0x1c000000) == 0x14000000)
+    return (op & 0xfffff01f) != 0xd503201f;
+  if ((op & 0x0a000000) == 0x08000000) {
+    const bool pair = (op & 0x3a000000) == 0x28000000;
+    const bool writeBack = pair ? (op & (1u << 23)) :
+        (op & 0x3b200400) == 0x38000400;
+    if (writeBack && ((op >> 5) & 31) == reg)
+      return true;
+    if (pair && (op & (1u << 22)) && ((op >> 10) & 31) == reg)
+      return true;
+    if ((pair || (op & 0x3a000000) == 0x38000000) && !(op & 0x00c00000))
+      return false;
+  }
+  return (op & 31) == reg;
+}
+
+// ADD の位置も返し、後続の分岐表や呼び出しの探索起点を合わせる。
+Address dataAddress(Range segment, Address pc, Address &addPc, int reg = -1) {
   const auto page = word(pc);
-  if ((page & 0x9f000000) != 0x90000000)
-    return 0;
-  const auto add = word(pc + 4);
   const auto rd = page & 31;
-  const auto dest = add & 31;
-  if (rd == 31 || dest == 31 || (reg >= 0 && (rd != static_cast<unsigned>(reg) || dest != rd)) ||
-      (add & 0xffc003e0) != (0x91000000 | (rd << 5)))
+  if ((page & 0x9f000000) != 0x90000000 || rd == 31 ||
+      (reg >= 0 && rd != static_cast<unsigned>(reg)))
     return 0;
-  return (pc & ~Address{4095}) + adrOffset(page) * 4096 + ((add >> 10) & 4095);
+  for (Address offset = 4; offset <= 16 && segment.contains(pc, offset + 4); offset += 4) {
+    const auto op = word(pc + offset);
+    if ((op & 0xffc003e0) == (0x91000000 | (rd << 5))) {
+      if ((op & 31) == 31 || (reg >= 0 && (op & 31) != rd))
+        return 0;
+      addPc = pc + offset;
+      return (pc & ~Address{4095}) + adrOffset(page) * 4096 + ((op >> 10) & 4095);
+    }
+    if (invalidatesPage(op, rd) || isPrologue(segment, pc + offset))
+      break;
+  }
+  return 0;
 }
 
 Address branch(Address pc) {
@@ -78,7 +132,7 @@ struct Candidate {
 bool rejectsUnsupportedCodec(Range segment, Address start) {
   for (Address pc = start + 4; pc - start <= scanWindow && segment.contains(pc, 4); pc += 4) {
     const auto op = word(pc);
-    if (op == paciasp)
+    if (isPrologue(segment, pc))
       break;
     if (op == 0x52801840)
       return true;
@@ -88,14 +142,15 @@ bool rejectsUnsupportedCodec(Range segment, Address start) {
 
 Address findCreate(const Image &image, Address ref, Address supported) {
   bool checked = false;
-  for (Address pc = ref + 8; pc <= ref + 0x60 && image.isCode(pc); pc += 4) {
-    if (word(pc) == paciasp)
+  const auto segment = codeRange(image, ref);
+  for (Address pc = ref + 4; pc <= ref + 0x60 && segment.contains(pc, 4); pc += 4) {
+    if (isPrologue(segment, pc))
       break;
     const auto target = branch(pc);
     if (!target)
       continue;
     if (checked) {
-      if (target != supported && image.isCode(target) && word(target) == paciasp)
+      if (target != supported && image.isCode(target) && isPrologue(codeRange(image, target), target))
         return target;
       return 0;
     }
@@ -134,11 +189,12 @@ struct SinkCase {
 SinkCase readSinkCase(const Image &image, const std::array<Address, 3> &entries, size_t index) {
   SinkCase result{};
   const auto start = entries[index];
+  const auto segment = codeRange(image, start);
   for (Address pc = start; pc - start < 12 * 4 && image.isCode(pc); pc += 4) {
     if (pc != start && (pc == entries[0] || pc == entries[1] || pc == entries[2]))
       break;
     const auto op = word(pc);
-    if (op == paciasp || (op & 0xfc000000) == 0x14000000 || (op & 0xfe000000) == 0xd6000000)
+    if (isPrologue(segment, pc) || (op & 0xfc000000) == 0x14000000 || (op & 0xfe000000) == 0xd6000000)
       break;
     if ((op & 0xffe0001f) == 0x52800000) {
       const auto size = (op >> 5) & 0xffff;
@@ -154,7 +210,7 @@ SinkCase readSinkCase(const Image &image, const std::array<Address, 3> &entries,
         if (index != 1)
           return result;
       } else {
-        if (target == result.alloc || word(target) != paciasp)
+        if (target == result.alloc || !isPrologue(codeRange(image, target), target))
           return {};
         result.ctor = target;
         return result;
@@ -166,58 +222,82 @@ SinkCase readSinkCase(const Image &image, const std::array<Address, 3> &entries,
 
 void findAacSinkCtor(const Image &image, Address createFn, Targets &out) {
   SinkCase found{};
-  for (Address pc = createFn + 4; pc - createFn + 24 <= 0x120 && image.isCode(pc); pc += 4) {
-    if (word(pc) == paciasp)
+  int foundIndex = -1;
+  const auto segment = codeRange(image, createFn);
+  for (Address pc = createFn + 4; pc - createFn + 24 <= 0x120 && segment.contains(pc, 24); pc += 4) {
+    if (isPrologue(segment, pc))
       break;
-    if (!inside(image.executable, pc, 24))
+    Address addPc{};
+    const auto table = dataAddress(segment, pc, addPc);
+    if (!table || addPc - createFn + 20 > 0x120 || !segment.contains(addPc, 20))
       continue;
-    const auto table = dataAddress(pc);
-    if (!inside(image.constants, table, 16))
-      continue;
-    const auto base = jumpBase(pc);
+    const auto base = jumpBase(addPc - 4);
     if (!base)
       continue;
     const auto offsets = reinterpret_cast<const uint8_t *>(table);
-    std::array<Address, 3> entries{};
-    for (size_t i = 0; i < entries.size(); ++i)
-      entries[i] = base + offsets[13 + i] * 4;
-    if (entries[0] == entries[1] || entries[1] == entries[2] || entries[0] == entries[2])
-      continue;
-    const auto aac = readSinkCase(image, entries, 1);
-    if (!aac.ctor)
-      continue;
-    const auto sbc = readSinkCase(image, entries, 0);
-    const auto opus = readSinkCase(image, entries, 2);
-    if (sbc.size != aac.size || opus.size != aac.size ||
-        sbc.alloc != aac.alloc || opus.alloc != aac.alloc)
-      continue;
-    // 条件を満たす表が複数ある場合は生成経路を特定できない。
-    if (found.ctor)
-      return;
-    found = aac;
+    // 直前の CMP と B.HI が示す上限があれば定数領域の終端より優先する。
+    unsigned limit = 18;
+    if (pc >= createFn + 8 && (word(pc - 4) & 0xff00001f) == 0x54000008 &&
+        (word(pc - 8) & 0xffc0001f) == 0x7100001f)
+      limit = (word(pc - 8) >> 10) & 4095;
+    for (unsigned k = 10; k <= 18 && k + 2 <= limit; ++k) {
+      if (!inside(image.constants, table, k + 3))
+        break;
+      std::array<Address, 3> entries{};
+      for (size_t i = 0; i < entries.size(); ++i)
+        entries[i] = base + offsets[k + i] * 4;
+      if (entries[0] == entries[1] || entries[1] == entries[2] || entries[0] == entries[2])
+        continue;
+      const auto aac = readSinkCase(image, entries, 1);
+      if (!aac.ctor)
+        continue;
+      const auto sbc = readSinkCase(image, entries, 0);
+      const auto opus = readSinkCase(image, entries, 2);
+      if (sbc.size != aac.size || opus.size != aac.size ||
+          sbc.alloc != aac.alloc || opus.alloc != aac.alloc)
+        continue;
+      if (found.ctor) {
+        out.conflictMask |= CtorBit;
+        return;
+      }
+      found = aac;
+      foundIndex = k;
+    }
   }
   if (found.ctor) {
     out.aacSinkSize = found.size;
     out.aacSinkAlloc = found.alloc;
     out.aacSinkCtor = found.ctor;
+    out.sinkSbcIndex = foundIndex;
+    out.sinkAacIndex = foundIndex + 1;
+    out.sinkOpusIndex = foundIndex + 2;
   }
 }
 
 void findHal(const Image &image, Address start, Targets &out) {
-  if (!start || start == out.supported || start == out.create)
+  if (!start)
     return;
-  for (Address pc = start + 4; pc + 16 < start + 0x200 && image.isCode(pc + 16); pc += 4) {
-    if (!image.isCode(pc) || word(pc) == paciasp)
+  if (start == out.supported || start == out.create) {
+    out.conflictMask |= HalBit;
+    return;
+  }
+  const auto segment = codeRange(image, start);
+  for (Address pc = start + 4; pc + 16 < start + 0x200 && segment.contains(pc, 20); pc += 4) {
+    if (isPrologue(segment, pc))
       break;
-    if (pc < start + 8 || word(pc) != 0xf9402008 || word(pc + 16) != 0xd63f0100 ||
+    if (pc < start + 8 || word(pc) != 0xf9402008 ||
         (word(pc - 4) & 0xff00001f) != 0xb4000000 || (word(pc + 4) & 0xff00001f) != 0xb4000008)
       continue;
     const auto getter = branch(pc - 8);
-    const auto info = dataAddress(pc + 8, 0);
+    Address addPc{};
+    const auto info = dataAddress(segment, pc + 8, addPc, 0);
+    if (!info || !segment.contains(addPc, 8) || word(addPc + 4) != 0xd63f0100)
+      continue;
     if (!image.isCode(getter) || getter == start || getter == out.supported ||
         getter == out.create || !inside(image.writable, info, sizeof(void *)))
       continue;
     if (out.update) {
+      out.conflictMask |= HalBit;
       out.update = out.getInterface = out.halInfo = 0;
       return;
     }
@@ -266,12 +346,16 @@ int inspect(dl_phdr_info *dso, size_t, void *context) {
   size_t reads = 0, codes = 0, constants = 0, writes = 0;
   for (size_t i = 0; i < dso->dlpi_phnum; ++i) {
     const auto &h = dso->dlpi_phdr[i];
-    if (h.p_type != PT_LOAD || !(h.p_flags & PF_R))
+    if (h.p_type != PT_LOAD)
       continue;
     const auto start = dso->dlpi_addr + h.p_vaddr;
     if (reads == image.readable.size() || start < dso->dlpi_addr ||
         h.p_memsz > UINTPTR_MAX - start || h.p_filesz > h.p_memsz)
       return 1;
+    if (!image.baseAddress || start < image.baseAddress)
+      image.baseAddress = start;
+    if (!(h.p_flags & PF_R))
+      continue;
     const Range range{start, start + h.p_memsz};
     image.readable[reads++] = range;
     if (h.p_flags & PF_W)
@@ -307,7 +391,8 @@ Image findImage() {
 }
 
 Targets resolve(const Image &image) {
-  Candidate supported{}, opus{}, update{}, sinkSupported{}, getDecoder{};
+  Targets result{};
+  Candidate anchor{}, supported{}, opus{}, update{}, sinkSupported{}, getDecoder{};
   // 最新の関数先頭を保持し、後方探索と文字列の照合を一度の走査にまとめる。
   for (auto segment : image.executable) {
     if (!segment.start)
@@ -315,42 +400,58 @@ Targets resolve(const Image &image) {
     Address start = 0;
     unsigned mask = 0;
     for (Address pc = segment.start; segment.contains(pc, 8); pc += 4) {
-      if (word(pc) == paciasp) {
+      if (isPrologue(segment, pc)) {
         start = pc;
         mask = 0;
       }
-      const Address data = dataAddress(pc);
+      Address addPc{};
+      const Address data = dataAddress(segment, pc, addPc);
       if (!data || !inside(image.constants, data, 1))
         continue;
-      // 送信側の既存シグネチャは同一レジスタに限定し、受信側のみ別の出力先も認める。
-      const bool sameRegister = (word(pc) & 31) == (word(pc + 4) & 31);
-      for (size_t i = sameRegister ? 0 : sinkText; i < texts.size(); ++i) {
-        const auto size = texts[i].size() + 1;
+      for (size_t i = 0; i < texts.size(); ++i) {
+        const auto size = texts[i].size() + (i == OpusPriority ? 0 : 1);
         if (!inside(image.constants, data, size) ||
             std::memcmp(reinterpret_cast<const void *>(data), texts[i].data(), size))
           continue;
-        if (i == 3)
-          opus.record(pc);
-        if (!start || pc - start > scanWindow)
+        if (i == OpusPriority)
+          opus.record(addPc);
+        if (!start || pc - start > scanWindow) {
+          // 関数を同定できない参照が残る場合、単独のアンカーには頼らない。
+          if (i == AptxHd)
+            anchor.conflict = true;
           break;
+        }
         mask |= 1u << i;
-        if ((mask & 7) == 7)
+        if (i == AptxHd)
+          anchor.record(start);
+        result.gateMask |= mask & (bit(AptxHd) | otherGates);
+        if ((mask & bit(AptxHd)) && (mask & otherGates))
           supported.record(start);
-        if ((mask & 48) == 48)
+        if ((mask & halMarkers) == halMarkers)
           update.record(start);
-        if (i == sinkText && rejectsUnsupportedCodec(segment, start))
+        if (i == SinkSupport && rejectsUnsupportedCodec(segment, start))
           sinkSupported.record(start);
-        if (i == decoderText)
+        if (i == Decoder)
           getDecoder.record(start);
         // 他の候補が競合で除外されても、両方の文字列を参照する入口は採用しない。
-        if ((mask & (1u << decoderText)) && ((mask & (1u << sinkText)) ||
-                                             (mask & 7) == 7 || (mask & 48) == 48))
+        if ((mask & bit(Decoder)) && ((mask & (bit(SinkSupport) | bit(AptxHd))) ||
+                                      (mask & halMarkers) == halMarkers))
           getDecoder.conflict = true;
         break;
       }
     }
   }
-  Targets result{};
+  if (!supported.value)
+    supported = anchor;
+  result.hasAptxHdGate = result.gateMask & bit(AptxHd);
+  result.hasLhdcv5Gate = result.gateMask & bit(Lhdcv5);
+  result.hasOpusGate = result.gateMask & bit(Opus);
+  result.hasLc3Gate = result.gateMask & bit(Lc3);
+  if (supported.conflict) result.conflictMask |= SupportBit;
+  if (opus.conflict) result.conflictMask |= CreateBit;
+  if (update.conflict) result.conflictMask |= HalBit;
+  if (sinkSupported.conflict) result.conflictMask |= SinkBit;
+  if (getDecoder.conflict) result.conflictMask |= DecoderBit;
   result.supported = supported.unique();
   if (result.supported) {
     if (opus.unique())
@@ -367,6 +468,14 @@ Targets resolve(const Image &image) {
   if (decoder && decoder != result.supported && decoder != result.create && decoder != result.update &&
       decoder != result.getInterface && decoder != result.halInfo && decoder != result.sinkSupported)
     result.getDecoder = decoder;
+  if (sink && !result.sinkSupported) result.conflictMask |= SinkBit;
+  if (decoder && !result.getDecoder) result.conflictMask |= DecoderBit;
+  if (result.supported) result.foundMask |= SupportBit;
+  if (result.create) result.foundMask |= CreateBit;
+  if (result.update) result.foundMask |= HalBit;
+  if (result.sinkSupported) result.foundMask |= SinkBit;
+  if (result.getDecoder) result.foundMask |= DecoderBit;
+  if (result.aacSinkCtor) result.foundMask |= CtorBit;
   return result;
 }
 }

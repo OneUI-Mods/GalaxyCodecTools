@@ -12,6 +12,21 @@ class CodecPolicyTest {
     private val all = defaults.copy(unlockOpus = true, offloadAac = true, offloadLdac = true)
     private val offloads = listOf(0, 2, 8, null, null, null, null, null, null)
 
+    @Test fun variableSlotsPreserveUnknownAndReservedCodecs() {
+        val custom = all.copy(preset = PriorityPreset.CUSTOM, custom = mapOf(3 to 77, 9 to 88, 91 to 99))
+        for (size in 7..10) {
+            val original = listOf(9, null, 91, 0, null, 8, null, 2, 6, 7).take(size)
+            val expected = listOf(9, 1, 91, 0, 3, 8, 4, 2, 6, 7).take(size)
+            assertEquals(expected, policy.offloadOrder(all, original))
+            assertEquals(expected, policy.offloadOrder(all, expected))
+            assertEquals(original, policy.offloadOrder(all.copy(masterEnabled = false), original))
+            assertEquals(listOf(42, 2001, 42, 1001, 77, 8001, 5001, 3001, 4501, 5002).take(size),
+                policy.priorities(custom, expected.associateWith { 42 }))
+        }
+        assertEquals(listOf(9, 91, 1), policy.offloadOrder(all, listOf(9, 91, null)))
+        assertEquals(123, policy.priority(custom, 5, 123))
+    }
+
     @Test fun sinkDefaultsPreserveStockProfiles() {
         assertFalse(defaults.a2dpSinkMode)
         assertTrue(defaults.unlockSinkAac)

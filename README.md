@@ -11,9 +11,9 @@ Snapdragon 搭載 Samsung Galaxy 向けに、純正 Bluetooth スタック（`li
   - **LHDC v5**（純正スタック内蔵エンコーダを解放）
   - **Opus (A2DP)**（純正 `libopus` エンコーダ解放＋優先度 `-1` 無効化を解除）
   - 既存の **SBC / AAC / aptX / LDAC / SSC** と合わせ、端末内蔵の **全 8 コーデック** を利用可能にします。
-  - ※ **aptX Adaptive / aptX Lossless** は BT ファームウェア側（`a2dp_offload_v2_support = 0`）および A2DP スタック非収録のため対象外です。
+  - ※ **aptX Adaptive / aptX Lossless** は実機解析（Galaxy S26 Ultra / WCN7881）の結果、ADSP エンコーダ（`aptx_adaptive_enc_module.so.1`）・PAL（`CODEC_TYPE_APTX_AD`）・`btaudio_offload_if.so` は `/vendor` に存在するものの、① ARM64 SW エンコーダが存在しない（ADSP 側バイナリは Hexagon DSP 専用）、② `com.android.bluetooth`（`libbluetooth_jni.so`）に `a2dp_vendor_aptx_adaptive` が未収録、③ ベンダー Audio HAL（`audiohalservice.qti` / `libbluetooth_audio_session_aidl.so`）が `CodecType::APTX_ADAPTIVE` を拒否し `getProviderInfo` も `-74` を返す（Zygote 外プロセスのため Xposed/Vector 単体では介入不可）、④ BT コントローラ FW 自体が `a2dp_source_offload_capability_mask = 31 (0x1f)`・`a2dp_offload_v2_support = 0` を返すため、Vector モジュール単体での解放対象外としています。
 - **Snapdragon ADSP ハードウェアオフロード拡張**
-  - **aptX HD / AAC / LDAC** の ADSP ハードウェアオフロード経路を有効化できます（`AAC` / `SBC` オフロードは実機で `session_type=2` 動作を確認済み）。
+  - **aptX HD / AAC / LDAC** の ADSP ハードウェアオフロード経路を有効化できます（`aptX HD` / `aptX` / `AAC` / `SBC` オフロードは実機 RF 検証で `session_type=2` 動作を確認済み。`LDAC` オフロードは QTI Audio HAL の `IsOffloadLdacConfigurationValid` が拒否して無音になる機種があるため既定 OFF・非推奨）。
   - Opus / LHDC v5 使用時の Samsung BigData ID 誤分類（`CODEC_SBC` 誤認による無音化）を自動補正します。
 - **コーデック優先度プリセット＆カスタム順序**
   - `純正順` / `汎用高音質優先` / `カスタム` から選択でき、コーデックごとの優先度を細かく調整できます。
@@ -24,8 +24,9 @@ Snapdragon 搭載 Samsung Galaxy 向けに、純正 Bluetooth スタック（`li
   - **SBC**（純正内蔵）に加え、**AAC（RFC 3016 LATM パーサ＋Android NDK `AMediaCodec` デコーダ注入）** および **Opus（純正内蔵デコーダ解放）** の受信に対応します。iPhone・Mac・Android 端末から AAC で高音質受信できます。
   - 切断や相手端末のコーデック切替時に Sink サービスが自動終了してしまう Samsung 仕様を抑止します。
   - 送信側で 8 コーデックをすべて有効にしている場合、AVDTP 上限（全 26 枠のうち送信側が 24 枠使用）により、受信側で同時公開できるのは **SBC + もう 1 つ（既定：AAC）** です。AAC と Opus を同時に公開したい場合は、送信側の解放コーデックを 1 つオフにしてください。
-- **コーデック対応一覧タブ＆リアルタイム診断**
-  - 各コーデックの送信・受信・オフロード・制約を一覧で確認でき、ネイティブフック状態・ヒット回数・アクティブなプロファイル状況をリアルタイム診断できます。
+- **コーデック対応一覧タブ＆リアルタイム診断・診断ログエクスポート**
+  - 各コーデックの送信・受信・オフロード・制約を一覧で確認でき、ネイティブフック状態・動的解決された Sink 番号・RVA・スキャン/競合マスク・ヒット回数・アクティブなプロファイル状況をリアルタイム診断できます。
+  - **永続診断ログ＆エクスポート**：端末・OS・One UI・設定・スナップショット・ネイティブ探索結果・時系列イベントログ（最大 400 行、MAC アドレスは `<MAC>` に自動マスク）をファイル保存（SAF）・共有（FileProvider）・コピー・クリアでき、S24 / S25 など別機種での不具合報告・デバッグを容易にします。
 - **安全な動的解決と保護機構**
   - **Snapdragon 専用ガード**：Qualcomm / Snapdragon 以外の端末では自動的に介入をスキップします。
   - **動的バイナリスキャン＆DexKit**：ネイティブ側はハードコードオフセットや Build ID に依存せず ARM64 命令パターンから動的解決、Java 側は標準名＋DexKit（世代管理永続キャッシュ付き・メインスレッド非ブロック）で解決します。
@@ -33,8 +34,8 @@ Snapdragon 搭載 Samsung Galaxy 向けに、純正 Bluetooth スタック（`li
 
 ## 対応環境
 
-- **端末**：Snapdragon 搭載 Samsung Galaxy（`arm64-v8a` 専用、実機検証：Galaxy S26 Ultra / SM8850）
-- **OS**：Android 17（API 37）以降
+- **端末**：Snapdragon 搭載 Samsung Galaxy（`arm64-v8a` 専用。S24 / S25 Ultra / S26 Ultra 等 One UI 6.1〜9 世代向けマルチ世代対応。実機検証：Galaxy S26 Ultra / SM8850）
+- **OS**：Android 14（API 34）以降（Android 14〜17+ 対応）
 - **フレームワーク**：libxposed API 102 対応の Vector（ネイティブモジュールフック対応）
 
 ## 導入方法

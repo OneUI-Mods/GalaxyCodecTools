@@ -47,7 +47,7 @@ internal class DexFeatureCache(private val context: Context, private val feature
         if (retired || worker != null) return
         worker = thread(name = "CodecDex-$feature") {
             runCatching {
-                val key = runCatching { hostKey() }.onFailure { Log.w(TAG, "key $feature", it) }.getOrNull()
+                val key = runCatching { hostKey() }.onFailure { hookWarning("key $feature", it) }.getOrNull()
                 val request = Bundle().apply { putString(KEY, key) }
                 val cached = if (key == null) null else context.exchange(METHOD_READ, request)
                     ?.getString(DATA)?.let(::decode)
@@ -56,12 +56,18 @@ internal class DexFeatureCache(private val context: Context, private val feature
                     runCatching { restore(it) }.getOrNull()
                 }
                 if (restored != null) {
+                    context.diagnostic("DexKit", "$feature cache_hit")
                     Log.d(TAG, "DEXKIT_CACHE_HIT feature=$feature")
                     return@thread deliver(restored, install)
                 }
                 val direct = standard()
-                if (direct != null) return@thread deliver(direct, install)
+                if (direct != null) {
+                    context.diagnostic("symbols", "$feature standard")
+                    return@thread deliver(direct, install)
+                }
+                context.diagnostic("symbols", "$feature standard_unmatched", "W")
                 if (cached != null && cached.bindings.isEmpty()) {
+                    context.diagnostic("DexKit", "$feature cached_unmatched", "W")
                     Log.d(TAG, "DEXKIT_UNMATCHED feature=$feature cached=true")
                     return@thread
                 }
@@ -82,15 +88,25 @@ internal class DexFeatureCache(private val context: Context, private val feature
                     request.putString(DATA, encode(Entry(names, System.currentTimeMillis())))
                     if (context.exchange(METHOD_WRITE, request) == null) Log.w(TAG, "cache write $feature")
                 }
+                if (result == null) context.diagnostic("DexKit", "$feature no_compatible_symbols", "W")
+                else context.diagnostic("DexKit", "$feature bindings=${names.size}")
                 if (result != null) deliver(result, install)
                 else Log.i(TAG, "DEXKIT_UNMATCHED feature=$feature")
-            }.onFailure { if (!retired) Log.w(TAG, "DEXKIT_FAILED feature=$feature", it) }
+            }.onFailure {
+                if (!retired) {
+                    context.diagnostic("DexKit", "$feature failed=${it.javaClass.name}", "E")
+                    hookWarning("DEXKIT_FAILED feature=$feature", it)
+                }
+            }
         }
     }
 
     @Synchronized private fun <T> deliver(result: T, install: (T) -> Unit) {
         if (!retired) main.post {
-            if (!retired) runCatching { install(result) }.onFailure { Log.w(TAG, "install $feature", it) }
+            if (!retired) runCatching { install(result) }.onFailure {
+                context.diagnostic("install", "$feature failed=${it.javaClass.name}", "E")
+                hookWarning("install $feature", it)
+            }
         }
     }
 

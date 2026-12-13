@@ -35,7 +35,7 @@ void *stockCreate(int index, int priority) {
 
 void *allocate(size_t size) {
   ++allocCalls;
-  assert(size == 0x1e0 && lastIndex == 14);
+  assert(size == 0x1e0 && lastIndex == targets.sinkAacIndex);
   allocated = failAlloc ? nullptr : ::operator new(size);
   return allocated;
 }
@@ -137,6 +137,9 @@ void checkInstallation() {
   installTargets();
   assert(ready && installed == 5 && originalGetDecoder.load() == stockDecoder);
   assert(std::string_view(state.load()) == "installed");
+  targets.sinkSbcIndex = 13;
+  targets.sinkAacIndex = 14;
+  targets.sinkOpusIndex = 15;
   targets.aacSinkSize = 0x1e0;
   targets.aacSinkAlloc = reinterpret_cast<Address>(allocate);
   targets.aacSinkCtor = reinterpret_cast<Address>(construct);
@@ -277,4 +280,27 @@ int main() {
   assert(status.ends_with(";sink_opus_hits=1;sink_supported=1;sink_codec_hits=4"
                           ";sink_aac_hits=1;sink_decoder=1;sink_aac_decoder_hits=2"
                           ";sink_aac_ctor=1;sink_aac_ctor_hits=1"));
+  targets.sinkSbcIndex = 11;
+  targets.sinkAacIndex = 12;
+  targets.sinkOpusIndex = 13;
+  unlockSinkOpus = true;
+  originalSupport = [](int) { return false; };
+  assert(supported(12) && supported(13) && !supported(14) && !supported(15));
+  assert(!createCodec(14, 123));
+  ::operator delete(createCodec(12, 123));
+  assert(sinkAacCtorHits == 2);
+  examined = true;
+  image.baseAddress = 0x7123400000;
+  targets.supported = image.baseAddress + 0x1234;
+  targets.create = image.baseAddress + 0x5678;
+  targets.foundMask = 0x23;
+  targets.conflictMask = 4;
+  targets.gateMask = 5;
+  readStatus();
+  assert(status.find("sink_aac_idx=12;sink_opus_idx=13;scan_mask=0x23;conflicts=0x4;gates=0x5;") != status.npos);
+  assert(status.find("rva_sup=0x1234;rva_create=0x5678;rva_hal=0x0;") != status.npos);
+  assert(status.find("71234") == status.npos);
+  targets.sinkAacIndex = targets.sinkOpusIndex = -1;
+  assert(!supported(-1) && !supported(15) && !createCodec(-1, 123));
+  expectStock(opus.data());
 }

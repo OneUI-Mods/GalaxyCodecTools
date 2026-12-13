@@ -13,7 +13,8 @@ constexpr char sinkName[] = "A2DP_IsSinkCodecSupported";
 // 命令と文字列を別ページに置き、実際の配置から ADRP と ADD の即値を作る。
 struct Fixture {
   char strings[512]{};
-  alignas(4096) uint32_t code[128]{};
+  alignas(4096) uint32_t code[512]{};
+  Address halInfo{};
   size_t used = 0, bytes = 0;
 
   Address next() const { return reinterpret_cast<Address>(code + used); }
@@ -37,6 +38,8 @@ struct Fixture {
   Targets scan() const {
     Image image{};
     image.constants[0] = {reinterpret_cast<Address>(strings), reinterpret_cast<Address>(strings + bytes)};
+    const auto info = reinterpret_cast<Address>(&halInfo);
+    image.writable[0] = {info, info + sizeof(halInfo)};
     image.executable[0] = {reinterpret_cast<Address>(code), next()};
     return resolve(image);
   }
@@ -48,12 +51,44 @@ uint32_t call(Address pc, Address target) {
 
 constexpr uint32_t movSize(uint32_t size) { return 0x52800000 | (size << 5); }
 
-void checkSinkCtor() {
+void checkScheduledHal() {
+  Fixture f;
+  const auto getter = f.next();
+  f.emit(0xd503245f);
+  f.emit(0xd65f03c0);
+  f.source();
+  const auto update = f.next();
+  f.emit(0xd503245f);
+  f.emit(0xf800865e);
+  f.reference("disabled APTX HD codec");
+  f.reference("btif_a2dp_source_update_hal_codec_info");
+  f.emit(call(f.next(), getter));
+  f.emit(0xb4000000);
+  f.emit(0xf9402008);
+  f.emit(0xb4000008);
+  const auto info = reinterpret_cast<Address>(&f.halInfo);
+  f.addressPair(info, 0);
+  const auto add = f.code[--f.used];
+  const auto middle = f.used;
+  f.emit(0xf90003e0); // x0 を退避してもレジスタの内容は変わらない。
+  f.emit(add);
+  f.emit(0xd63f0100);
+  const auto scan = f.scan();
+  assert(scan.update == update && scan.halInfo == info && scan.getInterface == getter);
+  assert(scan.foundMask == (SupportBit | HalBit) && !scan.conflictMask);
+  f.code[middle] = 0xf94003e0; // x0 がロードで上書きされた場合は不採用。
+  assert(!f.scan().update);
+  f.code[middle] = 0xa94003e1; // ペアロードの第 2 レジスタが x0 の場合も同様。
+  assert(!f.scan().update);
+}
+
+void checkSinkCtor(unsigned first = 13) {
   Fixture f;
   const auto alloc = f.next();
   f.emit(0xd503245f);
+  f.emit(0xd65f03c0);
   const auto ctor = f.next();
-  f.emit(paciasp);
+  f.emit(first == 13 ? paciasp : 0xf800865e);
   const auto source = f.next();
   f.source();
   f.emit(paciasp);
@@ -66,7 +101,7 @@ void checkSinkCtor() {
   f.emit(0x71003ebf); // 上限の 15 と比較する。
   f.emit(0x54000088); // 上限を超えた場合の分岐
   auto *table = reinterpret_cast<uint8_t *>(f.strings + f.bytes);
-  f.bytes += 16;
+  f.bytes += first + 3;
   const auto dispatch = f.used;
   f.addressPair(reinterpret_cast<Address>(table), 9);
   f.emit(0x1000008a); // 基準位置を 16 バイト先に置く。
@@ -76,7 +111,7 @@ void checkSinkCtor() {
   const auto base = f.used;
   std::array<size_t, 3> moves{};
   for (size_t i = 0; i < moves.size(); ++i) {
-    table[13 + i] = f.used - base;
+    table[first + i] = f.used - base;
     if (i == 1)
       f.emit(0xd503249f); // AAC だけ分岐先に BTI を置く。
     moves[i] = f.used;
@@ -90,11 +125,15 @@ void checkSinkCtor() {
   const auto detected = [&](size_t size) {
     const auto found = f.scan();
     assert(found.create == create && found.aacSinkSize == size);
+    assert(found.sinkSbcIndex == int(first) && found.sinkAacIndex == int(first + 1));
+    assert(found.sinkOpusIndex == int(first + 2) && found.conflictMask == 0);
+    assert(found.foundMask == (SupportBit | CreateBit | CtorBit));
     assert(found.aacSinkAlloc == alloc && found.aacSinkCtor == ctor);
   };
   const auto rejected = [&] {
     const auto found = f.scan();
     assert(found.create == create);
+    assert(found.sinkAacIndex == -1 && found.sinkSbcIndex == -1 && found.sinkOpusIndex == -1);
     assert(!found.aacSinkSize && !found.aacSinkAlloc && !found.aacSinkCtor);
   };
   const auto rejectWord = [&](size_t at, uint32_t op) {
@@ -104,15 +143,24 @@ void checkSinkCtor() {
     f.code[at] = saved;
   };
   detected(0x1e0);
-  ++table[14]; // BTI を通らず MOVZ から始まる場合も検出する。
+  // 同じ表にもう一組あるときも、誤ったコンストラクタを選ばない。
+  table[first + 3] = table[first];
+  ++f.bytes;
+  const auto compare = f.code[dispatch - 2];
+  f.code[dispatch - 2] = (compare & ~0x003ffc00u) | ((first + 3) << 10);
+  rejected();
+  assert(f.scan().conflictMask == CtorBit);
+  f.code[dispatch - 2] = compare;
+  --f.bytes;
+  ++table[first + 1]; // BTI を通らず MOVZ から始まる場合も検出する。
   detected(0x1e0);
-  --table[14];
+  --table[first + 1];
   for (auto i : {0, 2}) {
     rejectWord(moves[i], movSize(0x200));
     const auto at = moves[i] + 1;
     rejectWord(at, call(reinterpret_cast<Address>(f.code + at), source));
   }
-  rejectWord(1, 0xd503201f); // コンストラクタ先頭に PACIASP がない。
+  rejectWord(2, 0xd503201f); // コンストラクタの先頭が不明な場合は拒否する。
   const auto aac = moves[1];
   rejectWord(aac + 4, call(reinterpret_cast<Address>(f.code + aac + 4), alloc));
   rejectWord(aac + 4, 0x94001000); // 実行領域外への呼び出し
@@ -123,12 +171,12 @@ void checkSinkCtor() {
   rejectWord(dispatch + 4, f.code[dispatch + 4] ^ (1u << 16));
   rejectWord(dispatch + 4, f.code[dispatch + 4] ^ (1u << 10));
   rejectWord(dispatch + 5, f.code[dispatch + 5] ^ (1u << 5));
-  const auto offset = table[14];
-  table[14] = 255;
+  const auto offset = table[first + 1];
+  table[first + 1] = 255;
   rejected();
-  table[14] = table[13];
+  table[first + 1] = table[first];
   rejected();
-  table[14] = offset;
+  table[first + 1] = offset;
   --f.bytes;
   rejected();
   ++f.bytes;
@@ -143,7 +191,7 @@ void checkSinkCtor() {
   }
 
   // コンストラクタ呼び出しが 13 命令目なら拒否し、12 命令目なら採用する。
-  table[14] = f.used - base;
+  table[first + 1] = f.used - base;
   f.emit(movSize(0x1000));
   f.emit(call(f.next(), alloc));
   for (int i = 0; i < 10; ++i)
@@ -165,6 +213,7 @@ void checkSinkCtor() {
   };
   placeDispatch(0x120);
   rejected(); // 有効な命令列が 2 つある。
+  assert(f.scan().conflictMask == CtorBit);
   f.code[dispatch] = 0xd503201f;
   detected(0x1000);
   placeDispatch(0x124);
@@ -173,7 +222,72 @@ void checkSinkCtor() {
 }
 
 int main() {
+  checkScheduledHal();
   checkSinkCtor();
+  checkSinkCtor(11);
+  for (auto first : {0xd503245fu, 0xd50324dfu, 0xf800865eu, paciasp, 0xd10103ffu, 0xa9bf7bfdu}) {
+    Fixture f;
+    f.emit(0xd65f03c0);
+    const auto start = f.next();
+    f.emit(first);
+    f.reference("Disable APTX HD");
+    assert(f.scan().supported == start && f.scan().gateMask == 1);
+    f.reference("Disable LC3");
+    assert(f.scan().gateMask == 9 && f.scan().hasLc3Gate && f.scan().hasAptxHdGate);
+    f.emit(paciasp);
+    f.reference("Disable APTX HD");
+    assert(f.scan().supported == start);
+    f.reference("Disable OPUS");
+    assert(!f.scan().supported && f.scan().conflictMask == SupportBit);
+  }
+  for (int gap = 0; gap <= 4; ++gap) {
+    Fixture f;
+    const auto start = f.next();
+    f.emit(0xd503245f);
+    f.emit(paciasp);
+    f.emit(0xf800865e);
+    for (int i = 0; i < 200; ++i) f.emit(0xd503201f);
+    f.reference("Disable APTX HD");
+    const auto add = f.code[--f.used];
+    const auto middle = f.used;
+    for (int i = 0; i < gap; ++i) f.emit(0xaa0003e9);
+    f.emit(add ^ 1);
+    f.reference("Disable OPUS");
+    f.emit(paciasp);
+    f.reference("OPUS codec disabled, updated priority to %d");
+    f.emit(call(f.next(), start));
+    f.emit(call(f.next(), f.next() + 4));
+    const auto create = f.next();
+    f.emit(0xd50324df);
+    const auto scan = f.scan();
+    if (gap == 4) {
+      assert(!scan.supported);
+      continue;
+    }
+    assert(scan.supported == start && scan.create == create);
+    assert(scan.hasOpusGate && !scan.hasLhdcv5Gate && scan.gateMask == 5);
+    if (gap) {
+      f.code[middle] = 0xaa0003e8;
+      assert(!f.scan().supported);
+    }
+  }
+  Fixture outside;
+  outside.reference("Disable APTX HD");
+  outside.emit(paciasp);
+  outside.reference("Disable APTX HD");
+  assert(!outside.scan().supported);
+  outside.reference("Disable OPUS");
+  assert(outside.scan().supported);
+  Fixture ambiguous;
+  for (int i = 0; i < 2; ++i) {
+    ambiguous.emit(paciasp);
+    ambiguous.reference("Disable APTX HD");
+  }
+  assert(!ambiguous.scan().supported && ambiguous.scan().conflictMask == SupportBit);
+  Image sample{};
+  sample.baseAddress = 0x70000000;
+  assert(sample.rva(0x70001234) == 0x1234 && !sample.rva(0));
+  assert(!Image{}.rva(0x70001234));
   Fixture both;
   const auto source = both.next();
   both.source();
@@ -266,4 +380,8 @@ int main() {
   complete.reference(decoderName);
   const auto found = complete.scan();
   assert(found.supported && found.sinkSupported && found.getDecoder);
+  assert(found.foundMask == (SupportBit | SinkBit | DecoderBit));
+  assert(found.gateMask == 7 && !found.conflictMask);
+  assert(both.scan().conflictMask == SinkBit);
+  assert(decoder.scan().conflictMask == DecoderBit);
 }

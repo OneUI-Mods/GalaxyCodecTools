@@ -1,6 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <queries>
         <package android:name="com.android.bluetooth" />
+        <package android:name="com.android.settings" />
     </queries>
     <application
         android:name=".ModuleApplication"
@@ -16,6 +17,12 @@
             </intent-filter>
         </activity>
         <activity android:name=".LicensesActivity" android:exported="false" />
+        <provider android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false" android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/diagnostic_paths" />
+        </provider>
         <provider android:name=".ConfigProvider" android:authorities="net.ryuya_dev.galaxycodectools.config"
             android:directBootAware="true" android:exported="true" />
     </application>

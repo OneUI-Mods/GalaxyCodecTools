@@ -20,6 +20,19 @@ class SettingsCodecListPolicyTest {
         suffix: String = "（非対応）",
     ) = SettingsCodecListPolicy.buildPlan(local, selectable, active, hd, connected, suffix)
 
+    @Test fun android14LegacyMapping() {
+        val expected = mapOf(0 to (0L to "SBC"), 1 to (2L to "AAC"), 2 to (16797695L to "aptX"),
+            3 to (604035071L to "aptX HD"), 4 to (2852204031L to "LDAC"), 6 to (16834815L to "Opus"),
+            7 to (327307049727L to "LHDCv5"), 8 to (4345329151L to "SSC"))
+        for ((type, option) in expected) {
+            assertEquals(option, SettingsCodecListPolicy.legacyOption(type))
+            assertEquals(type, SettingsCodecListPolicy.codecIndex(option.first, option.second))
+        }
+        for (type in listOf(-1, 5, 9, 22)) assertNull(SettingsCodecListPolicy.legacyOption(type))
+        assertEquals(4, SettingsCodecListPolicy.codecIndex(-1442763265L, "LDAC"))
+        assertEquals(9, SettingsCodecListPolicy.codecIndex(4345329151L, "SSC UHQ"))
+    }
+
     @Test fun standardOrder() {
         val plan = plan()
         assertEquals(standard.map { it.second }, plan.entries)

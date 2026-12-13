@@ -4,9 +4,14 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.database.ContentObserver
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.text.InputFilter
 import android.text.InputType
@@ -19,7 +24,9 @@ import android.widget.LinearLayout.LayoutParams
 import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -38,10 +45,23 @@ import com.google.android.material.radiobutton.MaterialRadioButton
 import com.google.android.material.snackbar.Snackbar
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
+import java.io.File
 import java.util.Date
 
 class MainActivity : AppCompatActivity() {
     private val store by lazy { ConfigStore(this) }
+    private val logs by lazy { DiagnosticLogStore(applicationContext) }
+    private var refreshLog: () -> Unit = {}
+    private val logObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) = refreshLog()
+    }
+    private val exportReport = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri != null) diagnosticTask(R.string.diagnostic_save_failed, {
+            val report = fullReport()
+            requireNotNull(contentResolver.openOutputStream(uri, "wt")).bufferedWriter().use { it.write(report) }
+        }) { message(R.string.diagnostic_saved) }
+    }
+
     private lateinit var settings: CodecSettings
     private lateinit var navigation: BottomNavigationView
     private lateinit var content: LinearLayout
@@ -104,12 +124,15 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         store.reports.registerOnSharedPreferenceChangeListener(listener)
+        contentResolver.registerContentObserver(ConfigProvider.LOGS, false, logObserver)
+        refreshLog()
         update(store.snapshot())
     }
 
     override fun onStop() {
         scroll.removeCallbacks(reminder)
         store.reports.unregisterOnSharedPreferenceChangeListener(listener)
+        contentResolver.unregisterContentObserver(logObserver)
         super.onStop()
     }
 
@@ -122,6 +145,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun show(tab: Int) {
         WindowCompat.getInsetsController(window, scroll).hide(Type.ime())
+        refreshLog = {}
         content.removeAllViews()
         val heading = when (tab) {
             R.id.nav_catalog -> R.string.catalog
@@ -148,6 +172,7 @@ class MainActivity : AppCompatActivity() {
         val summary = status.label("")
         val reset = status.button(R.string.reset) {
             store.reset()
+            appEvent("crash_guard_reset")
             message(R.string.restart)
         }
         status.label(getString(R.string.restart))
@@ -196,6 +221,7 @@ class MainActivity : AppCompatActivity() {
             if (dynamic) R.string.material_you_summary else R.string.material_you_unavailable,
             dynamic && isMaterialYouEnabled(this)) {
             setMaterialYouEnabled(this, it)
+            appEvent("settings", "dynamic=$it")
             recreate()
         }.isEnabled = dynamic
         info.button(R.string.license_documents_title) { startActivity(Intent(this, LicensesActivity::class.java)) }
@@ -296,6 +322,9 @@ class MainActivity : AppCompatActivity() {
         if (next == settings) return
         val sinkChanged = settings.a2dpSinkMode != next.a2dpSinkMode ||
             settings.sinkCodecs != next.sinkCodecs
+        val previous = DiagnosticReportBuilder.settingsFields(settings)
+        val changes = DiagnosticReportBuilder.settingsFields(next).filter { (key, value) -> previous[key] != value }
+        appEvent("settings", changes.entries.joinToString())
         settings = next
         store.save(next)
         scroll.removeCallbacks(reminder)
@@ -373,29 +402,128 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun appEvent(event: String, detail: String = "") {
+        runCatching {
+            diagnosticWorker.execute { runCatching { logs.append("I", "APP", event, detail) } }
+        }
+    }
+
+    private fun <T> diagnosticTask(failure: Int, work: () -> T, complete: (T) -> Unit) {
+        diagnosticWorker.execute {
+            val result = runCatching(work)
+            runOnUiThread {
+                if (!isDestroyed && !isFinishing) {
+                    runCatching { complete(result.getOrThrow()) }.onFailure { message(failure) }
+                }
+            }
+        }
+    }
+
+    private fun deviceProperties(snapshot: Snapshot): Map<String, String> {
+        // システムプロセスだけが取得できるプロパティは最新の報告から補う。
+        val reported = snapshot.properties.lineSequence().filter { '=' in it }
+            .associate { it.substringBefore('=') to it.substringAfter('=') }
+        return SnapdragonGuard.properties().mapValues { (key, value) -> value.ifBlank { reported[key].orEmpty() } }
+    }
+
+    private fun fullReport(): String {
+        val snapshot = store.snapshot()
+        val props = deviceProperties(snapshot)
+        val device = linkedMapOf(
+            "Manufacturer" to Build.MANUFACTURER, "Model" to Build.MODEL, "Device" to Build.DEVICE,
+            "Android" to Build.VERSION.RELEASE, "SDK" to Build.VERSION.SDK_INT.toString(),
+            "One UI" to SnapdragonGuard.oneUi(props), "Display" to Build.DISPLAY,
+            "Fingerprint" to Build.FINGERPRINT, "profiles" to profileSummary(snapshot),
+        )
+        device.putAll(props)
+        for (name in listOf("com.android.bluetooth", "com.android.settings")) {
+            device[name] = runCatching {
+                val info = packageManager.getPackageInfo(name, PackageManager.PackageInfoFlags.of(0))
+                "${info.versionName} (${info.longVersionCode})"
+            }.getOrDefault("—")
+        }
+        return DiagnosticReportBuilder.build(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE,
+            device, settingsFrom(store.read()), snapshot, logs.readLines())
+    }
+
+    private fun shareReport() {
+        diagnosticTask(R.string.diagnostic_share_failed, {
+            val directory = File(cacheDir, "diagnostics")
+            check(directory.isDirectory || directory.mkdirs())
+            val expiry = System.currentTimeMillis() - 86_400_000L
+            directory.listFiles()?.filter { it.isFile && it.lastModified() < expiry }?.forEach { it.delete() }
+            val name = DiagnosticReportBuilder.fileName()
+            val file = File(directory, name).let {
+                if (it.exists()) File.createTempFile(name.removeSuffix(".txt") + "-", ".txt", directory) else it
+            }
+            file.writeText(fullReport(), Charsets.UTF_8)
+            FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+        }) { uri ->
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = ClipData.newRawUri(null, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(send, getString(R.string.diagnostic_share)))
+        }
+    }
+
+    private fun diagnosticLogCard() {
+        val panel = card(R.string.diagnostic_log)
+        val count = panel.label("")
+        panel.button(R.string.diagnostic_export) {
+            runCatching { exportReport.launch(DiagnosticReportBuilder.fileName()) }
+                .onFailure { message(R.string.diagnostic_save_failed) }
+        }
+        panel.button(R.string.diagnostic_share) { shareReport() }
+        panel.button(R.string.copy) {
+            diagnosticTask(R.string.diagnostic_copy_failed, ::fullReport) { report ->
+                requireNotNull(getSystemService(ClipboardManager::class.java))
+                    .setPrimaryClip(ClipData.newPlainText(title, report))
+                message(R.string.catalog_copied)
+            }
+        }
+        panel.button(R.string.diagnostic_clear) {
+            diagnosticTask(R.string.diagnostic_clear_failed, { logs.clear() }) {
+                refreshLog()
+                message(R.string.diagnostic_cleared)
+            }
+        }
+        val preview = panel.reportText()
+        refreshLog = {
+            diagnosticTask(R.string.diagnostic_read_failed, { logs.readLines() }) { lines ->
+                val recent = lines.takeLast(40)
+                count.text = if (lines.isEmpty()) getString(R.string.diagnostic_empty)
+                    else getString(R.string.diagnostic_count, lines.size, recent.size)
+                preview.text = recent.joinToString("\n")
+                preview.isVisible = recent.isNotEmpty()
+            }
+        }
+        refreshLog()
+    }
+
     private fun diagnostics() {
         val hardware = card(R.string.hardware).reportText()
         val native = card(R.string.native_hooks).reportText()
         val host = card(R.string.snapshot).reportText()
-        content.button(R.string.copy) {
-            val text = listOf("Galaxy Codec Tools ${BuildConfig.VERSION_NAME}", hardware.text, native.text, host.text)
-                .joinToString("\n\n")
-            getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText(title, text))
-            message(R.string.catalog_copied)
-        }
         content.button(R.string.refresh) {
+            appEvent("manual_refresh")
             requestRefresh()
             update(store.snapshot())
+            refreshLog()
         }
+        diagnosticLogCard()
         update = { report ->
             val data = report.status
-            val props = SnapdragonGuard.properties()
+            val props = deviceProperties(report)
             val compatible = if (report.updatedAt > 0) report.snapdragonSupported else SnapdragonGuard.supported(props)
-            hardware.text = listOf(
+            hardware.text = DiagnosticText.clean(listOf(
                 getString(if (compatible) R.string.supported else R.string.unsupported),
+                getString(R.string.diagnostic_model, Build.MODEL, SnapdragonGuard.oneUi(props)),
                 profileSummary(report),
                 report.properties.ifBlank { props.summary() },
-            ).joinToString("\n")
+            ).joinToString("\n"))
             native.text = buildString {
                 appendLine("libbluetooth_jni.so")
                 appendLine("Build ID  ${data["build_id"].orEmpty().ifBlank { "—" }}")
@@ -406,6 +534,10 @@ class MainActivity : AppCompatActivity() {
                     "sink_decoder" to "A2DP_GetDecoderInterface")) {
                     val label = if (data[key] == "1") R.string.installed else R.string.missing
                     appendLine("$name  ${getString(label)}")
+                }
+                for ((key, value) in data) {
+                    if (key.startsWith("rva_") || key.endsWith("_idx") || key in setOf("scan_mask", "conflicts", "gates"))
+                        appendLine("$key  $value")
                 }
                 appendLine("\n${getString(R.string.hits)}")
                 appendLine("aptX HD  ${data["aptx_hd_hits"] ?: "—"}   LHDC v5  ${data["lhdcv5_hits"] ?: "—"}")
@@ -423,6 +555,10 @@ class MainActivity : AppCompatActivity() {
                 appendLine("snapdragonSupported=${report.snapdragonSupported}")
                 appendLine("nativeStatus=${report.nativeStatus}")
                 appendLine(report.hooks.replace("codec.", "").replace(",", "\n"))
+                if (report.missingHooks.isNotBlank()) {
+                    appendLine(getString(R.string.diagnostic_missing_hooks))
+                    appendLine(report.missingHooks.replace("codec.", "").replace(",", "\n"))
+                }
                 appendLine("\nsinkMode=${report.sinkMode}")
                 appendLine("sinkAacBaseline=${report.sinkAacBaseline}")
                 appendLine("sinkOpusBaseline=${report.sinkOpusBaseline}")

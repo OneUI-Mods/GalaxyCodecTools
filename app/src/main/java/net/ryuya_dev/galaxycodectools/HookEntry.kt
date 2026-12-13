@@ -25,6 +25,12 @@ private const val SETTINGS = "com.android.settings"
 private const val LIBRARY = "libgalaxycodectools.so"
 internal const val TAG = "GalaxyCodecTools"
 
+internal fun hookWarning(event: String, error: Throwable) {
+    runCatching {
+        Log.w(TAG, DiagnosticText.clean("$event\n${Log.getStackTraceString(error)}"))
+    }
+}
+
 internal fun Context.exchange(method: String, extras: Bundle? = null): Bundle? = runCatching {
     // Binder 経由のサービス呼び出し元を設定プロバイダーに引き継がない。
     val token = Binder.clearCallingIdentity()
@@ -34,6 +40,22 @@ internal fun Context.exchange(method: String, extras: Bundle? = null): Bundle? =
         Binder.restoreCallingIdentity(token)
     }
 }.getOrNull()
+
+// 診断の IPC とファイル処理を純正の起動経路から切り離す。
+internal fun Context.diagnostic(event: String, detail: String = "", level: String = "I") {
+    runCatching {
+        diagnosticWorker.execute {
+            runCatching {
+                exchange("append_log", Bundle().apply {
+                    putString("source", if (packageName == SETTINGS) "SETTINGS" else "BT")
+                    putString("level", level)
+                    putString("event", DiagnosticText.line(event))
+                    putString("detail", DiagnosticText.line(detail))
+                })
+            }
+        }
+    }
+}
 
 private fun nativeDigest(info: ApplicationInfo): String = ZipFile(info.sourceDir).use { zip ->
     val hash = MessageDigest.getInstance("SHA-256")
@@ -77,23 +99,33 @@ class HookEntry : XposedModule() {
         processName = param.processName
     }
 
+    // モジュール読み込み時点では Context がないため、取得できた時点で開始を記録する。
+    private fun recordStart(context: Context, supported: Boolean, props: Map<String, String>) {
+        context.diagnostic("module_load", "process=$processName version=${BuildConfig.VERSION_NAME}")
+        context.diagnostic("SnapdragonGuard", "supported=$supported ${props.summary()}", if (supported) "I" else "W")
+    }
+
+    private fun withApplication(target: String, action: (Application) -> Unit) {
+        main.post {
+            runCatching {
+                val app = Class.forName("android.app.ActivityThread")
+                    .getDeclaredMethod("currentApplication").invoke(null) as? Application
+                if (app?.packageName == target) action(app)
+            }
+        }
+    }
+
     override fun onPackageReady(param: PackageReadyParam) {
         runCatching {
             val target = param.packageName
             if (!param.isFirstPackage || processName != target || (target != HOST && target != SETTINGS)) return
             val props = SnapdragonGuard.properties()
             if (!SnapdragonGuard.supported(props)) {
-                if (target == SETTINGS) return
                 // 対象外の端末では attach にも介入せず、起動処理が終わってから報告する。
-                main.post {
-                    runCatching {
-                        val app = Class.forName("android.app.ActivityThread")
-                            .getDeclaredMethod("currentApplication").invoke(null) as Application
-                        if (app.packageName == HOST) {
-                            app.exchange("report", Snapshot(nativeStatus = "state=unsupported_soc",
-                                properties = props.summary()).bundle())
-                        }
-                    }.onFailure { Log.w(TAG, "unsupported_soc", it) }
+                withApplication(target) { app ->
+                    recordStart(app, false, props)
+                    if (target == HOST) app.exchange("report", Snapshot(nativeStatus = "state=unsupported_soc",
+                        properties = props.summary()).bundle())
                 }
                 return
             }
@@ -104,16 +136,24 @@ class HookEntry : XposedModule() {
                 runCatching {
                     val app = chain.thisObject as Application
                     if (app.packageName == target && current == null && settingsHooks == null) start(app, loader)
-                }.onFailure { Log.w(TAG, "attach", it) }
+                }.onFailure { error ->
+                    (chain.thisObject as? Context)?.diagnostic("startup_error", error.javaClass.name, "E")
+                    hookWarning("attach", error)
+                }
                 result
             }
-        }.onFailure { Log.w(TAG, "package", it) }
+        }.onFailure { error ->
+            withApplication(param.packageName) { it.diagnostic("package_error", error.javaClass.name, "E") }
+            hookWarning("package", error)
+        }
     }
 
     private fun start(context: Context, loader: ClassLoader) {
         val props = SnapdragonGuard.properties()
         val supported = SnapdragonGuard.supported(props)
-        fun stop(reason: String) {
+        recordStart(context, supported, props)
+        fun stop(reason: String, detail: String = "") {
+            context.diagnostic(reason, detail, if (reason == "startup_error") "E" else "W")
             // 設定アプリから Bluetooth 側の診断情報を上書きしない。
             if (context.packageName == SETTINGS) return
             context.exchange("report", Snapshot(nativeStatus = "state=$reason",
@@ -138,8 +178,8 @@ class HookEntry : XposedModule() {
             bridge.load()
             connect(context, loader, bridge, digest, epoch, null, settingsFrom(data))
         }.onFailure {
-            Log.w(TAG, "startup", it)
-            stop("startup_error")
+            hookWarning("startup", it)
+            stop("startup_error", it.javaClass.name)
         }
     }
 
@@ -156,7 +196,7 @@ class HookEntry : XposedModule() {
                 if (settingsHooks === hooks) {
                     CrashGuard.markHealthy(context.createDeviceProtectedStorageContext(), resetEpoch = epoch)
                 }
-            }.onFailure { Log.w(TAG, "Settings.health", it) }
+            }.onFailure { hookWarning("Settings.health", it) }
         }, 15000)
         return hooks
     }
@@ -174,13 +214,14 @@ class HookEntry : XposedModule() {
                     CrashGuard.markHealthy(context.createDeviceProtectedStorageContext(), resetEpoch = epoch)
                     hooks.publish()
                 }
-            }.onFailure { Log.w(TAG, "health", it) }
+            }.onFailure { hookWarning("health", it) }
         }, 15000)
         return hooks
     }
 
     override fun onHotReloading(param: HotReloadingParam): Boolean = runCatching {
         settingsHooks?.let { host ->
+            host.context.diagnostic("hot_reload", "start")
             // 一覧を表示したまま更新しても、次の状態更新まで選択制限を引き継ぐ。
             param.setSavedInstanceState(arrayOf(host.context, host.loader, host.epoch, host.flags))
             host.retire()
@@ -191,13 +232,19 @@ class HookEntry : XposedModule() {
         val host = current ?: return false
         @Suppress("DEPRECATION")
         val latest = host.context.packageManager.getApplicationInfo(BuildConfig.APPLICATION_ID, 0)
-        if (nativeDigest(latest) != host.digest) return false
+        if (nativeDigest(latest) != host.digest) {
+            host.context.diagnostic("hot_reload", "native_changed", "W")
+            return false
+        }
+        host.context.diagnostic("hot_reload", "start")
         param.setSavedInstanceState(arrayOf(host.context, host.loader, host.bridge.loader,
             host.digest, host.epoch, host.snapshot().bundle()))
         host.retire()
         current = null
         main.removeCallbacksAndMessages(null)
         true
+    }.onFailure { error ->
+        (current?.context ?: settingsHooks?.context)?.diagnostic("hot_reload", error.javaClass.name, "E")
     }.getOrDefault(false)
 
     override fun onHotReloaded(param: HotReloadedParam) {
@@ -209,6 +256,7 @@ class HookEntry : XposedModule() {
             DexFeatureCache.configureModule(moduleApplicationInfo)
             val loader = saved[1] as ClassLoader
             fun ready() {
+                context.diagnostic("hot_reload", "ready version=${BuildConfig.VERSION_CODE}")
                 log(Log.INFO, TAG, "ONEUI_MODS_HOT_RELOAD " +
                     "package=${BuildConfig.APPLICATION_ID} version=${BuildConfig.VERSION_CODE} pid=${Process.myPid()}")
             }
@@ -228,10 +276,13 @@ class HookEntry : XposedModule() {
                 else -> return
             }
             param.oldHookHandles.forEach { old ->
-                if (old.id !in ids) runCatching { old.unhook() }.onFailure { Log.w(TAG, "unhook", it) }
+                if (old.id !in ids) runCatching { old.unhook() }.onFailure { hookWarning("unhook", it) }
             }
-        }.onFailure { Log.w(TAG, "reload", it) }
+        }.onFailure { error ->
+            withApplication(param.processName) { it.diagnostic("hot_reload", error.javaClass.name, "E") }
+            hookWarning("reload", error)
+        }
     }
 }
 
-internal fun Map<String, String>.summary() = entries.joinToString("\n") { "${it.key}=${it.value}" }
+internal fun Map<String, String>.summary() = DiagnosticText.clean(entries.joinToString("\n") { "${it.key}=${it.value}" })

@@ -16,6 +16,7 @@ internal const val SINK_AAC_KEY = "unlockSinkAac"
 class ConfigProvider : ContentProvider() {
     private val store by lazy { ConfigStore(requireNotNull(context)) }
 
+    private val logs by lazy { DiagnosticLogStore(requireNotNull(context)) }
     private val dexCache by lazy {
         requireNotNull(context).createDeviceProtectedStorageContext()
             .getSharedPreferences("dexkit_feature_cache", Context.MODE_PRIVATE)
@@ -25,6 +26,23 @@ class ConfigProvider : ContentProvider() {
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         val uid = Binder.getCallingUid()
+        if (method == "append_log") {
+            val source = when {
+                uid == Process.myUid() -> "APP"
+                uid == Process.BLUETOOTH_UID && callingPackage == "com.android.bluetooth" -> "BT"
+                uid == Process.SYSTEM_UID && callingPackage == "com.android.settings" -> "SETTINGS"
+                else -> throw SecurityException("UID $uid")
+            }
+            if (extras == null || extras.getString("source") != source) return null
+            val level = extras.getString("level") ?: return null
+            val event = extras.getString("event") ?: return null
+            val detail = extras.getString("detail").orEmpty()
+            return runCatching {
+                logs.append(level, source, event, detail)
+                context?.contentResolver?.notifyChange(LOGS, null, 0)
+                Bundle.EMPTY
+            }.getOrNull()
+        }
         if (method == DexFeatureCache.METHOD_READ || method == DexFeatureCache.METHOD_WRITE) {
             val feature = when {
                 uid == Process.myUid() -> null
@@ -76,6 +94,7 @@ class ConfigProvider : ContentProvider() {
 
     companion object {
         internal val URI: Uri = Uri.parse("content://net.ryuya_dev.galaxycodectools.config")
+        internal val LOGS: Uri = URI.buildUpon().appendPath("logs").build()
         internal val REFRESH: Uri = URI.buildUpon().appendPath("refresh").build()
     }
 }

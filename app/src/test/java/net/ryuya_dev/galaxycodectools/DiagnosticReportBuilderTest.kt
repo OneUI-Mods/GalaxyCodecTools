@@ -1,0 +1,40 @@
+package net.ryuya_dev.galaxycodectools
+
+import java.time.ZonedDateTime
+import java.util.Locale
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DiagnosticReportBuilderTest {
+    private val time = ZonedDateTime.parse("2026-01-02T03:04:05+09:00")
+
+    @Test fun completeReportRedactsEverySection() {
+        val mac = "Ab:CD:ef:01:02:03"
+        val device = mapOf("Model" to "SM-S928", "One UI" to "6.1", "Fingerprint" to mac,
+            "com.android.bluetooth" to "14", "com.android.settings" to "14")
+        val settings = CodecSettings(preset = PriorityPreset.CUSTOM, custom = mapOf(4 to 100))
+        val snapshot = Snapshot(pid = 42, updatedAt = 100, hookReady = true, snapdragonSupported = true,
+            nativeStatus = "state=partial;scan_mask=0x3;rva_sup=0x100;opus_hits=2;peer=$mac",
+            hooks = "codec.init", missingHooks = "codec.cleanup", properties = "radio=$mac",
+            prioritiesSummary = "0=1001", offloadingSummary = "1=2001", supportedCodecTypes = "0=SBC",
+            sinkMode = true)
+        val logs = List(400) { "event=$it $mac" }
+        val text = DiagnosticReportBuilder.build("0.2.0", 11, device, settings, snapshot, logs, time, Locale.JAPAN)
+        for (field in listOf("Galaxy Codec Tools 0.2.0 (11)", "2026-01-02T03:04:05+09:00", "locale=ja-JP",
+            "Model=SM-S928", "One UI=6.1", "Fingerprint=<MAC>", "com.android.bluetooth=14", "com.android.settings=14",
+            "masterEnabled=true", "preset=CUSTOM", "custom={4=100}", "offloadLdac=false", "unlockSinkAac=true",
+            "state=partial", "scan_mask=0x3", "rva_sup=0x100", "opus_hits=2", "peer=<MAC>", "radio=<MAC>",
+            "hooks=codec.init", "missingHooks=codec.cleanup", "supportedCodecTypes=0=SBC", "prioritiesSummary=0=1001",
+            "offloadingSummary=1=2001", "sinkMode=true", "event=0 <MAC>", "event=399 <MAC>")) {
+            assertTrue(field, text.contains(field))
+        }
+        assertFalse(text.contains(mac))
+        assertEquals(400, text.lineSequence().count { it.startsWith("event=") })
+    }
+
+    @Test fun suggestedFileName() {
+        assertEquals("galaxy-codec-tools-diag-20260102-030405.txt", DiagnosticReportBuilder.fileName(time))
+    }
+}

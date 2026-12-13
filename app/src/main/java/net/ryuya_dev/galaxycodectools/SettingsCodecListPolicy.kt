@@ -25,6 +25,26 @@ internal object SettingsCodecListPolicy {
     private const val CODEC_ID_LHDCV5 = 327307049727L
     private const val CODEC_ID_OPUS = 16834815L
 
+    private val legacy = mapOf(
+        0 to (CODEC_ID_SBC to "SBC"), 1 to (CODEC_ID_AAC to "AAC"),
+        2 to (CODEC_ID_APTX to "aptX"), 3 to (CODEC_ID_APTX_HD to "aptX HD"),
+        4 to (CODEC_ID_SONY_LDAC to "LDAC"), 6 to (CODEC_ID_OPUS to "Opus"),
+        7 to (CODEC_ID_LHDCV5 to "LHDCv5"), 8 to (4345329151L to "SSC"),
+    )
+
+    fun legacyOption(index: Int) = legacy[index]
+
+    fun codecIndex(id: Long, name: String): Int {
+        if (id == CODEC_ID_LDAC) return 4
+        val normalized = name.uppercase().replace(" ", "")
+        if (normalized == "SSCUHQ" || normalized == "SSC_UHQ") return 9
+        return legacy.entries.firstOrNull { it.value.first == id }?.key ?: when (normalized) {
+            "SSC", "SAMSUNGSCALABLE", "SAMSUNGSEAMLESS", "SAMSUNGSCALABLECODEC",
+            "SAMSUNGSEAMLESSCODEC", "SCALABLE" -> 8
+            else -> -1
+        }
+    }
+
     private fun rank(option: CodecOption) = when (option.codecId) {
         CODEC_ID_SBC -> 0
         CODEC_ID_AAC -> 1

@@ -85,19 +85,23 @@ class InstantProfilePolicyTest {
         assertEquals(SinkAction.NONE, decide(on.copy(masterEnabled = false), pending = true))
     }
 
-    @Test fun requireEightSourceHooksAndSinkInitOnly() {
+    @Test fun requireOnlyCoreSourceHooks() {
         val required = setOf(
             "codec.A2dpCodecConfig.assignCodecConfigPriorities",
             "codec.A2dpCodecConfig.assignOffloadCodecConfigPriorities",
+            "codec.A2dpNativeInterface.init",
+        )
+        val optional = setOf(
             "codec.A2dpServiceHelper.processCodecConfigEvent",
             "codec.A2dpService.isOffloadSupportedCodec", "codec.A2dpService.isOffloadSupportedNextCodec",
-            "codec.A2dpService.checkHqCodecState", "codec.A2dpNativeInterface.init",
+            "codec.A2dpService.checkHqCodecState",
             "codec.A2dpNativeInterface.getSupportedCodecTypes", "codec.A2dpSinkNativeInterface.init",
         )
-        val all = required + "codec.A2dpSinkNativeInterface.cleanup" +
+        val all = required + optional + "codec.A2dpSinkNativeInterface.cleanup" +
             "codec.A2dpSinkServiceHelper.sendIntentSinkServiceOff"
         assertTrue(hooksReady(required))
         assertTrue(hooksReady(all))
+        assertTrue(hooksReady(required - "codec.A2dpNativeInterface.init" + "codec.A2dpNativeInterface.init.overload1"))
         for (id in required) assertFalse(id, hooksReady(all - id))
     }
 }

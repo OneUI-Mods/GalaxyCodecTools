@@ -51,8 +51,8 @@ internal object CodecPolicy {
         else -> false
     }
 
-    fun priority(s: CodecSettings, index: Int, original: Int = stock.getValue(index)): Int {
-        if (!s.masterEnabled || index == 9) return original
+    fun priority(s: CodecSettings, index: Int, original: Int = stock[index] ?: 0): Int {
+        if (!s.masterEnabled || index == 9 || index !in stock) return original
         val unlockable = index == 3 || index == 6 || index == 7
         if (unlockable && !unlock(s, index)) return -1
         val baseline = if (unlockable && original <= 0) defaults.getValue(index) else original
@@ -64,7 +64,7 @@ internal object CodecPolicy {
     }
 
     fun priorities(s: CodecSettings, source: Map<Int, Int> = stock) =
-        order.map { priority(s, it, source.getValue(it)) }
+        source.map { (type, original) -> priority(s, type, original) }
 
     // Samsung が未認識のコーデックに SBC の ID を渡すため、実際の設定から補正する。
     fun normalizeBigDataCodecId(codecIndex: Int, rawCodecId: Int): Int {
@@ -117,7 +117,7 @@ internal object CodecPolicy {
         if (s.masterEnabled && s.offloadLdac) uhq else original
 
     fun offloadOrder(s: CodecSettings, original: List<Int?>): List<Int?> {
-        if (!s.masterEnabled || original.size != order.size) return original
+        if (!s.masterEnabled || original.isEmpty()) return original
         val result = original.toMutableList()
         for ((index, bit) in listOf(1 to CODEC_AAC, 3 to CODEC_APTX_HD, 4 to CODEC_LDAC)) {
             if (index in result || !isOffloadSupportedCodec(s, bit, false)) continue

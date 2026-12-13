@@ -3,12 +3,9 @@ package net.ryuya_dev.galaxycodectools
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothCodecStatus
-import android.bluetooth.BluetoothCodecType
 import android.content.Context
 import android.content.DialogInterface
 import android.database.DataSetObserver
-import android.os.Bundle
-import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
@@ -39,7 +36,7 @@ internal class SettingsCodecDialogHooks(
     fun install(onReady: () -> Unit) {
         cache.resolve(
             restore = { SettingsSymbols(loader, it.toMutableMap()) },
-            standard = { runCatching { SettingsSymbols(loader) }.getOrNull() },
+            standard = { SettingsSymbols.standard(loader) },
             scan = { SettingsSymbols.scan(loader, it) },
         ) { resolved -> attach(resolved, onReady) }
     }
@@ -47,6 +44,7 @@ internal class SettingsCodecDialogHooks(
     @Synchronized private fun attach(resolved: SettingsSymbols, onReady: () -> Unit) {
         if (retired) return
         symbols = resolved
+        context.diagnostic("settings_controller", resolved.controller.name)
         // 両方の選択防止処理が登録できてから一覧の拡張を開始する。
         after(symbols.prepare, "codec.Settings.onPrepareDialogBuilder") { chain, _ ->
             val dialog = chain.thisObject!!
@@ -60,9 +58,11 @@ internal class SettingsCodecDialogHooks(
         }
         after(symbols.update, "codec.Settings.updateState") { chain, _ ->
             val host = chain.thisObject!!
+            if (!symbols.controller.isInstance(host)) return@after
             val pref = symbols.list.get(host) ?: return@after
             if (symbols.isCodecPreference(pref)) updateState(host, pref)
         }
+        context.diagnostic("settings_hooks", "count=${ids.size} ${ids.joinToString()}")
         onReady()
     }
 
@@ -70,7 +70,7 @@ internal class SettingsCodecDialogHooks(
         check(!Modifier.isStatic(method.modifiers))
         module.hook(method).setId(id).intercept { chain ->
             val original = chain.proceed()
-            if (!retired) runCatching { action(chain, original) }.onFailure { Log.w(TAG, id, it) }
+            if (!retired) runCatching { action(chain, original) }.onFailure { hookWarning(id, it) }
             original
         }
         ids.add(id)
@@ -84,19 +84,19 @@ internal class SettingsCodecDialogHooks(
         if (context.exchange("read")?.getBoolean("masterEnabled") != true) return
         val a2dp = symbols.a2dp.get(controller) as? BluetoothA2dp ?: return
         val status = symbols.status.invoke(controller) as BluetoothCodecStatus?
-        val local = status?.codecsLocalCapabilities.orEmpty().mapNotNull { it.extendedCodecType?.option() }
+        val local = status?.codecsLocalCapabilities.orEmpty().mapNotNull(CodecCompat::option)
         // 接続中の能力一覧から省かれた端末側のコーデックも末尾に補い、重複時は前者を優先する。
-        val supported = runCatching { a2dp.supportedCodecTypes.map { it.option() } }
-            .onFailure { Log.w(TAG, "Settings.getSupportedCodecTypes", it) }.getOrDefault(emptyList())
+        val supported = runCatching { CodecCompat.supported(a2dp) }
+            .onFailure { hookWarning("Settings.getSupportedCodecTypes", it) }.getOrDefault(emptyList())
         val selectable = status?.codecsSelectableCapabilities.orEmpty()
-            .mapNotNull { it.extendedCodecType?.codecId }.toSet()
+            .mapNotNull { CodecCompat.option(it)?.first }.toSet()
         val hd = status != null && symbols.hd.invoke(controller) == true
         val ui = symbols.uiContext(pref) ?: context
         val japanese = ui.resources.configuration.locales[0]?.language == "ja"
         val plan = SettingsCodecListPolicy.buildPlan(
             localCodecs = local + supported,
             selectableCodecIds = selectable,
-            activeCodec = status?.codecConfig?.extendedCodecType?.option(),
+            activeCodec = status?.codecConfig?.let(CodecCompat::option),
             hdAudioEnabled = hd,
             deviceConnected = status != null,
             unsupportedSuffix = if (japanese) "（非対応）" else "(Unsupported)",
@@ -105,8 +105,6 @@ internal class SettingsCodecDialogHooks(
         applyPlan(pref, plan)
         synchronized(flags) { flags[pref] = plan.enabled.toBooleanArray() }
     }
-
-    private fun BluetoothCodecType.option() = codecId to codecName
 
     private fun applyPlan(pref: Any, plan: CodecDialogPlan) {
         val entries = plan.entries.toTypedArray()

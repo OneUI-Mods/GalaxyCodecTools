@@ -173,7 +173,7 @@ internal object CrashGuard {
 
     private fun logWarn(message: String, error: Throwable? = null) {
         try {
-            if (error != null) Log.w(TAG, message, error) else Log.w(TAG, message)
+            if (error != null) hookWarning(message, error) else Log.w(TAG, DiagnosticText.clean(message))
         } catch (_: Throwable) {
             // ログ出力の失敗は呼び出し元へ伝えない。
         }

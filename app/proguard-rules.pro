@@ -18,6 +18,9 @@
 }
 
 # マニフェストから生成されるコンポーネント
+-keep class androidx.core.content.FileProvider { public <init>(); }
+# API 35 専用の参照が API 34 用の呼び出し側にインライン化されるのを防ぐ。
+-keep,allowobfuscation class net.ryuya_dev.galaxycodectools.CodecApi35 { *; }
 -keep class net.ryuya_dev.galaxycodectools.ConfigProvider { public <init>(); }
 -keep class net.ryuya_dev.galaxycodectools.ModuleApplication { public <init>(); }
 -keep class net.ryuya_dev.galaxycodectools.MainActivity { public <init>(); }

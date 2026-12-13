@@ -5,7 +5,6 @@ import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothCodecConfig
 import android.bluetooth.BluetoothCodecStatus
-import android.bluetooth.BluetoothCodecType
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
@@ -17,32 +16,39 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
 import io.github.libxposed.api.XposedInterface.Chain
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
+import java.util.concurrent.atomic.AtomicReference
 
 private typealias Config = BluetoothCodecConfig
-private val fields = listOf("Sbc", "Aac", "Aptx", "AptxHd", "Ldac", "Opus", "Lhdcv5", "Ssc")
-private const val LHDC_ID = 327307049727L
+private val fields = mapOf(
+    0 to "Sbc", 1 to "Aac", 2 to "Aptx", 3 to "AptxHd", 4 to "Ldac",
+    6 to "Opus", 7 to "Lhdcv5", 8 to "Ssc",
+)
 
 private const val SINK_ACTION = "com.samsung.bluetooth.btservice.action.ACTION_ENABLE_A2DP_SINK_SERVICE"
 private const val SINK_EXTRA = "EXTRA.ENABLE.SERVICE"
 private const val SINK_CLEANUP = "codec.A2dpSinkNativeInterface.cleanup"
 private val requiredHooks = setOf(
-    "codec.A2dpSinkNativeInterface.init",
+    "codec.A2dpNativeInterface.init",
     "codec.A2dpCodecConfig.assignCodecConfigPriorities",
     "codec.A2dpCodecConfig.assignOffloadCodecConfigPriorities",
+)
+
+private val expectedHooks = requiredHooks + setOf(
+    "codec.A2dpSinkNativeInterface.init", SINK_CLEANUP,
+    "codec.A2dpSinkServiceHelper.sendIntentSinkServiceOff",
     "codec.A2dpServiceHelper.processCodecConfigEvent",
     "codec.A2dpService.isOffloadSupportedCodec",
     "codec.A2dpService.isOffloadSupportedNextCodec",
     "codec.A2dpService.checkHqCodecState",
-    "codec.A2dpNativeInterface.init",
     "codec.A2dpNativeInterface.getSupportedCodecTypes",
 )
 
-// 停止確認と自動停止抑止のフックは、該当メソッドが存在する機種のみで使う。
-internal fun hooksReady(ids: Set<String>) = ids.containsAll(requiredHooks)
+// オーバーロードごとの登録 ID を論理名に戻して判定する。
+private fun hookNames(ids: Set<String>) = ids.mapTo(mutableSetOf()) { it.substringBefore(".overload") }
+internal fun hooksReady(ids: Set<String>) = hookNames(ids).containsAll(requiredHooks)
 
 // 純正実装と同じ番号指定のビルダーを使用し、拡張型だけは元のオブジェクトを引き継ぐ。
 @Suppress("DEPRECATION")
@@ -69,6 +75,13 @@ internal class A2dpHooks(
     @Volatile private var sinkAacBaseline = previous?.getLong("sinkAacBaseline", -1L) ?: -1L
     val ids = java.util.concurrent.CopyOnWriteArraySet<String>()
     val hookReady get() = hooksReady(ids)
+    private val missingHooks get() = (expectedHooks - hookNames(ids)).joinToString(",")
+    private val lastNativeState = AtomicReference<String>()
+
+    private fun reportRegistration(stage: String, found: Set<A2dpTarget>) {
+        context.diagnostic("java_hooks", "$stage count=${ids.size} ready=$hookReady missing=$missingHooks " +
+            "resolved=${found.joinToString { it.methodName }}")
+    }
 
     private val handler = Handler(Looper.getMainLooper())
     private var receiverRegistered = false
@@ -92,9 +105,9 @@ internal class A2dpHooks(
         cache.retire()
         handler.removeCallbacksAndMessages(null)
         if (receiverRegistered) runCatching { context.unregisterReceiver(receiver) }
-            .onFailure { Log.w(TAG, "unregisterReceiver", it) }
+            .onFailure { hookWarning("unregisterReceiver", it) }
         runCatching { context.contentResolver.unregisterContentObserver(observer) }
-            .onFailure { Log.w(TAG, "unregister", it) }
+            .onFailure { hookWarning("unregister", it) }
     }
 
     // 実行元は BLUETOOTH_CONNECT を持つ Bluetooth プロセス。
@@ -104,6 +117,7 @@ internal class A2dpHooks(
 
     private fun requestSink(enable: Boolean) {
         val intent = Intent(SINK_ACTION).setPackage("com.android.bluetooth").putExtra(SINK_EXTRA, enable)
+        context.diagnostic("InstantProfile", "enable=$enable")
         context.sendBroadcast(intent, Manifest.permission.BLUETOOTH_CONNECT)
         if (!enable && SINK_CLEANUP !in ids) sinkMode = null
     }
@@ -142,7 +156,10 @@ internal class A2dpHooks(
                 SinkAction.WAIT -> handler.postAtTime(restartSink, restartAt)
                 SinkAction.NONE -> if (requestedSinkCodecs != null) requestedSinkCodecs = next.sinkCodecs
             }
-        }.onFailure { Log.w(TAG, "InstantProfile", it) }
+        }.onFailure {
+            context.diagnostic("InstantProfile", it.javaClass.name, "W")
+            hookWarning("InstantProfile", it)
+        }
         publish()
     }
 
@@ -156,10 +173,11 @@ internal class A2dpHooks(
         val next = initial ?: readSettings()
         runCatching { bridge.configure(next) }.onFailure {
             settings = disabled
-            Log.w(TAG, "configure", it)
+            context.diagnostic("native_configure", it.javaClass.name, "E")
+            hookWarning("configure", it)
             return false
         }
-        val status = bridge.status()
+        val status = nativeStatus()
         // 認識できなかったネイティブ経路に Java 側から新しい設定を渡さない。
         settings = if (!status.contains("is_supported=1")) disabled else next.copy(
             unlockOpus = next.unlockOpus && status.contains("create_codec=1"),
@@ -168,11 +186,25 @@ internal class A2dpHooks(
         return true
     }
 
+    private fun nativeStatus(): String {
+        val status = bridge.status()
+        val state = status.substringBefore(';')
+        if (lastNativeState.getAndSet(state) != state) {
+            val level = when (state) {
+                "state=hook_failed", "state=jni_error" -> "E"
+                "state=partial", "state=signature_not_found" -> "W"
+                else -> "I"
+            }
+            context.diagnostic("native_init", status, level)
+        }
+        return status
+    }
+
     fun snapshot() = Snapshot(
-        nativeStatus = bridge.status(), supportedCodecTypes = supported,
+        nativeStatus = nativeStatus(), supportedCodecTypes = supported,
         prioritiesSummary = priorities, offloadingSummary = offloading,
         hookReady = hookReady, snapdragonSupported = SnapdragonGuard.supported(properties),
-        properties = properties.summary(), hooks = ids.joinToString(","), sinkMode = sinkMode,
+        properties = properties.summary(), hooks = ids.joinToString(","), missingHooks = missingHooks, sinkMode = sinkMode,
         sinkOpusBaseline = sinkOpusBaseline, sinkAacBaseline = sinkAacBaseline,
     )
 
@@ -181,17 +213,15 @@ internal class A2dpHooks(
     }
 
     private fun registerNative(
-        owner: String, name: String, resultType: Class<*>, vararg args: Class<*>,
-        namespace: String = "a2dp", sync: Boolean = false, before: ((Chain) -> Unit)? = null,
-        after: (Chain, Any?) -> Any?,
+        resolver: A2dpSymbols, owner: String, name: String,
+        sync: Boolean = false, before: ((Chain) -> Unit)? = null,
+        after: (Method, Chain, Any?) -> Any?,
     ) {
-        val id = "codec.$owner.$name"
-        runCatching {
-            val method = loader.loadClass("com.android.bluetooth.$namespace.$owner").getDeclaredMethod(name, *args)
-            check(method.returnType == resultType && !Modifier.isStatic(method.modifiers))
-            register(id, method, sync, before, after)
-        }.onFailure {
-            if (it !is NoSuchMethodException || id != SINK_CLEANUP) Log.w(TAG, name, it)
+        resolver.nativeMethods(owner, name).forEachIndexed { position, method ->
+            val suffix = if (position == 0) "" else ".overload$position"
+            register("codec.$owner.$name$suffix", method, sync, before) { chain, result ->
+                after(method, chain, result)
+            }
         }
     }
 
@@ -201,15 +231,15 @@ internal class A2dpHooks(
     ) {
         runCatching {
             module.hook(method).setId(id).intercept { chain ->
-                if (sync && !retired) runCatching { refresh() }.onFailure { Log.w(TAG, "refresh", it) }
-                if (before != null && !retired) runCatching { before(chain) }.onFailure { Log.w(TAG, id, it) }
+                if (sync && !retired) runCatching { refresh() }.onFailure { hookWarning("refresh", it) }
+                if (before != null && !retired) runCatching { before(chain) }.onFailure { hookWarning(id, it) }
                 // 純正処理は一度だけ実行する。追加処理が失敗したら元の戻り値を維持する。
                 val original = chain.proceed()
                 if (retired) original else runCatching { after(chain, original) }
-                    .onFailure { Log.w(TAG, id, it) }.getOrDefault(original)
+                    .onFailure { hookWarning(id, it) }.getOrDefault(original)
             }
             ids.add(id)
-        }.onFailure { Log.w(TAG, id, it) }
+        }.onFailure { hookWarning(id, it) }
     }
 
     private fun registerSinkAutoOff(method: Method) {
@@ -221,13 +251,14 @@ internal class A2dpHooks(
             }
             ids.add(id)
         }.onFailure {
-            if (it !is ClassNotFoundException && it !is NoSuchMethodException) Log.w(TAG, id, it)
+            if (it !is ClassNotFoundException && it !is NoSuchMethodException) hookWarning(id, it)
         }
     }
 
     @Synchronized private fun recordSink(running: Boolean) {
         if (retired) return
         sinkMode = running
+        context.diagnostic("A2dpSinkNativeInterface", if (running) "init" else "cleanup")
         handler.removeCallbacks(reportSink)
         publish()
         // ネイティブの initSink は bt_main_thread で非同期に完了する。
@@ -236,50 +267,57 @@ internal class A2dpHooks(
 
     @Synchronized fun install(initial: CodecSettings?, onReady: () -> Unit) {
         if (retired) return
-        runCatching { refresh(initial) }.onFailure { Log.w(TAG, "refresh", it) }
-        val array = Array<Config>::class.java
-        val int = Integer.TYPE
+        runCatching { refresh(initial) }.onFailure { hookWarning("refresh", it) }
         val resolver = A2dpSymbols(loader)
         val direct = A2dpTarget.entries.mapNotNull { target ->
             resolver.lookup(target)?.let { target to it }
         }.toMap()
         attach(direct)
-        registerNative("A2dpSinkNativeInterface", "init", Void.TYPE, int, namespace = "a2dpsink",
+        registerNative(resolver, "A2dpSinkNativeInterface", "init",
             sync = true, before = {
                 // 過去の初期化で蓄積したヒット数を今回の受信実績に含めない。
                 val status = bridge.status()
                 sinkOpusBaseline = sinkOpusHits(status)
                 sinkAacBaseline = sinkAacHits(status)
-            }) { _, result ->
-            recordSink(true)
+            }) { _, _, result ->
+            if (result != false) recordSink(true)
+            else context.diagnostic("A2dpSinkNativeInterface", "init=false", "W")
             result
         }
-        registerNative("A2dpSinkNativeInterface", "cleanup", Void.TYPE, namespace = "a2dpsink") { _, result ->
+        registerNative(resolver, "A2dpSinkNativeInterface", "cleanup") { _, _, result ->
             recordSink(false)
             result
         }
-        registerNative("A2dpNativeInterface", "init", Void.TYPE, int, array, array, sync = true) { chain, result ->
-            priorities = summarize(chain.args[1])
-            offloading = summarize(chain.args[2])
-            supported = ""
-            val host = chain.thisObject!!
-            runCatching { host.javaClass.getMethod("getSupportedCodecTypes").invoke(host) }
-                .onSuccess { supported = types(it) }
+        val sourceOwner = "A2dpNativeInterface"
+        val getter = resolver.nativeMethods(sourceOwner, "getSupportedCodecTypes").singleOrNull()
+        registerNative(resolver, sourceOwner, "init", sync = true) { method, chain, result ->
+            val (prioritySlot, offloadSlot) = resolver.configPositions(method)
+            val configs = chain.args[prioritySlot]
+            priorities = summarize(configs)
+            offloading = summarize(chain.args[offloadSlot])
+            supported = fallbackTypes(configs)
+            if (getter != null) runCatching {
+                getter.isAccessible = true
+                CodecCompat.types(getter.invoke(chain.thisObject))
+            }.getOrNull()?.takeIf { it.isNotBlank() }?.let { supported = it }
+            context.diagnostic("A2dpNativeInterface.init",
+                "priorities=$priorities offload=$offloading supported=$supported")
             publish()
             result
         }
-        registerNative("A2dpNativeInterface", "getSupportedCodecTypes", List::class.java, sync = true) { _, result ->
-            supported = types(result)
+        registerNative(resolver, sourceOwner, "getSupportedCodecTypes", sync = true) { _, _, result ->
+            CodecCompat.types(result).takeIf { it.isNotBlank() }?.let { supported = it }
             publish()
             result
         }
+        reportRegistration("standard", direct.keys)
         runCatching { context.contentResolver.registerContentObserver(ConfigProvider.REFRESH, false, observer) }
-            .onFailure { Log.w(TAG, "observer", it) }
+            .onFailure { hookWarning("observer", it) }
         runCatching {
             val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
             context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
             receiverRegistered = true
-        }.onFailure { Log.w(TAG, "registerReceiver", it) }
+        }.onFailure { hookWarning("registerReceiver", it) }
         syncSink()
         if (hookReady) onReady()
         val missing = A2dpTarget.entries.toSet() - direct.keys
@@ -292,6 +330,7 @@ internal class A2dpHooks(
                 if (retired) return@synchronized
                 val ready = hookReady
                 attach(resolved)
+                reportRegistration("DexKit", resolved.keys)
                 publish()
                 if (!ready && hookReady) onReady()
             }
@@ -365,20 +404,15 @@ internal class A2dpHooks(
 
     @Suppress("UNCHECKED_CAST")
     private fun configs(value: Any?): Array<Config?> {
-        require(value is Array<*> && value.size == CodecPolicy.order.size && value.javaClass == Array<Config>::class.java)
+        require(value is Array<*> && value.isNotEmpty() && value.javaClass == Array<Config>::class.java)
         return value as Array<Config?>
     }
 
-    private fun index(config: Config) =
-        if (config.extendedCodecType?.codecId == LHDC_ID) 7 else config.codecType
+    private fun index(config: Config) = CodecCompat.index(config)
 
     private fun build(index: Int, priority: Int, source: Config? = null): Config {
         val builder = BluetoothCodecConfig.Builder().setCodecPriority(priority)
-        if (index == 7) {
-            val type = requireNotNull(source?.extendedCodecType)
-            require(type.codecId == LHDC_ID && type.codecName.equals("LHDCV5", true))
-            builder.setExtendedCodecType(type)
-        } else builder.setCodecType(index)
+        CodecCompat.setType(builder, index, source)
         if (source != null) {
             builder.setSampleRate(source.sampleRate).setBitsPerSample(source.bitsPerSample)
                 .setChannelMode(source.channelMode).setCodecSpecific1(source.codecSpecific1)
@@ -394,26 +428,28 @@ internal class A2dpHooks(
         return builder.build().also { check(index(it) == index && it.codecPriority == priority) }
     }
 
-    private fun field(host: Any, slot: Int) = runCatching {
-        host.javaClass.getDeclaredField("mA2dpSourceCodecPriority${fields[slot]}")
+    private fun field(host: Any, type: Int) = runCatching {
+        val suffix = fields[type] ?: return@runCatching null
+        host.javaClass.getDeclaredField("mA2dpSourceCodecPriority$suffix")
             .takeIf { it.type == Integer.TYPE && !Modifier.isStatic(it.modifiers) }?.apply { isAccessible = true }
     }.getOrNull()
 
     private fun priorities(host: Any, original: Array<Config?>, s: CodecSettings): Array<Config?> {
         val result = original.copyOf()
-        // 末尾は純正の SSC UHQ オブジェクトをそのまま保持する。
-        require(original.last() != null)
-        for (slot in fields.indices) {
-            val type = CodecPolicy.order[slot]
-            val source = requireNotNull(original[slot])
-            require(index(source) == type)
+        for ((slot, source) in original.withIndex()) {
+            if (source == null) continue
+            val type = index(source)
+            if (type !in fields) continue
             val priority = CodecPolicy.priority(s, type, source.codecPriority)
-            if (source.codecPriority != priority || type == 4) result[slot] = build(type, priority, source)
+            if (source.codecPriority != priority || type == 4) {
+                result[slot] = runCatching { build(type, priority, source) }.getOrDefault(source)
+            }
         }
-        // 全要素の構築が成功してから後続のオフロード設定用の値を同期する。
-        for (slot in fields.indices) {
-            runCatching { field(host, slot)?.setInt(host, result[slot]!!.codecPriority) }
-                .onFailure { Log.w(TAG, fields[slot], it) }
+        // 未知の番号と SSC UHQ はフィールドもオブジェクトも純正のまま保持する。
+        for (config in result.filterNotNull()) {
+            val type = index(config)
+            if (type in fields) runCatching { field(host, type)?.setInt(host, config.codecPriority) }
+                .onFailure { hookWarning("priority $type", it) }
         }
         return result
     }
@@ -423,9 +459,10 @@ internal class A2dpHooks(
         return original.copyOf().also { result ->
             for ((slot, type) in order.withIndex()) {
                 if (type == null || original[slot] != null) continue
-                val position = CodecPolicy.order.indexOf(type)
-                val priority = field(host, position)?.getInt(host) ?: CodecPolicy.stock.getValue(type)
-                result[slot] = build(type, CodecPolicy.priority(s, type, priority))
+                result[slot] = runCatching {
+                    val priority = field(host, type)?.getInt(host) ?: CodecPolicy.stock.getValue(type)
+                    build(type, CodecPolicy.priority(s, type, priority))
+                }.getOrNull()
             }
         }
     }
@@ -434,23 +471,14 @@ internal class A2dpHooks(
         if (it is Config) "${index(it)}=${it.codecPriority}" else "-"
     }.orEmpty()
 
-    private fun types(value: Any?) = (value as? List<*>)?.filterIsInstance<BluetoothCodecType>()
-        ?.joinToString(",") { type ->
-            val index = when (type.codecId) {
-                BluetoothCodecType.CODEC_ID_SBC -> 0
-                BluetoothCodecType.CODEC_ID_AAC -> 1
-                BluetoothCodecType.CODEC_ID_APTX -> 2
-                BluetoothCodecType.CODEC_ID_APTX_HD -> 3
-                BluetoothCodecType.CODEC_ID_LDAC, BluetoothCodecType.CODEC_ID_SONY_LDAC -> 4
-                BluetoothCodecType.CODEC_ID_OPUS -> 6
-                LHDC_ID -> 7
-                else -> when (type.codecName.uppercase().replace(" ", "")) {
-                    "SSC", "SAMSUNGSCALABLE", "SAMSUNGSEAMLESS", "SAMSUNGSCALABLECODEC",
-                    "SAMSUNGSEAMLESSCODEC", "SCALABLE" -> 8
-                    "SSCUHQ", "SSC_UHQ" -> 9
-                    else -> -1
-                }
+    private fun fallbackTypes(value: Any?) = (value as? Array<*>)?.filterIsInstance<Config>()
+        ?.distinctBy(::index)?.joinToString(",") {
+            val type = index(it)
+            val name = SettingsCodecListPolicy.legacyOption(type)?.second ?: when (type) {
+                5 -> "LC3"
+                9 -> "SSC UHQ"
+                else -> "unknown"
             }
-            "$index=${type.codecName.replace(',', ' ')}"
+            "$type=$name"
         }.orEmpty()
 }

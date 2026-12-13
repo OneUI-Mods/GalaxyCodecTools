@@ -20,18 +20,20 @@ internal data class Snapshot(
     val sinkMode: Boolean? = null,
     val sinkOpusBaseline: Long = -1L,
     val sinkAacBaseline: Long = -1L,
+    val missingHooks: String = "",
 ) {
     fun bundle() = Bundle().apply {
-        putString("nativeStatus", nativeStatus)
-        putString("supportedCodecTypes", supportedCodecTypes)
-        putString("prioritiesSummary", prioritiesSummary)
-        putString("offloadingSummary", offloadingSummary)
+        putString("nativeStatus", DiagnosticText.clean(nativeStatus))
+        putString("supportedCodecTypes", DiagnosticText.clean(supportedCodecTypes))
+        putString("prioritiesSummary", DiagnosticText.clean(prioritiesSummary))
+        putString("offloadingSummary", DiagnosticText.clean(offloadingSummary))
         putBoolean("hookReady", hookReady)
         putBoolean("snapdragonSupported", snapdragonSupported)
         putInt("pid", pid)
         putLong("updatedAt", updatedAt)
-        putString("properties", properties)
-        putString("hooks", hooks)
+        putString("properties", DiagnosticText.clean(properties))
+        putString("hooks", DiagnosticText.clean(hooks))
+        putString("missingHooks", DiagnosticText.clean(missingHooks))
         putLong("sinkOpusBaseline", sinkOpusBaseline)
         putLong("sinkAacBaseline", sinkAacBaseline)
         sinkMode?.let { putBoolean("sinkMode", it) }
@@ -41,13 +43,14 @@ internal data class Snapshot(
 
     companion object {
         fun from(data: Bundle): Snapshot {
-            fun field(key: String) = data.getString(key).orEmpty().take(4096)
+            fun field(key: String) = DiagnosticText.clean(data.getString(key).orEmpty()).take(4096)
             return Snapshot(
                 field("nativeStatus"), field("supportedCodecTypes"),
                 field("prioritiesSummary"), field("offloadingSummary"),
                 data.getBoolean("hookReady"), data.getBoolean("snapdragonSupported"),
                 data.getInt("pid"), data.getLong("updatedAt"), field("properties"), field("hooks"),
                 data.sinkMode(), data.getLong("sinkOpusBaseline", -1L), data.getLong("sinkAacBaseline", -1L),
+                field("missingHooks"),
             )
         }
     }
@@ -128,6 +131,7 @@ internal class ConfigStore(context: Context) {
             .putInt("pid", s.pid)
             .putString("properties", s.properties)
             .putString("hooks", s.hooks)
+            .putString("missingHooks", s.missingHooks)
             .apply {
                 if (s.sinkMode == null) remove("sinkMode") else putBoolean("sinkMode", s.sinkMode)
             }
