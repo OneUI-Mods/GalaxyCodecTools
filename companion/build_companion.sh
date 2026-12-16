@@ -1,13 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-for ndk in "${ANDROID_NDK_HOME:-/nonexistent}" "${ANDROID_HOME:-/nonexistent}"/ndk/29.* "$HOME"/Library/Android/sdk/ndk/29.*; do
+# 明示指定、Gradle と同じ NDK 29、NDK 30、その他のインストール済み版の順に探す。
+mac_sdk="$HOME/Library/Android/sdk"
+sdk="${ANDROID_HOME:-$mac_sdk}"
+for ndk in "${ANDROID_NDK_HOME:-/nonexistent}" \
+           "$sdk"/ndk/29.* "$mac_sdk"/ndk/29.* \
+           "$sdk"/ndk/30.* "$mac_sdk"/ndk/30.* \
+           "$sdk"/ndk/* "$mac_sdk"/ndk/*; do
     for tools in "$ndk"/toolchains/llvm/prebuilt/*/bin; do
         compiler="$tools/aarch64-linux-android34-clang++"
         if [[ -x "$compiler" && -x "$tools/llvm-strip" ]]; then break 2; fi
     done
 done
-[[ -x "$compiler" ]] || { echo "Android NDK 29 が見つかりません" >&2; exit 1; }
+if [[ ! -x "$compiler" || ! -x "$tools/llvm-strip" ]]; then
+    echo "arm64 用コンパイラと llvm-strip を含む Android NDK が見つかりません。ANDROID_NDK_HOME または ANDROID_HOME を指定してください。" >&2
+    exit 1
+fi
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 cp -R module "$stage/module"

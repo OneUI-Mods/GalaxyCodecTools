@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -386,6 +387,20 @@ Bytes readFile(const char *path) {
   return data;
 }
 
+bool writeAll(int fd, const Bytes &data) {
+  size_t offset = 0;
+  while (offset < data.size()) {
+    const auto written = ::write(fd, data.data() + offset, data.size() - offset);
+    if (written < 0 && errno == EINTR) continue;
+    if (written <= 0) return false;
+    offset += static_cast<size_t>(written);
+  }
+  while (::fsync(fd) != 0) {
+    if (errno != EINTR) return false;
+  }
+  return true;
+}
+
 void patchFile(const char *input, const char *output) {
   auto data = readFile(input);
   Elf(data).process(!output);
@@ -393,10 +408,10 @@ void patchFile(const char *input, const char *output) {
   std::string temp = std::string(output) + ".XXXXXX";
   int fd = mkstemp(temp.data());
   require(fd >= 0, "一時ファイルを作成できません");
-  const auto written = ::write(fd, data.data(), data.size());
+  const bool written = writeAll(fd, data);
   const auto closed = close(fd);
   try {
-    require(!closed && written == ssize_t(data.size()), "書き込みに失敗しました");
+    require(written && !closed, "書き込みまたは同期に失敗しました");
     auto check = readFile(temp.c_str());
     require(check == data);
     Elf(check).process(true);

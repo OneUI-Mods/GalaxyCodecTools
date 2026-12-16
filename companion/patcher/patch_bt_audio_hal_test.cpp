@@ -81,9 +81,25 @@ void save(const std::string &path, const Bytes &data) {
   std::ofstream file(path, std::ios::binary);
   assert(file.write(reinterpret_cast<const char *>(data.data()), data.size()));
 }
+
+void testWriteAll() {
+  const Bytes data{0, 1, 2, 0xff};
+  assert(!writeAll(-1, data));
+
+  // パイプへの書き込み自体は成功しても、同期できなければ失敗として扱う。
+  int fds[2];
+  assert(pipe(fds) == 0);
+  assert(!writeAll(fds[1], data));
+  assert(close(fds[1]) == 0);
+  Bytes received(data.size());
+  assert(read(fds[0], received.data(), received.size()) == ssize_t(received.size()));
+  assert(received == data);
+  assert(close(fds[0]) == 0);
+}
 }
 
 int main() {
+  testWriteAll();
   char temp[] = "/tmp/hal-test.XXXXXX";
   assert(mkdtemp(temp));
   std::string source = std::string(temp) + "/stock", result = std::string(temp) + "/patched";
