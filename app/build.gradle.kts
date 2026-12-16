@@ -34,8 +34,8 @@ android {
         applicationId = "net.ryuya_dev.galaxycodectools"
         minSdk = 34
         targetSdk = 37
-        versionCode = 20
-        versionName = "0.3.8"
+        versionCode = 21
+        versionName = "0.3.9"
         buildConfigField("String", "COMPANION_MODULE_ID", "\"${companionProperties.getProperty("id")}\"")
         buildConfigField("String", "COMPANION_VERSION_NAME", "\"${companionProperties.getProperty("version")}\"")
         buildConfigField("int", "COMPANION_VERSION_CODE", companionProperties.getProperty("versionCode").toInt().toString())
