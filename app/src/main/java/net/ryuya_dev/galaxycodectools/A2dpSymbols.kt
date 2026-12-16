@@ -42,6 +42,13 @@ internal class A2dpBinding(val method: Method, val status: Field? = null, val va
 
 /** 起動中に直接登録できたフックを維持し、残りだけを一つのブリッジで解決する。 */
 internal class A2dpSymbols(private val loader: ClassLoader) {
+    // 診断用の要求フックは名前と引数が一致した場合に限り、探索やキャッシュには含めない。
+    fun codecPreference(): Method? = runCatching {
+        loader.loadClass(A2dpTarget.STATUS.className).getDeclaredMethod(
+            "setCodecConfigPreference", BluetoothDevice::class.java, BluetoothCodecConfig::class.java,
+        ).takeUnless { Modifier.isStatic(it.modifiers) || Modifier.isAbstract(it.modifiers) || it.isBridge }
+    }.getOrNull()
+
     // init の整数やフラグ引数は世代ごとに位置が変わる。構成配列の出現順だけを使う。
     fun nativeMethods(owner: String, name: String): List<Method> = runCatching {
         val namespace = if (owner == "A2dpSinkNativeInterface") "a2dpsink" else "a2dp"

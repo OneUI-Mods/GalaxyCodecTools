@@ -1,4 +1,5 @@
 #include "AptxAdaptiveCodec.h"
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <string>
@@ -39,7 +40,7 @@ void checkOta() {
     info[11] = 9;
     info[12] = 0;
     assert(parseAptxAdaptiveOta(info.data(), decoded));
-    assert(decoded.rates == 0x70 && decoded.modes == 0x3f);
+    assert(decoded.rates == 0xf0 && decoded.modes == 0x3f);
     assert(decoded.ttp[0] == (length >= 16 ? 9 : 69) && decoded.ttp[1] == 100);
     auto built = buildAptxAdaptiveOta(decoded);
     assert(built[0] == 18 && !built[17] && !built[18] && !built[19]);
@@ -53,12 +54,12 @@ void checkOta() {
 }
 
 void checkSourceCapsAndEquals() {
-  constexpr AdaptiveInfo expected{18, 0, 0xff, 0xd7, 0, 0, 0, 0xad, 0, 0x70, 0x2e,
+  constexpr AdaptiveInfo expected{18, 0, 0xff, 0xd7, 0, 0, 0, 0xad, 0, 0xf0, 0x2e,
                                   69, 100, 100, 100, 100, 100, 0, 0, 0};
   assert(aptxAdaptiveSourceCaps() == expected);
   AdaptiveOta decoded;
   assert(parseAptxAdaptiveOta(aptxAdaptiveSourceCaps().data(), decoded));
-  assert(decoded.rates == 0x70 && decoded.modes == 0x2e && decoded.ttp == defaultTtp);
+  assert(decoded.rates == 0xf0 && decoded.modes == 0x2e && decoded.ttp == defaultTtp);
 
   const auto selected = buildAptxAdaptiveOta({0x10, 2});
   auto other = selected;
@@ -73,7 +74,121 @@ void checkSourceCapsAndEquals() {
   }
 }
 
+void checkWire() {
+  static_assert(avdtCodecSize == 20 && avdtAdaptiveWireSize == 43);
+  AdaptiveWireInfo expected{42, 0, 0xff, 0xd7, 0, 0, 0, 0xad, 0, 0xf0, 0x2e,
+                            69, 100, 100, 100, 100, 100, 0, 1, 0x17, 0, 0, 0x0f, 2, 3, 3, 3, 0, 0xaa};
+  assert(buildAptxAdaptiveWireOta(aptxAdaptiveSourceCaps().data(), true, true) == expected);
+  expected[19] = 3;
+  assert(buildAptxAdaptiveWireOta(aptxAdaptiveSourceCaps().data(), true, false) == expected);
+  auto selected = buildAptxAdaptiveOta({0xa3, 0xc2, {5, 0, 7, 8, 9, 10}});
+  expected[9] = 0xa0;
+  expected[10] = 2;
+  expected[11] = 5;
+  for (int i = 13; i <= 16; ++i) expected[i] = i - 6;
+  assert(buildAptxAdaptiveWireOta(selected.data(), false, false) == expected);
+
+  std::array<uint8_t, 48> rx{1, 0, 7};
+  auto peer = rx.data() + 3;
+  std::memcpy(peer, expected.data(), expected.size());
+  peer[19] = 0xa5;
+  peer[20] = 0x12;
+  peer[21] = 0x34;
+  peer[22] = 0x56;
+  rx[46] = 8;
+  assert(captureAptxAdaptivePeerTlv(rx.data(), rx.size(), 12));
+  auto diag = adaptiveDiagSnapshot();
+  assert(diag.peerRawSigId == 12 && diag.peerRawLen == 43 && diag.peerRawLosc == 42);
+  assert(!std::memcmp(diag.peerRawBytes.data(), peer, 43));
+  assert(load<uint32_t>(buildAptxAdaptiveWireOta(selected.data(), false, true).data() + 19) == 0x563412b5);
+  assert(load<uint32_t>(buildAptxAdaptiveWireOta(selected.data(), false, false).data() + 19) == 0x563412a1);
+  assert(load<uint32_t>(buildAptxAdaptiveWireOta(selected.data(), true, true).data() + 19) == 0x0f000017);
+  // 短い設定通知では能力を維持し、能力の再取得時は古い交渉結果を消す。
+  peer[0] = 10;
+  assert(captureAptxAdaptivePeerTlv(rx.data(), 14, 3));
+  assert(buildAptxAdaptiveWireOta(selected.data(), false, true)[19] == 0xb5);
+  assert(captureAptxAdaptivePeerTlv(rx.data(), 14, 2));
+  assert(buildAptxAdaptiveWireOta(selected.data(), false, false) == expected);
+  peer[0] = 22;
+  peer[19] = peer[20] = peer[21] = 0;
+  peer[22] = 0x0f;
+  assert(captureAptxAdaptivePeerTlv(rx.data(), 26, 2));
+  assert(load<uint32_t>(buildAptxAdaptiveWireOta(selected.data(), false, false).data() + 19) == 0x0f000000);
+  peer[0] = 21;
+  assert(captureAptxAdaptivePeerTlv(rx.data(), 25, 12));
+  assert(buildAptxAdaptiveWireOta(selected.data(), false, false) == expected);
+  peer[0] = 18;
+  peer[18] = 0;
+  assert(captureAptxAdaptivePeerTlv(rx.data(), 22, 3));
+  auto r1 = expected;
+  std::fill(r1.begin() + 18, r1.end(), 0);
+  r1[19] = 0xaa;
+  assert(buildAptxAdaptiveWireOta(selected.data(), false, true) == r1);
+  assert(buildAptxAdaptiveWireOta(selected.data(), true, false) == expected);
+  peer[0] = 42;
+  peer[18] = 1;
+  for (size_t len = 0; len < 46; ++len) assert(!captureAptxAdaptivePeerTlv(rx.data(), len, 2));
+  assert(!captureAptxAdaptivePeerTlv(rx.data(), 47, 2));
+  assert(!captureAptxAdaptivePeerTlv(nullptr, 50, 2));
+  peer[3] ^= 1;
+  assert(!captureAptxAdaptivePeerTlv(rx.data(), rx.size(), 2));
+  assert(adaptiveDiagSnapshot().peerRawLosc == 18);
+
+  // 送信側では短い IE と純正が 20 バイトで切った IE を同じ長さに展開する。
+  for (int losc : {18, 19, 42, 255}) {
+    std::array<uint8_t, 51> tx{1, 0, 7};
+    const size_t compact = losc == 18 ? 19 : 20;
+    std::memcpy(tx.data() + 3, selected.data(), compact);
+    tx[3] = losc;
+    const uint8_t tail[]{4, 2, 0x18, 0};
+    std::memcpy(tx.data() + 3 + compact, tail, sizeof(tail));
+    tx[50] = 0xcd;
+    const auto original = tx;
+    auto end = tx.data() + 3 + compact + sizeof(tail);
+    const auto oldEnd = end;
+    assert(!expandAptxAdaptiveAvdtTlv(tx.data(), &end, 49, true));
+    assert(tx == original && end == oldEnd);
+    assert(expandAptxAdaptiveAvdtTlv(tx.data(), &end, 50, true));
+    assert(end == tx.data() + 50 && *end == 0xcd && tx[0] == 1 && !tx[1] && tx[2] == 7);
+    assert(!std::memcmp(tx.data() + 3, r1.data(), 43) && !std::memcmp(end - 4, tail, sizeof(tail)));
+    diag = adaptiveDiagSnapshot();
+    assert(diag.txRawLen == 43 && diag.txRawBytes == r1);
+  }
+  for (auto caps : {AdaptiveOta{0xb0, 2}, AdaptiveOta{0xa0, 0x22}}) {
+    std::array<uint8_t, 44> tx{7};
+    std::memcpy(tx.data() + 1, buildAptxAdaptiveOta(caps).data(), 19);
+    auto end = tx.data() + 20;
+    assert(expandAptxAdaptiveAvdtTlv(tx.data(), &end, 44, true));
+    assert(tx[19] == 1 && tx[20] == 0x17 && tx[29] == 0xaa);
+  }
+  std::array<uint8_t, 64> malformed{7};
+  std::memcpy(malformed.data() + 1, selected.data(), 19);
+  malformed[20] = 4;
+  malformed[21] = 3;
+  for (size_t size : {0, 1, 8, 19, 21, 23}) {
+    auto end = malformed.data() + size;
+    const auto original = malformed;
+    assert(!expandAptxAdaptiveAvdtTlv(malformed.data(), &end, malformed.size(), true));
+    assert(original == malformed && end == malformed.data() + size);
+  }
+  malformed[4] = 0;
+  auto end = malformed.data() + 20;
+  const auto beforeNonAdaptive = adaptiveDiagSnapshot();
+  assert(!captureAptxAdaptivePeerTlv(malformed.data(), 20, 2));
+  assert(!expandAptxAdaptiveAvdtTlv(malformed.data(), &end, 64, true));
+  assert(!expandAptxAdaptiveAvdtTlv(malformed.data(), nullptr, 64, true));
+  const auto afterNonAdaptive = adaptiveDiagSnapshot();
+  assert(afterNonAdaptive.prsHits == beforeNonAdaptive.prsHits &&
+         afterNonAdaptive.bldHits == beforeNonAdaptive.bldHits);
+  std::array<uint8_t, 257> oversized{7, 255};
+  std::memcpy(oversized.data() + 2, selected.data() + 1, 18);
+  assert(captureAptxAdaptivePeerTlv(oversized.data(), oversized.size(), 2));
+  assert(adaptiveDiagSnapshot().peerRawLen == 43 && adaptiveDiagSnapshot().peerRawLosc == 255 &&
+         adaptiveDiagSnapshot().prsHits == beforeNonAdaptive.prsHits + 1);
+}
+
 void checkNegotiation(uint8_t *obj, const uintptr_t *original, uint8_t success, uint8_t error) {
+  const auto baseline = adaptiveDiagSnapshot();
   auto table = load<const uintptr_t *>(obj);
   for (int i : {0, 1, 2, 3, 4, 6, 7}) assert(table[i] == original[i]);
   auto set = reinterpret_cast<uint8_t (*)(void *, const uint8_t *, bool, uint8_t *)>(table[5]);
@@ -99,6 +214,9 @@ void checkNegotiation(uint8_t *obj, const uintptr_t *original, uint8_t success, 
   assert(set(obj, nullptr, true, result.data()) == error);
   assert(set(obj, info.data(), true, nullptr) == error);
   assert(set(obj, info.data(), true, result.data()) == success);
+  const auto diag = adaptiveDiagSnapshot();
+  assert(diag.setPeerOk == baseline.setPeerOk + 1 && diag.setPeerFail == baseline.setPeerFail + 1);
+  assert(diag.setConfigOk == baseline.setConfigOk + 1 && diag.setConfigFail == baseline.setConfigFail + 2);
   assert(result[0] == 18 && result[9] == 0x10 && result[10] == 2);
   assert(adaptiveSampleRate(result.data()) == 48000);
   assert(load<AdaptiveInfo>(obj + 0x1a0) == result && load<AdaptiveInfo>(obj + 0x1b4) == info);
@@ -116,6 +234,12 @@ void checkNegotiation(uint8_t *obj, const uintptr_t *original, uint8_t success, 
       checkDepth();
     }
   };
+  info[10] = 0x2e;
+  select(0xf0, 8, 0xa0, 8, 96000);
+  assert(result[10] == 0x20);
+  select(0x80, 0, 0x80, 8, 96000);
+  select(0xf0, 0, 0x10, 2, 48000);
+  info[10] = 0x0e;
   select(0x70, 0, 0x10, 2, 48000);
   select(0x60, 0, 0x20, 8, 96000);
   select(0x40, 0, 0x40, 1, 44100);
@@ -213,6 +337,7 @@ void checkHal(Ttp ttp) {
 int main() {
   checkOta();
   checkSourceCapsAndEquals();
+  checkWire();
   checkHal(defaultTtp);
   checkVtables();
   checkHal({10, 20, 30, 40, 50, 60});

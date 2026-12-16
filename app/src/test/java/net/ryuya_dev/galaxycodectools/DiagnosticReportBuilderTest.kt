@@ -44,12 +44,14 @@ class DiagnosticReportBuilderTest {
         val props = mapOf("debug.galaxycodectools.aptx_ad_hal" to "1")
         assertTrue(SnapdragonGuard.aptxAdaptiveCompanionActive(props))
         assertFalse(SnapdragonGuard.aptxAdaptiveCompanionActive(emptyMap()))
-        val status = "aptx_ad_ready=1;aptx_ad_mask=0x3ffff;aptx_ad_conflicts=0;aptx_ad_hits=3;" +
+        val status = "aptx_ad_ready=1;aptx_ad_mask=0xfffff;aptx_ad_conflicts=0;aptx_ad_hits=3;" +
             "aptx_ad_hal_hits=2;aptx_ad_offload_hits=1;rva_vendor_init=0x100;rva_codec_equals=0x200;" +
-            "aptx_ad_lossless_hits=1;aptx_ad_rate=44100"
+            "aptx_ad_lossless_hits=1;aptx_ad_rate=44100;rva_avdt_prs=0x9baca0;rva_avdt_bld=0x9ba4a8;" +
+            "aptx_ad_avdt_rej_hits=1;aptx_ad_last_rej_err=0xc1;aptx_ad_last_rej_param=0x7;" +
+            "aptx_ad_peer_losc=42;aptx_ad_peer_raw=2a00ffd7;aptx_ad_tx_raw=2a00ffd7"
         val report = DiagnosticReportBuilder.build("0.3.0", 12, props, CodecSettings(unlockAptxAdaptive = true),
             Snapshot(pid = 1, nativeStatus = status), emptyList())
-        assertTrue("15:vendor_init 16:codec_equals 17:factory" in report)
+        assertTrue("15:vendor_init 16:codec_equals 17:factory 18:avdt_prs 19:avdt_bld" in report)
         for (field in status.split(';') + "unlockAptxAdaptive=true" + "debug.galaxycodectools.aptx_ad_hal=1")
             assertTrue(field, field in report.lines())
     }

@@ -12,6 +12,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.database.ContentObserver
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -50,6 +51,38 @@ private val expectedHooks = requiredHooks + setOf(
 private fun hookNames(ids: Set<String>) = ids.mapTo(mutableSetOf()) { it.substringBefore(".overload") }
 internal fun hooksReady(ids: Set<String>) = hookNames(ids).containsAll(requiredHooks)
 
+internal data class CodecDiagnostic(
+    val index: Int, val name: String, val extendedCodecId: Long?,
+    val sampleRate: Int, val bitsPerSample: Int, val channelMode: Int, val priority: Int,
+) {
+    private fun format() = "sampleRate=$sampleRate bitsPerSample=$bitsPerSample channelMode=$channelMode priority=$priority"
+    fun preference() = "index=$index extendedCodecId=${extendedCodecId ?: "-"} ${format()}"
+    fun current() = "index=$index name=$name ${format()}"
+    fun selectable() = "$index:$name:$sampleRate:$channelMode"
+}
+
+// 診断ログの行頭と連番の分を残し、送受信データをキーの途中で分けない。
+internal fun nativeStatusParts(status: String): List<String> = buildList {
+    var start = 0
+    while (status.length - start > 900) {
+        val boundary = status.lastIndexOf(';', start + 899) + 1
+        val end = if (boundary > start) boundary else start + 900
+        add(status.substring(start, end))
+        start = end
+    }
+    if (start < status.length) add(status.substring(start))
+}
+
+internal class CodecStatusChanges {
+    private val previous = AtomicReference<String>()
+
+    fun changed(current: CodecDiagnostic?, selectable: List<CodecDiagnostic>, raw: Int, normalized: Int): String? {
+        val summary = "raw=$raw normalized=$normalized current=[${current?.current() ?: "-"}] " +
+            "selectable=[${selectable.joinToString(",") { it.selectable() }}]"
+        return summary.takeIf { previous.getAndSet(it) != it }
+    }
+}
+
 // 純正実装と同じ番号指定のビルダーを使用し、拡張型だけは元のオブジェクトを引き継ぐ。
 @Suppress("DEPRECATION")
 internal class A2dpHooks(
@@ -76,6 +109,7 @@ internal class A2dpHooks(
     val ids = java.util.concurrent.CopyOnWriteArraySet<String>()
     val hookReady get() = hooksReady(ids)
     private val missingHooks get() = (expectedHooks - hookNames(ids)).joinToString(",")
+    private val codecStatusChanges = CodecStatusChanges()
     private val lastNativeState = AtomicReference<String>()
 
     private fun reportRegistration(stage: String, found: Set<A2dpTarget>) {
@@ -214,8 +248,17 @@ internal class A2dpHooks(
         sinkOpusBaseline = sinkOpusBaseline, sinkAacBaseline = sinkAacBaseline,
     )
 
-    fun publish() {
-        if (!retired) context.exchange("report", snapshot().bundle())
+    fun publish(codecStatus: String? = null) {
+        if (retired) return
+        val report = snapshot()
+        if (codecStatus != null) {
+            context.diagnostic("codec_status", codecStatus)
+            // ログの 1 行上限を超えるため、同じ瞬間のネイティブ情報を分割して残す。
+            nativeStatusParts(report.nativeStatus).forEachIndexed { index, part ->
+                context.diagnostic("codec_native", "part=${index + 1} $part")
+            }
+        }
+        context.exchange("report", report.bundle())
     }
 
     private fun registerNative(
@@ -279,6 +322,12 @@ internal class A2dpHooks(
             resolver.lookup(target)?.let { target to it }
         }.toMap()
         attach(direct)
+        resolver.codecPreference()?.let { method ->
+            register("codec.A2dpService.setCodecConfigPreference", method, before = { chain ->
+                val config = chain.args[1] as? Config ?: return@register
+                context.diagnostic("codec_preference", describe(config).preference())
+            })
+        }
         registerNative(resolver, "A2dpSinkNativeInterface", "init",
             sync = true, before = {
                 // 過去の初期化で蓄積したヒット数を今回の受信実績に含めない。
@@ -384,6 +433,20 @@ internal class A2dpHooks(
         }
     }
 
+    private fun fallbackName(type: Int) = when (type) {
+        5 -> if (settings.unlockAptxAdaptive) "aptX Adaptive" else "LC3"
+        settings.sscIndex -> "SSC"
+        settings.sscIndex + 1 -> "SSC UHQ"
+        else -> SettingsCodecListPolicy.legacyOption(type)?.second ?: "unknown"
+    }
+
+    private fun describe(config: Config): CodecDiagnostic {
+        val type = index(config)
+        val extended = if (Build.VERSION.SDK_INT >= 35) CodecApi35.option(config) else null
+        return CodecDiagnostic(type, extended?.second ?: fallbackName(type), extended?.first, config.sampleRate, config.bitsPerSample,
+            config.channelMode, config.codecPriority)
+    }
+
     private fun registerCodecConfigEvent(binding: A2dpBinding) {
         val status = requireNotNull(binding.status)
         val value = requireNotNull(binding.value)
@@ -391,12 +454,16 @@ internal class A2dpHooks(
         register(A2dpTarget.EVENT.id, binding.method, before = { chain ->
             if (!settings.masterEnabled) return@register
             val event = chain.args[0]
-            val config = (status.get(event) as? BluetoothCodecStatus)?.codecConfig ?: return@register
+            val codecStatus = status.get(event) as? BluetoothCodecStatus ?: return@register
             val raw = value.getInt(event)
-            val type = index(config)
-            if (type == 5 && !settings.unlockAptxAdaptive) return@register
-            val normalized = CodecPolicy.normalizeBigDataCodecId(type, raw, settings.lhdcv5Supported)
+            val config = codecStatus.codecConfig
+            val type = config?.let(::index)
+            val normalized = if (type == null || (type == 5 && !settings.unlockAptxAdaptive)) raw
+                else CodecPolicy.normalizeBigDataCodecId(type, raw, settings.lhdcv5Supported)
             if (raw != normalized) value.setInt(event, normalized)
+            codecStatusChanges.changed(config?.let(::describe),
+                codecStatus.codecsSelectableCapabilities.orEmpty().map(::describe), raw, normalized)
+                ?.let { publish(it) }
         })
     }
 
@@ -497,12 +564,6 @@ internal class A2dpHooks(
     private fun fallbackTypes(value: Any?) = (value as? Array<*>)?.filterIsInstance<Config>()
         ?.distinctBy(::index)?.joinToString(",") {
             val type = index(it)
-            val name = when (type) {
-                5 -> if (settings.unlockAptxAdaptive) "aptX Adaptive" else "LC3"
-                settings.sscIndex -> "SSC"
-                settings.sscIndex + 1 -> "SSC UHQ"
-                else -> SettingsCodecListPolicy.legacyOption(type)?.second ?: "unknown"
-            }
-            "$type=$name"
+            "$type=${fallbackName(type)}"
         }.orEmpty()
 }

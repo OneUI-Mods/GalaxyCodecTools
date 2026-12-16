@@ -1,6 +1,7 @@
 #include "AptxAdaptiveCodec.h"
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -11,7 +12,7 @@ namespace {
 AdaptiveLayout layout{};
 std::once_flag layoutOnce;
 constexpr int stereo = 2, bits24 = 2;
-constexpr uint8_t rateMask = 0x70;
+constexpr uint8_t rateMask = 0xf0;
 constexpr uint8_t stereoMask = 0x02 | 0x04 | 0x08 | 0x20;
 
 template<class T> T read(const uint8_t *data, size_t offset) {
@@ -26,13 +27,48 @@ template<class T> void write(uint8_t *data, size_t offset, T value) {
 struct Rate { int flag, hz; uint8_t mask; };
 constexpr Rate defaultRate{2, 48000, 0x10};
 // 44.1 kHz は QHS リンクに依存するため、自動選択では最後に試す。
-constexpr Rate rates[]{defaultRate, {8, 96000, 0x20}, {1, 44100, 0x40}};
+constexpr Rate rates[]{defaultRate, {8, 96000, 0xa0}, {1, 44100, 0x40}};
 
 int rateFlags(uint8_t mask) {
   int flags = 0;
   for (auto rate : rates)
     if (mask & rate.mask) flags |= rate.flag;
   return flags;
+}
+
+struct PeerExtension {
+  bool hasPeerExt{};
+  uint8_t peerCapExtVer{};
+  uint32_t peerSupFeatures{};
+};
+std::mutex diagMutex;
+AdaptiveDiagSnapshot diag{};
+PeerExtension peerExtension{};
+
+// 末尾まで検証してから選んだ IE を返す。送信側だけは純正のコピー上限を考慮する。
+template<class Byte> Byte *findAdaptiveInfo(Byte *tlv, size_t len, bool compact) {
+  if (!tlv) return nullptr;
+  Byte *found = nullptr;
+  while (len) {
+    if (len < 2) return nullptr;
+    const bool codec = tlv[0] == 7;
+    const size_t payload = compact && codec ? std::min<size_t>(tlv[1], avdtCodecSize - 1) : tlv[1];
+    if (payload > len - 2) return nullptr;
+    if (codec && isAptxAdaptiveCodecInfo(tlv + 1)) {
+      if (found) return nullptr;
+      found = tlv + 1;
+    }
+    len -= 2 + payload;
+    tlv += 2 + payload;
+  }
+  return found;
+}
+
+PeerExtension parseExtension(const uint8_t *info) {
+  if (info[0] < 18) return {};
+  if (!info[18]) return {true, 0, 0};
+  if (info[0] < 22) return {};
+  return {true, info[18], read<uint32_t>(info, 19)};
 }
 
 // HAL は別のスレッドから呼ばれるため、交渉済みの 6 バイトを一括で公開する。
@@ -53,8 +89,11 @@ void setFormat(uint8_t *obj, size_t offset, int flags) {
 
 bool setPeer(void *self, const uint8_t *info) {
   AdaptiveOta peer;
-  if (!self || !parseAptxAdaptiveOta(info, peer) || !peer.rates || !(peer.modes & stereoMask))
+  if (!self || !parseAptxAdaptiveOta(info, peer) || !peer.rates || !(peer.modes & stereoMask)) {
+    std::lock_guard lock(diagMutex);
+    ++diag.setPeerFail;
     return false;
+  }
   auto obj = static_cast<uint8_t *>(self);
 #ifdef __ANDROID__
   static_assert(sizeof(std::recursive_mutex) == 0x28);
@@ -62,6 +101,8 @@ bool setPeer(void *self, const uint8_t *info) {
 #endif
   setFormat(obj, layout.selectableOff, rateFlags(peer.rates));
   std::memmove(obj + layout.peerCapsOff, info, avdtCodecSize);
+  std::lock_guard lock(diagMutex);
+  ++diag.setPeerOk;
   return true;
 }
 
@@ -72,7 +113,11 @@ uint8_t setConfig(void *self, const uint8_t *info, bool isCapability, uint8_t *r
   constexpr uint8_t invalid = returnsStatus ? 0xc1 : 0;  // A2DP_INVALID_PARAMS / false
   AdaptiveOta peer;
   if (!self || !result || !parseAptxAdaptiveOta(info, peer) || !peer.rates ||
-      !(peer.modes & stereoMask)) return invalid;
+      !(peer.modes & stereoMask)) {
+    std::lock_guard lock(diagMutex);
+    ++diag.setConfigFail;
+    return invalid;
+  }
   auto obj = static_cast<uint8_t *>(self);
 #ifdef __ANDROID__
   std::lock_guard guard(*reinterpret_cast<std::recursive_mutex *>(obj + 8));
@@ -81,11 +126,11 @@ uint8_t setConfig(void *self, const uint8_t *info, bool isCapability, uint8_t *r
   const auto preferred = available & read<int>(obj, layout.userOff + 8);
   for (auto rate : rates) {
     if (!((preferred ? preferred : available) & rate.flag)) continue;
-    peer.rates = rate.mask;
+    peer.rates &= rate.mask;
     setFormat(obj, layout.currentOff, rate.flag);
     break;
   }
-  for (auto mode : {2, 8, 4, 32}) {
+  for (auto mode : {0x20, 0x02, 0x08, 0x04}) {
     if (!(peer.modes & mode)) continue;
     peer.modes = mode;
     break;
@@ -96,6 +141,8 @@ uint8_t setConfig(void *self, const uint8_t *info, bool isCapability, uint8_t *r
   write(obj, layout.localOtaOff, selected);
   std::memcpy(result, selected.data(), selected.size());
   negotiatedTtp = pack(peer.ttp);
+  std::lock_guard lock(diagMutex);
+  ++diag.setConfigOk;
   return success;
 }
 
@@ -146,7 +193,7 @@ bool parseAptxAdaptiveOta(const uint8_t *info, AdaptiveOta &ota) {
   ota.rates = info[9] & rateMask;
   ota.modes = info[10] & 0x3f;
   ota.ttp = defaultTtp;
-  // R2.1 では長さが 41 でもスタックが保持する領域は 20 バイトしかない。
+  // 受信した長さが 42 でも純正の領域は先頭 20 バイトしか保持しない。
   if (info[0] >= 16)
     for (size_t i = 0; i < ota.ttp.size(); ++i)
       if (info[11 + i]) ota.ttp[i] = info[11 + i];
@@ -157,6 +204,76 @@ AdaptiveInfo buildAptxAdaptiveOta(const AdaptiveOta &ota) {
   AdaptiveInfo info{18, 0, 0xff, 0xd7, 0, 0, 0, 0xad, 0, ota.rates, ota.modes};
   std::copy(ota.ttp.begin(), ota.ttp.end(), info.begin() + 11);
   return info;
+}
+
+AdaptiveDiagSnapshot adaptiveDiagSnapshot() {
+  std::lock_guard lock(diagMutex);
+  return diag;
+}
+
+bool captureAptxAdaptivePeerTlv(const uint8_t *tlv, size_t len, uint8_t sigId) {
+  const auto info = findAdaptiveInfo(tlv, len, false);
+  if (!info) return false;
+  std::lock_guard lock(diagMutex);
+  ++diag.prsHits;
+  diag.peerRawLosc = info[0];
+  diag.peerRawSigId = sigId;
+  diag.peerRawLen = std::min<size_t>(1 + info[0], avdtAdaptiveWireSize);
+  diag.peerRawBytes.fill(0);
+  std::copy_n(info, diag.peerRawLen, diag.peerRawBytes.begin());
+  // 能力応答に拡張がなければ、以前の接続先の機能を引き継がない。
+  if (sigId == 2 || sigId == 12 || info[0] >= 18) peerExtension = parseExtension(info);
+  return true;
+}
+
+AdaptiveWireInfo buildAptxAdaptiveWireOta(const uint8_t *compactInfo, bool isCapability, bool r22Enabled) {
+  AdaptiveOta ota;
+  if (!parseAptxAdaptiveOta(compactInfo, ota)) return {};
+  AdaptiveWireInfo wire{avdtAdaptiveCodecLen, 0, 0xff, 0xd7, 0, 0, 0, 0xad, 0, ota.rates, ota.modes};
+  std::copy(ota.ttp.begin(), ota.ttp.end(), wire.begin() + 11);
+  uint32_t features = r22Enabled ? 0x0f000017u : 0x0f000003u;
+  if (!isCapability) {
+    std::lock_guard lock(diagMutex);
+    if (peerExtension.hasPeerExt) {
+      if (!peerExtension.peerCapExtVer) {
+        wire[19] = 0xaa;
+        return wire;
+      }
+      // 機能の先頭バイトは上位 4 ビットの和集合と下位 4 ビットの積集合を使う。
+      const auto sink = peerExtension.peerSupFeatures;
+      features = (sink & 0xffffff00u) | ((sink | features) & 0xf0u) | ((sink & features) & 0x0fu);
+    }
+  }
+  wire[18] = 1;
+  write(wire.data(), 19, features);
+  wire[23] = 2;
+  wire[24] = wire[25] = wire[26] = 3;
+  wire[28] = 0xaa;
+  return wire;
+}
+
+bool expandAptxAdaptiveAvdtTlv(uint8_t *start, uint8_t **endPtr, size_t maxTotalBytes, bool r22Enabled) {
+  if (!start || !endPtr || !*endPtr || *endPtr < start) return false;
+  const size_t len = *endPtr - start;
+  if (len > maxTotalBytes) return false;
+  const auto info = findAdaptiveInfo(start, len, true);
+  if (!info) return false;
+  const size_t oldSize = 1 + std::min<size_t>(info[0], avdtCodecSize - 1);
+  const size_t growth = avdtAdaptiveWireSize - oldSize;
+  if (growth > maxTotalBytes - len) return false;
+  // 96 kHz の 0xa0 は 2 ビットでも 1 種類のレートとして数える。
+  const bool isCap = std::popcount(unsigned(rateFlags(info[9]))) > 1 ||
+                     std::popcount(info[10] & 0x3fu) > 1;
+  const auto wire = buildAptxAdaptiveWireOta(info, isCap, r22Enabled);
+  auto tail = info + oldSize;
+  std::memmove(tail + growth, tail, *endPtr - tail);
+  std::memcpy(info, wire.data(), wire.size());
+  *endPtr += growth;
+  std::lock_guard lock(diagMutex);
+  ++diag.bldHits;
+  diag.txRawLen = wire.size();
+  diag.txRawBytes = wire;
+  return true;
 }
 
 const AdaptiveInfo &aptxAdaptiveSourceCaps() {

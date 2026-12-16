@@ -5,7 +5,25 @@
 #include <cstdint>
 
 namespace codec {
+// 純正の構造体には短い形式だけを格納し、AVDTP の送受信境界で変換する。
 constexpr size_t avdtCodecSize = 20;
+constexpr size_t avdtAdaptiveCodecLen = 42;
+constexpr size_t avdtAdaptiveWireSize = avdtAdaptiveCodecLen + 1;
+using AdaptiveWireInfo = std::array<uint8_t, avdtAdaptiveWireSize>;
+
+struct AdaptiveDiagSnapshot {
+  uint64_t setPeerOk{}, setPeerFail{}, setConfigOk{}, setConfigFail{};
+  uint64_t prsHits{}, bldHits{};
+  uint8_t peerRawLosc{}, peerRawSigId{};
+  size_t peerRawLen{}, txRawLen{};
+  AdaptiveWireInfo peerRawBytes{}, txRawBytes{};
+};
+
+AdaptiveDiagSnapshot adaptiveDiagSnapshot();
+bool captureAptxAdaptivePeerTlv(const uint8_t *tlv, size_t len, uint8_t sigId);
+AdaptiveWireInfo buildAptxAdaptiveWireOta(const uint8_t *compactInfo, bool isCapability, bool r22Enabled);
+bool expandAptxAdaptiveAvdtTlv(uint8_t *start, uint8_t **endPtr, size_t maxTotalBytes, bool r22Enabled);
+
 struct AdaptiveLayout {
   size_t objectSize{}, stride{}, priorityOff{}, currentOff{}, capabilityOff{}, selectableOff{}, userOff{};
   size_t localOtaOff{}, peerCapsOff{}, peerConfigOff{};

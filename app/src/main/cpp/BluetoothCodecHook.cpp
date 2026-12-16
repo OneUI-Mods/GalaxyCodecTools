@@ -6,6 +6,7 @@
 #include <algorithm>
 #ifdef __ANDROID__
 #include <android/api-level.h>
+#include <sys/system_properties.h>
 #endif
 #include <atomic>
 #include <cstdio>
@@ -66,6 +67,12 @@ std::atomic<bool (*)(uint8_t *)> originalAdjust{};
 std::atomic<const char *(*)(Info)> originalName{};
 std::atomic<bool (*)(Info, uint8_t *)> originalHalConfig{};
 std::atomic<void (*)(void *, void *)> originalOffload{};
+std::atomic<uint8_t (*)(void *, Info, uint16_t, uint8_t *, uint8_t)> originalAvdtPrs{};
+std::atomic<void (*)(uint8_t **, const void *)> originalAvdtBld{};
+using SetconfigHandler = void (*)(void *, Info);
+std::atomic<SetconfigHandler> originalAvdtRej{}, originalAvdtRsp{};
+std::atomic<uint64_t> avdtRejHits{}, avdtRspHits{};
+std::atomic<uint16_t> avdtLastRejection{};
 thread_local bool g_inOffloadStart{};
 
 bool adaptiveEnabled() { return enabled() && unlockAptxAdaptive && aptxAdReady; }
@@ -75,6 +82,44 @@ bool adaptiveInfo(Info info) { return adaptiveEnabled() && isAptxAdaptiveCodecIn
 template<class F, class... Args> auto delegate(const std::atomic<F> &slot, Args... args) {
   auto original = slot.load();
   return original ? original(args...) : decltype(original(args...)){};
+}
+
+uint8_t avdtMsgPrsCfgHook(void *cfg, Info p, uint16_t len, uint8_t *elem, uint8_t sigId) {
+  if (adaptiveEnabled()) captureAptxAdaptivePeerTlv(p, len, sigId);
+  return delegate(originalAvdtPrs, cfg, p, len, elem, sigId);
+}
+
+bool adaptiveR22Enabled() {
+#ifdef __ANDROID__
+  char value[PROP_VALUE_MAX]{};
+  __system_property_get("persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support", value);
+  return std::strcmp(value, "true") == 0;
+#else
+  return false;
+#endif
+}
+
+void avdtMsgBldCfgHook(uint8_t **p, const void *cfg) {
+  auto original = originalAvdtBld.load();
+  if (!original) return;
+  auto start = p ? *p : nullptr;
+  original(p, cfg);
+  // 送信バッファのヘッダー領域を除き、純正が今回書いた TLV 部分だけを展開する。
+  if (start && adaptiveEnabled()) expandAptxAdaptiveAvdtTlv(start, p, 512, adaptiveR22Enabled());
+}
+
+void avdtSetconfigRejHook(void *scb, Info data) {
+  if (adaptiveEnabled()) {
+    ++avdtRejHits;
+    // エラーと対象パラメータは別の応答と混ざらないように一括で公開する。
+    if (data) avdtLastRejection = (uint16_t(data[0]) << 8) | data[1];
+  }
+  if (auto original = originalAvdtRej.load()) original(scb, data);
+}
+
+void avdtSetconfigRspHook(void *scb, Info data) {
+  if (adaptiveEnabled()) ++avdtRspHits;
+  if (auto original = originalAvdtRsp.load()) original(scb, data);
 }
 
 void btaAvVendorOffloadStartHook(void *control, void *data) {
@@ -340,6 +385,22 @@ struct Transaction {
   }
 };
 
+// 診断フックごとに登録を完結させ、失敗時はその入口だけを元に戻す。
+void installSetconfigDiagnostic(Address address, SetconfigHandler hook, std::atomic<SetconfigHandler> &original,
+                                const Transaction &required) noexcept {
+  if (!address) return;
+  for (size_t i = 0; i < required.count; ++i)
+    if (required.installed[i] == reinterpret_cast<void *>(address)) return;
+  for (auto core : {targets.supported, targets.create, targets.update, targets.sinkSupported, targets.getDecoder})
+    if (address == core) return;
+  Transaction tx{};
+  try {
+    if (tx.add(address, hook, original)) return;
+  } catch (...) {
+  }
+  tx.rollback();
+}
+
 void installAdaptiveHooks(const AptxAdaptiveTargets &t) noexcept {
   if (!t.complete()) return;
   Transaction tx{};
@@ -361,8 +422,14 @@ void installAdaptiveHooks(const AptxAdaptiveTargets &t) noexcept {
         tx.add(t.btaAvVendorOffloadStart, btaAvVendorOffloadStartHook, originalOffload) &&
         tx.add(t.vendorInitCodecConfig, vendorInitCodecConfigHook, originalVendorInitCodecConfig) &&
         tx.add(t.a2dpCodecEquals, a2dpCodecEqualsHook, originalA2dpCodecEquals) &&
+        tx.add(t.avdtMsgPrsCfg, avdtMsgPrsCfgHook, originalAvdtPrs) &&
+        tx.add(t.avdtMsgBldCfg, avdtMsgBldCfgHook, originalAvdtBld) &&
         tx.count == AptxAdaptiveTargets::hookCount) {
       aptxAdReady = true;
+      if (t.avdtSetconfigRej != t.avdtSetconfigRsp) {
+        installSetconfigDiagnostic(t.avdtSetconfigRej, avdtSetconfigRejHook, originalAvdtRej, tx);
+        installSetconfigDiagnostic(t.avdtSetconfigRsp, avdtSetconfigRspHook, originalAvdtRsp, tx);
+      }
       return;
     }
   } catch (...) {
@@ -466,6 +533,16 @@ void requestInstall() noexcept {
   } while (pending);
 }
 
+auto rawHex(const AdaptiveWireInfo &bytes, size_t len) {
+  constexpr char digits[] = "0123456789abcdef";
+  std::array<char, avdtAdaptiveWireSize * 2 + 1> result{};
+  for (size_t i = 0; i < std::min(len, bytes.size()); ++i) {
+    result[2 * i] = digits[bytes[i] >> 4];
+    result[2 * i + 1] = digits[bytes[i] & 15];
+  }
+  return result;
+}
+
 void libraryLoaded(const char *name, void *) noexcept {
   if (name && isBluetooth(name))
     requestInstall();
@@ -514,7 +591,11 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxAd
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JNIEnv *env, jclass) {
-  char buffer[2048];
+  char buffer[4096];
+  const auto diag = adaptiveDiagSnapshot();
+  const auto rejection = avdtLastRejection.load();
+  const auto peer = rawHex(diag.peerRawBytes, diag.peerRawLen);
+  const auto tx = rawHex(diag.txRawBytes, diag.txRawLen);
   const auto ad = adaptiveExamined ? adaptive : AptxAdaptiveTargets{};
   // 探索完了が公開されるまでは書き込み中の構造体に触れない。
   const bool scanned = examined.load();
@@ -536,7 +617,12 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "sink_opus_hits=%llu;sink_supported=%d;sink_codec_hits=%llu"
       ";sink_aac_hits=%llu;sink_decoder=%d;sink_aac_decoder_hits=%llu"
       ";sink_aac_ctor=%d;sink_aac_ctor_hits=%llu"
-      ";aptx_ad_lossless_hits=%llu;aptx_ad_rate=%d",
+      ";aptx_ad_lossless_hits=%llu;aptx_ad_rate=%d;"
+      "rva_avdt_prs=0x%llx;rva_avdt_bld=0x%llx;rva_avdt_rej=0x%llx;rva_avdt_rsp=0x%llx;"
+      "aptx_ad_prs_hits=%llu;aptx_ad_bld_hits=%llu;aptx_ad_setpeer_ok=%llu;aptx_ad_setpeer_fail=%llu;"
+      "aptx_ad_setcfg_ok=%llu;aptx_ad_setcfg_fail=%llu;"
+      "aptx_ad_avdt_rej_hits=%llu;aptx_ad_last_rej_err=0x%x;aptx_ad_last_rej_param=0x%x;aptx_ad_avdt_rsp_hits=%llu;"
+      "aptx_ad_peer_losc=%u;aptx_ad_peer_raw=%s;aptx_ad_tx_raw=%s",
       masterEnabled ? state.load() : "disabled", scanned ? image.buildId : "",
       active && ((scan.supported && originalSupport.load()) || (scan.inlineGates() && originalCreate.load())),
       active && scan.inlineGates(), active && originalCreate.load(),
@@ -561,6 +647,12 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       static_cast<unsigned long long>(sinkAacHits.load()), active && originalGetDecoder.load(),
       static_cast<unsigned long long>(sinkAacDecoderHits.load()), active && hasAacSinkCtor(),
       static_cast<unsigned long long>(sinkAacCtorHits.load()),
-      static_cast<unsigned long long>(aptxAdLosslessHits.load()), aptxAdRate.load());
+      static_cast<unsigned long long>(aptxAdLosslessHits.load()), aptxAdRate.load(),
+      rva(ad.avdtMsgPrsCfg), rva(ad.avdtMsgBldCfg), rva(ad.avdtSetconfigRej), rva(ad.avdtSetconfigRsp),
+      static_cast<unsigned long long>(diag.prsHits), static_cast<unsigned long long>(diag.bldHits),
+      static_cast<unsigned long long>(diag.setPeerOk), static_cast<unsigned long long>(diag.setPeerFail),
+      static_cast<unsigned long long>(diag.setConfigOk), static_cast<unsigned long long>(diag.setConfigFail),
+      static_cast<unsigned long long>(avdtRejHits.load()), unsigned(rejection >> 8), unsigned(rejection & 255),
+      static_cast<unsigned long long>(avdtRspHits.load()), unsigned(diag.peerRawLosc), peer.data(), tx.data());
   return env->NewStringUTF(buffer);
 }

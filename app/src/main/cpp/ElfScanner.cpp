@@ -669,12 +669,13 @@ namespace {
 enum AdaptiveBit : size_t {
   SourceIndex, SourceValid, PeerValid, UsesRtp, Equals, BuildHeader, Encoder, Adjust,
   BigData, Name, SampleRate, Depth, Channels, HalConfig, Offload,
-  VendorInit, CodecEquals, Factory, Count,
+  VendorInit, CodecEquals, Factory, AvdtPrs, AvdtBld, Count,
+  AvdtRej = Count, AvdtRsp, MatchCount,
   // 以下は関数内の照合専用で、診断用のマスクには含めない。
   AidlTag, HalAccess, ReturnsName, PacketTimestamp
 };
-static_assert(Factory == AptxAdaptiveTargets::hookCount);
-constexpr std::array<Address AptxAdaptiveTargets::*, Factory> fields{
+static_assert(Factory == 17 && Count == AptxAdaptiveTargets::hookCount + 1);
+constexpr std::array<Address AptxAdaptiveTargets::*, Count> fields{
     &AptxAdaptiveTargets::vendorSourceCodecIndex, &AptxAdaptiveTargets::vendorIsSourceCodecValid,
     &AptxAdaptiveTargets::vendorIsPeerSinkCodecValid, &AptxAdaptiveTargets::vendorUsesRtpHeader,
     &AptxAdaptiveTargets::vendorCodecEquals, &AptxAdaptiveTargets::vendorBuildCodecHeader,
@@ -683,8 +684,12 @@ constexpr std::array<Address AptxAdaptiveTargets::*, Factory> fields{
     &AptxAdaptiveTargets::getTrackSampleRate, &AptxAdaptiveTargets::getTrackBitsPerSample,
     &AptxAdaptiveTargets::getTrackChannelCount, &AptxAdaptiveTargets::a2dpCodecToHalConfig,
     &AptxAdaptiveTargets::btaAvVendorOffloadStart, &AptxAdaptiveTargets::vendorInitCodecConfig,
-    &AptxAdaptiveTargets::a2dpCodecEquals};
-constexpr std::array<std::pair<std::string_view, AdaptiveBit>, 18> markers{{
+    &AptxAdaptiveTargets::a2dpCodecEquals, nullptr, // 生成経路は adaptiveFactory で判定する。
+    &AptxAdaptiveTargets::avdtMsgPrsCfg, &AptxAdaptiveTargets::avdtMsgBldCfg};
+static_assert(!fields[Factory] && fields[AvdtPrs] && fields[AvdtBld]);
+constexpr std::array<std::pair<std::string_view, AdaptiveBit>, 21> markers{{
+    {"avdt_msg_prs_cfg", AvdtPrs}, {"avdt_scb_hdl_setconfig_rej", AvdtRej},
+    {"avdt_scb_hdl_setconfig_rsp", AvdtRsp},
     {"A2DP_SourceCodecIndex", SourceIndex}, {"getCodecSpecificConfig", SourceValid},
     {"A2DP_IsSinkCodecSupported", PeerValid}, {"A2DP_UsesRtpHeader", UsesRtp},
     {"unsupported codec id 0x{:x}", UsesRtp}, {"A2DP_CodecEquals", CodecEquals},
@@ -878,7 +883,7 @@ void adaptiveFactory(const Image &image, const Targets &core, AptxAdaptiveTarget
 
 struct AdaptiveScan {
   const Image &image;
-  std::array<Candidate, Count> matches{};
+  std::array<Candidate, MatchCount> matches{};
   Candidate sourceCaller{}, channelSibling{};
   Address previousHd{}, previousFrame{};
   std::array<Address, 16> starts{};
@@ -933,6 +938,8 @@ struct AdaptiveScan {
       tracks(fn);
     }
     if (!mask) return;
+    for (auto index : {AvdtPrs, AvdtRej, AvdtRsp})
+      if (mask & (1u << index)) matches[index].record(fn.start);
     constexpr auto halMask = (1u << HalConfig) | (1u << AidlTag) | (1u << HalAccess);
     if ((mask & halMask) == halMask) matches[HalConfig].record(fn.start);
     if ((mask & (1u << Offload)) && startCount < starts.size()) starts[startCount++] = fn.start;
@@ -1070,7 +1077,33 @@ struct AdaptiveScan {
     });
   }
 
+  // 構築関数はログを持たないため、解析関数の近傍でコピー上限とサービス分類を照合する。
+  void nearbyAvdtBuilder() {
+    const auto anchor = matches[AvdtPrs].unique();
+    if (!anchor) return;
+    const auto segment = codeRange(image, anchor);
+    const auto begin = anchor - std::min<Address>(anchor - segment.start, 0x4000);
+    for (auto pc = begin; segment.contains(pc, 4) && pc <= anchor + 0x4000; pc += 4) {
+      if (pc == anchor || !isPrologue(segment, pc)) continue;
+      const auto fn = functionRange(image, pc, 0x304);
+      if (fn.end - pc > 0x300) continue;
+      bool codecLimit = false, protectionLimit = false, codec = false, protection = false, delay = false;
+      for (auto p = pc; p < fn.end; p += 4) {
+        const auto op = word(p);
+        const auto cmp = op & 0x7ffffc1f;
+        const auto mov = op & 0xffffffe0;
+        codecLimit |= cmp == (0x7100001f | (0x14 << 10));
+        protectionLimit |= cmp == (0x7100001f | (0x5a << 10));
+        codec |= mov == (0x52800000 | (7 << 5));
+        protection |= mov == (0x52800000 | (4 << 5));
+        delay |= mov == (0x52800000 | (8 << 5));
+      }
+      if (codecLimit && protectionLimit && codec && protection && delay) matches[AvdtBld].record(pc);
+    }
+  }
+
   void finish() {
+    nearbyAvdtBuilder();
     nearbyPeer();
     nearbyRtp();
     // 候補がない場合や競合時は、ビット深度と同じフレームを持つ直後の関数に絞る。
@@ -1113,18 +1146,36 @@ AptxAdaptiveTargets resolveAptxAdaptive(const Image &image, const Targets &core)
   // 個別の HAL 変換しかない旧版では部分一致したフック候補を公開しない。
   if (core.inlineGates() && !scan.matches[HalConfig].value) return out;
   scan.finish();
+  const auto reserved = [&](Address target) {
+    for (auto p : {core.supported, core.create, core.update, core.getInterface, core.sinkSupported,
+                   core.getDecoder, core.aacSinkCtor, out.aptxAlloc, out.aptxHdCtor, out.a2dpCodecConfigCtor})
+      if (p == target) return true;
+    return false;
+  };
   for (size_t i = 0; i < fields.size(); ++i) {
+    if (i == Factory) continue;
     auto candidate = scan.matches[i];
     auto target = candidate.unique();
     if (candidate.conflict) out.aptxAdConflictMask |= 1u << i;
     if (!target) continue;
-    for (auto p : {core.supported, core.create, core.update, core.getInterface, core.sinkSupported,
-                   core.getDecoder, core.aacSinkCtor, out.aptxAlloc, out.aptxHdCtor, out.a2dpCodecConfigCtor})
-      if (p == target) out.aptxAdConflictMask |= 1u << i;
+    if (reserved(target)) out.aptxAdConflictMask |= 1u << i;
     for (size_t j = 0; j < i; ++j)
-      if (out.*fields[j] == target) out.aptxAdConflictMask |= (1u << i) | (1u << j);
+      if (fields[j] && out.*fields[j] == target) out.aptxAdConflictMask |= (1u << i) | (1u << j);
     out.*fields[i] = target;
     out.aptxAdFoundMask |= 1u << i;
+  }
+  // 診断専用の候補が重複しても必須フックのマスクには反映しない。
+  const auto optional = [&](AdaptiveBit index) -> Address {
+    const auto target = scan.matches[index].unique();
+    if (!target || reserved(target)) return 0;
+    for (auto field : fields)
+      if (field && out.*field == target) return 0;
+    return target;
+  };
+  const auto rej = optional(AvdtRej), rsp = optional(AvdtRsp);
+  if (rej != rsp) {
+    out.avdtSetconfigRej = rej;
+    out.avdtSetconfigRsp = rsp;
   }
   return out;
 }

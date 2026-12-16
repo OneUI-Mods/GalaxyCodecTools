@@ -521,6 +521,47 @@ void checkAdaptiveSepAndEquals() {
   assert(!t.aptxAdFoundMask && t.aptxAdConflictMask == (3u << 15));
 }
 
+Address emitAvdtBuilder(Fixture &f) {
+  const auto entry = f.next();
+  f.emit(paciasp);
+  f.emit(0x7100001f | (0x14 << 10) | (9 << 5));
+  f.emit(0x7100001f | (0x5a << 10) | (11 << 5));
+  for (auto value : {7, 4, 8}) f.emit(movSize(value) | 9);
+  f.emit(0xd65f03c0);
+  return entry;
+}
+
+void checkAvdtScan() {
+  Fixture f;
+  const auto parser = f.next();
+  f.emit(paciasp);
+  f.reference("avdt_msg_prs_cfg");
+  const auto start = f.used;
+  const auto builder = emitAvdtBuilder(f);
+  const auto scan = [&] { return resolveAptxAdaptive(f.image(), {}); };
+  assert(scan().avdtMsgPrsCfg == parser && scan().avdtMsgBldCfg == builder);
+  for (size_t i = 1; i <= 5; ++i) {
+    const auto saved = f.code[start + i];
+    f.code[start + i] = 0xd503201f;
+    assert(scan().aptxAdFoundMask == (1u << 18));
+    f.code[start + i] = saved;
+  }
+  auto split = f.image();
+  split.executable[1] = {builder, f.next()};
+  split.executable[0].end = builder;
+  assert(!resolveAptxAdaptive(split, {}).avdtMsgBldCfg);
+  f.used = start + 0x300 / 4;
+  assert(scan().avdtMsgBldCfg == builder);
+  f.emit(0xd503201f);
+  assert(!scan().avdtMsgBldCfg);
+  f.used = start + 0x300 / 4;
+  emitAvdtBuilder(f);
+  assert(!scan().avdtMsgBldCfg && scan().aptxAdConflictMask == (1u << 19));
+  f.emit(paciasp);
+  f.reference("avdt_msg_prs_cfg");
+  assert(!scan().avdtMsgPrsCfg && scan().aptxAdConflictMask == (1u << 18));
+}
+
 void checkAdaptive() {
   Fixture f;
   std::array<Address, 11> slots{};
@@ -706,6 +747,16 @@ void checkAdaptive() {
   f.emit(call(f.next(), vendorInit));
   const auto typeLoad = f.used + 1;
   const auto equals = emitCodecEquals(f, "A2DP_CodecEquals");
+  const auto builder = emitAvdtBuilder(f);
+  const auto parser = f.next();
+  f.emit(paciasp);
+  f.reference("avdt_msg_prs_cfg");
+  const auto rej = f.next();
+  f.emit(paciasp);
+  f.reference("avdt_scb_hdl_setconfig_rej");
+  const auto rsp = f.next();
+  f.emit(paciasp);
+  f.reference("avdt_scb_hdl_setconfig_rsp");
   slots.fill(parent);
   Image image = f.image();
   image.readable[0] = {reinterpret_cast<Address>(slots.data()), reinterpret_cast<Address>(slots.data() + 11)};
@@ -713,7 +764,16 @@ void checkAdaptive() {
   assert(core.hasLc3Gate && core.supported && core.create);
   const auto scan = [&] { return resolveAptxAdaptive(image, core); };
   auto t = scan();
-  assert(t.complete() && t.aptxAdFoundMask == 0x3ffff && !t.aptxAdConflictMask);
+  assert(t.complete() && t.aptxAdFoundMask == 0xfffff && !t.aptxAdConflictMask);
+  assert(t.avdtMsgPrsCfg == parser && t.avdtMsgBldCfg == builder);
+  assert(t.avdtSetconfigRej == rej && t.avdtSetconfigRsp == rsp);
+  image.executable[0].end = rej;
+  assert(scan().complete() && !scan().avdtSetconfigRej && !scan().avdtSetconfigRsp);
+  image.executable[0].end = f.next();
+  auto conflict = core;
+  conflict.update = rej;
+  const auto optional = resolveAptxAdaptive(image, conflict);
+  assert(optional.complete() && !optional.avdtSetconfigRej && optional.avdtSetconfigRsp == rsp);
   assert(t.vendorInitCodecConfig == vendorInit && t.a2dpCodecEquals == equals);
   assert(t.vendorCodecEquals == dispatch[4]);
   assert(t.aptxAlloc == alloc && t.aptxHdCtor == ctor && t.a2dpCodecConfigCtor == parent);
@@ -845,6 +905,12 @@ void checkAdaptive() {
   slots[10] = f.next();
   assert(!scan().complete());
   slots[10] = parent;
+  f.emit(paciasp);
+  f.reference("avdt_scb_hdl_setconfig_rej");
+  image.executable[0].end = f.next();
+  image.constants[0].end = reinterpret_cast<Address>(f.strings + f.bytes);
+  const auto ambiguous = scan();
+  assert(ambiguous.complete() && !ambiguous.avdtSetconfigRej && ambiguous.avdtSetconfigRsp == rsp);
   f.emit(paciasp);
   f.reference(aac);
   f.reference(aidl);
@@ -1031,6 +1097,7 @@ int main() {
   assert(found.gateMask == 7 && !found.conflictMask);
   assert(both.scan().conflictMask == SinkBit);
   assert(decoder.scan().conflictMask == DecoderBit);
+  checkAvdtScan();
   checkAdaptiveBounds();
   checkAdaptiveSepAndEquals();
   checkAdaptive();

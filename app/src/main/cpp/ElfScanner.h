@@ -61,8 +61,10 @@ struct AptxAdaptiveTargets {
   Address codecName{}, getTrackSampleRate{}, getTrackBitsPerSample{}, getTrackChannelCount{};
   Address a2dpCodecToHalConfig{}, btaAvVendorOffloadStart{};
   Address vendorInitCodecConfig{}, a2dpCodecEquals{};
+  Address avdtMsgPrsCfg{}, avdtMsgBldCfg{};
+  Address avdtSetconfigRej{}, avdtSetconfigRsp{};
   uint32_t aptxAdFoundMask{}, aptxAdConflictMask{};
-  static constexpr size_t hookCount = 17;
+  static constexpr size_t hookCount = 19;
   static constexpr uint32_t required = (1u << (hookCount + 1)) - 1;
   bool complete() const { return aptxAdFoundMask == required && !aptxAdConflictMask && layout.valid(); }
 };

@@ -57,7 +57,7 @@ internal object DiagnosticReportBuilder {
             appendLine("scan_bits=1:support 2:create 4:hal 8:sink 16:decoder 32:aac_ctor")
             appendLine("aptx_ad_bits=0:index 1:source 2:peer 3:rtp 4:equals 5:header 6:encoder " +
                 "7:adjust 8:bigdata 9:name 10:rate 11:depth 12:channels 13:hal 14:offload " +
-                "15:vendor_init 16:codec_equals 17:factory")
+                "15:vendor_init 16:codec_equals 17:factory 18:avdt_prs 19:avdt_bld")
             appendLine("gate_bits=1:aptX_HD 2:LHDCv5 4:Opus 8:LC3")
         }
         appendLine("\n[Diagnostic Log] ${logs.size}")
