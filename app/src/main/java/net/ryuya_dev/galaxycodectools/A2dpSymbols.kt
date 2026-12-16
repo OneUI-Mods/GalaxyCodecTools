@@ -4,6 +4,7 @@ import android.bluetooth.BluetoothCodecConfig
 import android.bluetooth.BluetoothCodecStatus
 import android.bluetooth.BluetoothDevice
 import org.luckypray.dexkit.DexKitBridge
+import java.lang.reflect.Executable
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
@@ -63,6 +64,33 @@ internal class A2dpSymbols(private val loader: ClassLoader) {
                 }
         }.sortedBy { it.parameterTypes.joinToString { type -> type.name } }
     }.getOrDefault(emptyList())
+
+    // ART が短いラッパーをインライン展開するため、世代ごとの呼び出し元を解決する。
+    fun inlineCallers(owner: String, name: String): List<Executable> {
+        val service = when (owner) {
+            "A2dpNativeInterface" -> "com.android.bluetooth.a2dp.A2dpService"
+            "A2dpSinkNativeInterface" -> "com.android.bluetooth.a2dpsink.A2dpSinkService"
+            else -> return emptyList()
+        }
+        val host = runCatching { loader.loadClass(service) }.getOrNull() ?: return emptyList()
+        val callers = linkedSetOf<Executable>()
+        // 一方のシグネチャに解決できない型があっても、もう一方の探索は続ける。
+        if (name == "init") {
+            runCatching { host.declaredConstructors }.getOrNull()?.let { callers.addAll(it) }
+        }
+        runCatching { host.declaredMethods }.getOrNull().orEmpty().filterTo(callers) { method ->
+            !Modifier.isStatic(method.modifiers) && !Modifier.isAbstract(method.modifiers) &&
+                !method.isBridge && when (name) {
+                    "init" -> method.name == "start"
+                    "getSupportedCodecTypes" -> owner == "A2dpNativeInterface" &&
+                        method.name == name && method.parameterCount == 0
+                    "cleanup" -> owner == "A2dpSinkNativeInterface" &&
+                        (method.name == "cleanup" || method.name == "stop")
+                    else -> false
+                }
+        }
+        return callers.toList()
+    }
 
     fun configPositions(method: Method): List<Int> = method.parameterTypes.withIndex()
         .filter { it.value == Array<BluetoothCodecConfig>::class.java }.map { it.index }

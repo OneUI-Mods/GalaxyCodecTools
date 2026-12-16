@@ -8,6 +8,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.LocalDateTime
 
 class CodecStatusChangesTest {
     private val adaptive = CodecDiagnostic(5, "AptX-Adaptive", 0xad00d7ffL, 2, 2, 2, 4201)
@@ -49,6 +50,51 @@ class CodecStatusChangesTest {
         assertTrue(parts.any { raw in it })
         assertTrue(nativeStatusParts("").isEmpty())
         assertEquals(listOf(900, 900, 1), nativeStatusParts("x".repeat(1801)).map { it.length })
+    }
+
+    @Test fun nativeInitKeepsShortLinesAndNumbersLongLinesWithoutLosingFields() {
+        for (status in listOf("", "state=installed", "x".repeat(900))) {
+            assertEquals(listOf(status), nativeInitLines(status))
+        }
+        val status = "state=installed;" + (1..160).joinToString(";") { "codec_${it}_hits=$it" }
+        val lines = nativeInitLines(status)
+        assertTrue(lines.size >= 3)
+        val restored = lines.mapIndexed { index, line ->
+            val prefix = "part=${index + 1}/${lines.size} "
+            assertTrue(line.startsWith(prefix))
+            if (index < lines.lastIndex) assertTrue(line.endsWith(';'))
+            val logged = DiagnosticText.format(LocalDateTime.now(), "W", "BT", "native_init", line)
+            assertTrue(logged.length < 1024 && logged.endsWith(line))
+            line.removePrefix(prefix)
+        }
+        assertEquals(status, restored.joinToString(""))
+    }
+
+    @Test fun summariesFillMissingTypesOnlyAndPublishChangesOnce() {
+        val summaries = CodecSummaries("", "", "")
+        assertTrue(summaries.recordPriorities("0=100") { "0=SBC" })
+        assertEquals("0=SBC", summaries.supported)
+        assertFalse(summaries.recordPriorities("0=100") { error("補完済み") })
+        summaries.recordSupported("0=SBC,1=AAC")
+        assertTrue(summaries.recordPriorities("0=200") { error("実測値を保持する") })
+        assertFalse(summaries.recordPriorities("") { error("空配列は無視する") })
+        assertEquals("0=200", summaries.priorities)
+        assertEquals("0=SBC,1=AAC", summaries.supported)
+        assertTrue(summaries.recordOffloading("1=150"))
+        assertFalse(summaries.recordOffloading("1=150"))
+        assertFalse(summaries.recordOffloading(""))
+        assertEquals("1=150", summaries.offloading)
+        val restored = CodecSummaries("", "0=100", "")
+        assertTrue(restored.recordPriorities("0=100") { "0=SBC" })
+        assertEquals("0=SBC", restored.supported)
+    }
+
+    @Test fun nativeInitClearsStaleOffloadButKeepsMeasuredTypes() {
+        val summaries = CodecSummaries("0=SBC,1=AAC", "0=100", "1=150")
+        summaries.recordInit("0=200", "") { error("実測値を保持する") }
+        assertEquals("0=200", summaries.priorities)
+        assertEquals("", summaries.offloading)
+        assertEquals("0=SBC,1=AAC", summaries.supported)
     }
 
     private class Service {

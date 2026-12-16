@@ -77,6 +77,48 @@ internal fun nativeStatusParts(status: String): List<String> = buildList {
     if (start < status.length) add(status.substring(start))
 }
 
+internal fun nativeInitLines(status: String): List<String> {
+    val parts = nativeStatusParts(status)
+    if (parts.size <= 1) return listOf(status)
+    return parts.mapIndexed { index, part -> "part=${index + 1}/${parts.size} $part" }
+}
+
+internal class CodecSummaries(supported: String, priorities: String, offloading: String) {
+    @Volatile var supported = supported
+        private set
+    @Volatile var priorities = priorities
+        private set
+    @Volatile var offloading = offloading
+        private set
+
+    // 実測値の反映と空欄の補完を直列化し、他のスレッドで取得した実測値を守る。
+    @Synchronized fun recordSupported(types: String) {
+        if (types.isNotBlank()) supported = types
+    }
+
+    // 初期化時の引数は確定値なので、空配列でも前回のオフロード対象などを残さない。
+    @Synchronized fun recordInit(priorities: String, offloading: String, fallback: () -> String) {
+        this.priorities = priorities
+        this.offloading = offloading
+        if (supported.isEmpty()) supported = fallback()
+    }
+
+    @Synchronized fun recordPriorities(summary: String, fallback: () -> String): Boolean {
+        if (summary.isEmpty()) return false
+        val types = supported.ifEmpty(fallback)
+        if (priorities == summary && supported == types) return false
+        priorities = summary
+        supported = types
+        return true
+    }
+
+    @Synchronized fun recordOffloading(summary: String): Boolean {
+        if (summary.isEmpty() || offloading == summary) return false
+        offloading = summary
+        return true
+    }
+}
+
 internal class CodecStatusChanges {
     private var previous: String? = null
     private var counters = emptyMap<String, Long>()
@@ -198,9 +240,11 @@ internal class A2dpHooks(
     @Volatile private var settings = disabled
     @Volatile private var retired = false
     @Volatile private var properties = SnapdragonGuard.properties()
-    @Volatile private var supported = previous?.getString("supportedCodecTypes").orEmpty()
-    @Volatile private var priorities = previous?.getString("prioritiesSummary").orEmpty()
-    @Volatile private var offloading = previous?.getString("offloadingSummary").orEmpty()
+    private val summaries = CodecSummaries(
+        previous?.getString("supportedCodecTypes").orEmpty(),
+        previous?.getString("prioritiesSummary").orEmpty(),
+        previous?.getString("offloadingSummary").orEmpty(),
+    )
     @Volatile private var sinkMode = previous?.sinkMode()
     @Volatile private var sinkOpusBaseline = previous?.getLong("sinkOpusBaseline", -1L) ?: -1L
     @Volatile private var sinkAacBaseline = previous?.getLong("sinkAacBaseline", -1L) ?: -1L
@@ -216,9 +260,12 @@ internal class A2dpHooks(
     private val retry = AdaptiveRetryController()
     @Volatile private var pending: AdaptiveRequest? = null
     private val lastNativeState = AtomicReference<String>()
+    private var deoptAttempts = 0
+    private var deoptimized = 0
 
     private fun reportRegistration(stage: String, found: Set<A2dpTarget>) {
-        context.diagnostic("java_hooks", "$stage count=${ids.size} ready=$hookReady missing=$missingHooks " +
+        context.diagnostic("java_hooks", "$stage count=${ids.size} ready=$hookReady deopt=$deoptimized/$deoptAttempts " +
+            "missing=$missingHooks " +
             "resolved=${found.joinToString { it.methodName }}")
     }
 
@@ -363,15 +410,15 @@ internal class A2dpHooks(
                 "state=partial", "state=signature_not_found" -> "W"
                 else -> "I"
             }
-            context.diagnostic("native_init", status, level)
+            nativeInitLines(status).forEach { context.diagnostic("native_init", it, level) }
         }
         return status
     }
 
     fun snapshot(status: String = nativeStatus()) = Snapshot(
-        nativeStatus = status, nativeEvents = bridge.events(), supportedCodecTypes = supported,
+        nativeStatus = status, nativeEvents = bridge.events(), supportedCodecTypes = summaries.supported,
         profileDiag = profileDiag.get(),
-        prioritiesSummary = priorities, offloadingSummary = offloading,
+        prioritiesSummary = summaries.priorities, offloadingSummary = summaries.offloading,
         hookReady = hookReady, snapdragonSupported = SnapdragonGuard.supported(properties),
         properties = properties.summary(), hooks = ids.joinToString(","), missingHooks = missingHooks, sinkMode = sinkMode,
         sinkOpusBaseline = sinkOpusBaseline, sinkAacBaseline = sinkAacBaseline,
@@ -398,11 +445,21 @@ internal class A2dpHooks(
         sync: Boolean = false, before: ((Chain) -> Unit)? = null,
         after: (Method, Chain, Any?) -> Any?,
     ) {
+        var registered = false
         resolver.nativeMethods(owner, name).forEachIndexed { position, method ->
             val suffix = if (position == 0) "" else ".overload$position"
-            register("codec.$owner.$name$suffix", method, sync, before) { chain, result ->
+            val success = register("codec.$owner.$name$suffix", method, sync, before) { chain, result ->
                 after(method, chain, result)
             }
+            if (success) registered = true
+        }
+        if (!registered) return
+        // 未コンパイルの場合は false が返る。例外が発生しても残りの呼び出し元を処理する。
+        for (caller in resolver.inlineCallers(owner, name)) {
+            deoptAttempts++
+            runCatching { module.deoptimize(caller) }
+                .onSuccess { if (it) deoptimized++ }
+                .onFailure { context.hookError("deopt.$owner.$name", it) }
         }
     }
 
@@ -418,12 +475,11 @@ internal class A2dpHooks(
             .onFailure { context.hookError(id, it) }.getOrDefault(original)
     }
 
-    private fun registerAround(id: String, method: Method, intercept: (Chain) -> Any?) {
+    private fun registerAround(id: String, method: Method, intercept: (Chain) -> Any?): Boolean =
         runCatching {
             module.hook(method).setId(id).intercept { chain -> intercept(chain) }
             ids.add(id)
-        }.onFailure { context.hookError(id, it) }
-    }
+        }.onFailure { context.hookError(id, it) }.isSuccess
 
     private fun registerSinkAutoOff(method: Method) {
         val id = A2dpTarget.AUTO_OFF.id
@@ -481,20 +537,18 @@ internal class A2dpHooks(
         registerNative(resolver, sourceOwner, "init", sync = true) { method, chain, result ->
             val (prioritySlot, offloadSlot) = resolver.configPositions(method)
             val configs = chain.args[prioritySlot]
-            priorities = summarize(configs)
-            offloading = summarize(chain.args[offloadSlot])
-            supported = fallbackTypes(configs)
+            summaries.recordInit(summarize(configs), summarize(chain.args[offloadSlot])) { fallbackTypes(configs) }
             if (getter != null) runCatching {
                 getter.isAccessible = true
                 CodecCompat.types(getter.invoke(chain.thisObject), settings.lhdcv5Supported)
-            }.getOrNull()?.takeIf { it.isNotBlank() }?.let { supported = it }
+            }.getOrNull()?.let(summaries::recordSupported)
             context.diagnostic("A2dpNativeInterface.init",
-                "priorities=$priorities offload=$offloading supported=$supported")
+                "priorities=${summaries.priorities} offload=${summaries.offloading} supported=${summaries.supported}")
             publish()
             result
         }
         registerNative(resolver, sourceOwner, "getSupportedCodecTypes", sync = true) { _, _, result ->
-            CodecCompat.types(result, settings.lhdcv5Supported).takeIf { it.isNotBlank() }?.let { supported = it }
+            summaries.recordSupported(CodecCompat.types(result, settings.lhdcv5Supported))
             publish()
             result
         }
@@ -533,13 +587,18 @@ internal class A2dpHooks(
         }
         resolved[A2dpTarget.AUTO_OFF]?.let { registerSinkAutoOff(it.method) }
         resolved[A2dpTarget.EVENT]?.let { registerCodecConfigEvent(it) }
+        // initNative 前の問い合わせは空配列をキャッシュするため、ここでは戻り値だけで補完する。
         hook(A2dpTarget.PRIORITIES, sync = true) { chain, result ->
             val s = settings
-            if (!s.masterEnabled) result else priorities(chain.thisObject!!, configs(result), s)
+            val output = if (!s.masterEnabled) result else priorities(chain.thisObject!!, configs(result), s)
+            if (summaries.recordPriorities(summarize(output)) { fallbackTypes(output) }) publish()
+            output
         }
         hook(A2dpTarget.OFFLOAD, sync = true) { chain, result ->
             val s = settings
-            if (!s.masterEnabled) result else offloading(chain.thisObject!!, configs(result), s)
+            val output = if (!s.masterEnabled) result else offloading(chain.thisObject!!, configs(result), s)
+            if (summaries.recordOffloading(summarize(output))) publish()
+            output
         }
         hook(A2dpTarget.SUPPORTED) { chain, result ->
             val s = settings
