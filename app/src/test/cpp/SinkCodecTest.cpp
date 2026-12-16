@@ -445,12 +445,12 @@ void checkAvdtDelegation(const AdaptiveInfo &info) {
   avdtSetconfigRejHook(nullptr, nullptr);
   assert(parsed == 2 && built == 2 && rejected == 3 && responded == 2);
   readStatus();
-  assert(status.find("aptx_ad_compat_level=2;aptx_ad_r22_peer_cap=1;") != status.npos);
+  assert(status.find("aptx_ad_compat_level=1;aptx_ad_r22_peer_cap=1;") != status.npos);
   const auto events = nativeEvents.read();
   assert(std::strstr(events.data(), "AD_COMPAT level=1 rej=c1/07"));
   assert(std::strstr(events.data(), "AVDT_REJ err=c1 param=07"));
   assert(std::strstr(events.data(), "AD_COMPAT ok level=1"));
-  assert(std::strstr(events.data(), "AD_COMPAT level=2 rej=00/00"));
+  assert(!std::strstr(events.data(), "AD_COMPAT level=2 rej=00/00"));
   assert(status.find("aptx_ad_prs_hits=1;aptx_ad_bld_hits=1;") != status.npos);
   assert(status.find("aptx_ad_avdt_rej_hits=2;aptx_ad_last_rej_err=0xc1;aptx_ad_last_rej_param=0x7;"
                      "aptx_ad_avdt_rsp_hits=1;aptx_ad_peer_losc=42;aptx_ad_peer_raw=2a00ffd7000000ad00f02e") != status.npos);
@@ -595,6 +595,51 @@ void checkPlaybackHooks() {
   assert(a2dpTransportStartRequestHook(nullptr, false) == 1 && halStartRequest.hits == 40);
   assert(halClientStartSessionHook(param) == -22 && halStartSession.hits == 41);
   unlockAptxAdaptive = true;
+  assert(status.find("hal_upd_cfg_atag=-1;hal_upd_cfg_ctype=-1;hal_upd_cfg_stag=-1;"
+                     "hal_start_ses_type=-1;hal_start_ses_atag=-1;hal_start_ses_ctype=-1;"
+                     "hal_start_ses_stag=-1;hal_start_ses_hz=-1;") != status.npos);
+
+  adaptive.halTransportOff = 0x20;
+  adaptive.halAudioTagOff = 0x78;
+  adaptive.halTransportAudioTagOff = 0x80;
+  uint8_t client[0x28]{}, transport[0x84]{2};
+  Info pointer = transport;
+  std::memcpy(client + 0x20, &pointer, sizeof(pointer));
+  transport[0x80] = 1;
+  transport[0x10] = 8;
+  transport[0x68] = 4;
+  auto setRate = [&](int rate) { std::memcpy(transport + 0x28, &rate, sizeof(rate)); };
+  setRate(48000);
+  originalStartSession = [](void *) { return -71; };
+  assert(halClientUpdateAudioConfigHook(client, transport + 8));
+  assert(halClientStartSessionHook(client) == -71);
+  readStatus();
+  assert(status.size() < 6144);
+  assert(status.find("hal_upd_cfg_atag=1;hal_upd_cfg_ctype=8;hal_upd_cfg_stag=4;"
+                     "hal_start_ses_type=2;hal_start_ses_atag=1;hal_start_ses_ctype=8;"
+                     "hal_start_ses_stag=4;hal_start_ses_hz=48000;") != status.npos);
+  setRate(44100);
+  assert(halClientStartSessionHook(client) == -71);
+  const auto failures = nativeEvents.read();
+  for (const auto line : {"HAL_UPD_CFG ok=1 atag=1 ctype=8 stag=4",
+                          "HAL_START_SES rc=-71 ses=2 atag=1 ctype=8 stag=4 hz=48000",
+                          "HAL_START_SES rc=-71 ses=2 atag=1 ctype=8 stag=4 hz=44100"})
+    assert(std::strstr(failures.data(), line));
+  originalStartSession = [](void *) { return 0; };
+  transport[0x68] = 2;
+  assert(!halClientStartSessionHook(client));
+  assert(halStartSession.snapshot().config.sampleRateHz == 0);
+  recordEvent("TEST", "marker");
+  const auto before = nativeEvents.read();
+  for (int i = 0; i < 40; ++i) assert(!halClientStartSessionHook(client));
+  assert(nativeEvents.read() == before);
+  transport[0x80] = 0;
+  assert(!halClientStartSessionHook(client));
+  assert(halStartSession.snapshot().config.codecType == -1);
+  std::memset(client, 0, sizeof(client));
+  assert(!halClientStartSessionHook(client));
+  assert(halStartSession.snapshot().config == HalConfig{});
+  adaptive.halTransportOff = adaptive.halAudioTagOff = adaptive.halTransportAudioTagOff = 0;
 }
 
 void checkAdaptiveHooks() {
@@ -874,7 +919,23 @@ int main() {
   assert(nullOrigHits == missing + 1 && std::string_view(halSkipReason.load()) == "no_target");
   originalUpdate = [](void *) {};
   offloadAptxHd = false;
+  const auto beforeSkip = nativeEvents.read();
   updateHal(nullptr);
-  assert(std::string_view(halSkipReason.load()) == "disabled");
+  assert(std::string_view(halSkipReason.load()) == "disabled" && nativeEvents.read() == beforeSkip);
+  static Address iface[9]{};
+  masterEnabled = ready = unlockAptxHd = offloadAptxHd = true;
+  targets.getInterface = reinterpret_cast<Address>(+[](int) -> const void * { return iface; });
+  targets.halInfo = 1;
+  const auto base = reinterpret_cast<Address>(iface);
+  image.readable[0] = {base, base + sizeof(iface)};
+  updateHal(nullptr);
+  assert(std::string_view(halSkipReason.load()) == "no_callback" && nativeEvents.read() == beforeSkip);
+  iface[8] = 1;
+  updateHal(nullptr);
+  assert(std::strstr(nativeEvents.read().data(), "HAL_UPD skip=not_code"));
+  recordEvent("TEST", "marker");
+  const auto after = nativeEvents.read();
+  updateHal(nullptr);
+  assert(nativeEvents.read() == after);
   checkCoreDiagnostics();
 }

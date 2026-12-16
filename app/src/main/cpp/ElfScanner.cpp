@@ -1180,6 +1180,67 @@ struct AdaptiveScan {
     }
   }
 };
+
+// 更新と開始の両方でクライアントと構成の配置が一致したときだけ公開する。
+void resolveHalOffsets(const Image &image, AptxAdaptiveTargets &out) {
+  const auto update = functionRange(image, out.halClientUpdateAudioConfig, 0x180);
+  const auto start = functionRange(image, out.halClientStartSession, 0x240);
+  if (!update.start || !start.start) return;
+  // 分岐を挟むため、引数レジスタと呼び出し先が保存するレジスタを区別する。
+  const auto clobbers = [](uint32_t op, unsigned reg) {
+    if ((op & 0x1c000000) != 0x14000000) return invalidatesPage(op, reg);
+    const bool call = (op & 0xfc000000) == 0x94000000 || (op & 0xfffffc1f) == 0xd63f0000;
+    return call && reg < 19;
+  };
+  Candidate transport{}, tag{};
+  bool selfArg = true, configArg = true;
+  unsigned savedConfig = 32;
+  for (auto pc = update.start; pc < update.end; pc += 4) {
+    const auto op = word(pc), rd = op & 31, rn = (op >> 5) & 31;
+    // x0 からポインタを取得し、直後にその先頭のセッション種別を読む。
+    if (selfArg && (op & 0xffc003e0) == 0xf9400000 && rd != 31 && update.contains(pc, 8) &&
+        (word(pc + 4) & 0xffffffe0) == (0x39400000 | (rd << 5)))
+      transport.record(((op >> 10) & 4095) * 8);
+    if ((op & 0xffc00000) == 0xb9400000 && ((configArg && rn == 1) || rn == savedConfig)) {
+      const auto offset = ((op >> 10) & 4095) * 4;
+      if (offset >= 0x60 && offset <= 0x90) tag.record(offset);
+    }
+    if (configArg && (op & 0xffffffe0) == 0xaa0103e0 && rd >= 19 && rd <= 28) savedConfig = rd;
+    else if (savedConfig < 31 && clobbers(op, savedConfig)) savedConfig = 32;
+    if (clobbers(op, 0)) selfArg = false;
+    if (clobbers(op, 1)) configArg = false;
+  }
+  const auto offset = transport.unique(), audioTag = tag.unique();
+  if (!offset || audioTag < 0x68) return;
+
+  // 開始側は x19 に退避した this を使う。大きなオフセットのレジスタ経由にも対応する。
+  selfArg = true;
+  bool savedSelf = false;
+  unsigned offsetReg = 32;
+  for (auto pc = start.start; pc < start.end; pc += 4) {
+    const auto op = word(pc), rd = op & 31;
+    if (selfArg && op == 0xaa0003f3) savedSelf = true;
+    else if (clobbers(op, 19)) savedSelf = false;
+    if (clobbers(op, 0)) selfArg = false;
+    if ((op & 0xffffffe0) == (0x52800000 | (offset << 5)) && rd != 31) offsetReg = rd;
+    else if (offsetReg < 31 && clobbers(op, offsetReg)) offsetReg = 32;
+    if (!savedSelf || rd == 31) continue;
+    const bool direct = (op & 0xffffffe0) == (0xf9400260 | ((offset / 8) << 10));
+    const bool indexed = offsetReg < 31 && (op & 0xffffffe0) == (0xf8606a60 | (offsetReg << 16));
+    if (!direct && !indexed) continue;
+    // タグが同じポインタから読まれ、先頭の種別から構成までの差が 8 バイトか確認する。
+    for (auto p = pc + 4; p - pc <= 0x40 && p < start.end; p += 4) {
+      const auto load = word(p);
+      if ((load & 0xffffffe0) == (0xb9400000 | (rd << 5) | (((audioTag + 8) / 4) << 10))) {
+        out.halTransportOff = offset;
+        out.halAudioTagOff = audioTag;
+        out.halTransportAudioTagOff = audioTag + 8;
+        return;
+      }
+      if ((load & 0xff000010) != 0x54000000 && invalidatesPage(load, rd)) break;
+    }
+  }
+}
 }
 
 AptxAdaptiveTargets resolveAptxAdaptive(const Image &image, const Targets &core,
@@ -1244,6 +1305,7 @@ AptxAdaptiveTargets resolveAptxAdaptive(const Image &image, const Targets &core,
   out.a2dpTransportStartRequest = playback(StartRequest);
   out.halClientUpdateAudioConfig = playback(UpdateConfig);
   out.halClientStartSession = playback(StartSession);
+  resolveHalOffsets(image, out);
   return out;
 }
 }

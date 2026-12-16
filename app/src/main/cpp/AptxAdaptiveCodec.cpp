@@ -326,8 +326,11 @@ void resetAptxAdaptiveNegotiation(const char *reason) {
   resetNegotiationLocked(reason);
 }
 
-uint8_t noteAptxAdaptiveAvdtResult(bool rejected, uint8_t errCode, uint8_t errParam, uint64_t nowMs) {
+uint8_t noteAptxAdaptiveAvdtResult(bool rejected, uint8_t errCode, uint8_t errParam,
+                                   uint8_t sigId, uint8_t label, uint64_t nowMs) {
   std::lock_guard lock(diagMutex);
+  // 内部エラーや要求を特定できない通知は相手からの構成拒否ではない。
+  if (rejected && (errCode < 0x10 || (!sigId && !label))) return diag.compatLevel;
   if (rejected) lastRejectMs = nowMs ? nowMs : monotonicNowMs();
   if (rejected && diag.compatLevel < 2) {
     ++diag.compatLevel;
@@ -361,13 +364,13 @@ bool captureAptxAdaptivePeerTlv(const uint8_t *tlv, size_t len, uint8_t sigId, u
   // 能力応答に拡張がなければ、以前の接続先の機能を引き継がない。
   if (capability || info[0] >= 18) {
     const auto ext = parseExtension(info);
+    if (!ext.hasPeerExt || diag.peerHasExt != ext.hasPeerExt || diag.peerCapExtVer != ext.peerCapExtVer ||
+        diag.peerSupFeatures != ext.peerSupFeatures)
+      diag.negotiatedFeatures = 0;
     diag.peerHasExt = ext.hasPeerExt;
     diag.peerCapExtVer = ext.peerCapExtVer;
     diag.peerSupFeatures = ext.peerSupFeatures;
     diag.peerR22Cap = diag.peerHasExt && diag.peerCapExtVer == 1 && (diag.peerSupFeatures & 0x80u) != 0;
-    diag.negotiatedFeatures = 0;
-    diag.negotiatedRateHz = 0;
-    diag.negotiatedMode = 0;
   }
   return true;
 }
@@ -473,7 +476,6 @@ void *createAptxAdaptive(int priority, AdaptiveAllocator allocate, uintptr_t con
   write(obj, 0, methods);
   setFormat(obj, layout.currentOff, defaultRate.flag);
   setFormat(obj, layout.capabilityOff, rateFlags(rateMask));
-  setFormat(obj, layout.selectableOff, rateFlags(rateMask));
   write(obj, layout.localOtaOff, buildAptxAdaptiveOta({defaultRate.mask, stereo}));
   return obj;
 }
@@ -498,7 +500,8 @@ bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAll
   // HAL が aptxMode に OR する先頭 2 バイトは常にゼロにする。
   std::array<uint8_t, 11> sinkCaps{};
   const auto state = adaptiveDiagSnapshot();
-  const int channelMode = state.negotiatedMode == 0x02 ? 4 : state.negotiatedMode == 0x04 ? 2 : 0;
+  // QTI の HAL はデュアルモノ以外をジョイントステレオとして受け取る。
+  const int channelMode = state.negotiatedMode == 0x04 ? 2 : 0;
   uint32_t halFeatures = 0;
   if (!useLegacyExtension(state)) {
     sinkCaps[2] = 1;
@@ -523,8 +526,11 @@ bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAll
   hal[0x20] = adaptivePcmBits;
   write(hal, 0x24, 0x1000);
   write(hal, 0x28, Ttp{20, 50, 20, 50, 20, 50});
-  auto ttp = negotiatedTtp.load();
-  std::memcpy(hal + 0x2e, &ttp, 6);
+  // オフロード側が最上位ビットを反転して復元するのは TTP だけ。
+  const auto packed = negotiatedTtp.load();
+  Ttp ttp{};
+  std::memcpy(ttp.data(), &packed, ttp.size());
+  for (size_t i = 0; i < ttp.size(); ++i) hal[0x2e + i] = static_cast<uint8_t>(ttp[i] ^ 0x80u);
   write(hal, 0x38, 255);
   write(hal, 0x40, data);
   write(hal, 0x48, data + sinkCaps.size());

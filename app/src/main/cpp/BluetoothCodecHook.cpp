@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <jni.h>
+#include <mutex>
 #include <new>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -92,7 +93,44 @@ struct PlaybackProbe {
     return lastEventMs.compare_exchange_strong(previous, now) || changed;
   }
 };
-PlaybackProbe offloadRequest, offloadResponse, a2dpStarted, halStartRequest, halUpdateConfig, halStartSession;
+PlaybackProbe offloadRequest, offloadResponse, a2dpStarted, halStartRequest;
+
+struct HalConfig {
+  int sessionType{-1}, audioTag{-1}, codecType{-1}, specificTag{-1}, sampleRateHz{-1};
+  bool operator==(const HalConfig &) const = default;
+
+  void readAudio(Info config, size_t tagOff) {
+    std::memcpy(&audioTag, config + tagOff, sizeof(audioTag));
+    if (audioTag != 1) return;
+    std::memcpy(&codecType, config + 8, sizeof(codecType));
+    std::memcpy(&specificTag, config + 0x60, sizeof(specificTag));
+  }
+};
+
+// 元の関数を呼ぶ間はロックせず、結果と呼び出し直前の構成を組にして公開する。
+struct HalProbe : PlaybackProbe {
+  std::mutex mutex;
+  HalConfig config{};
+
+  bool record(int result, bool failed, const HalConfig &sent) {
+    std::lock_guard lock(mutex);
+    ++hits;
+    const bool changed = config != sent;
+    config = sent;
+    return update(uint32_t(result), failed, !failed) || changed;
+  }
+
+  struct Snapshot {
+    uint64_t hits, failures;
+    int result;
+    HalConfig config;
+  };
+  Snapshot snapshot() {
+    std::lock_guard lock(mutex);
+    return {hits.load(), failures.load(), int32_t(last.load()), config};
+  }
+};
+HalProbe halUpdateConfig, halStartSession;
 std::atomic<uint8_t (*)(void *, Info, uint16_t, uint8_t *, uint8_t)> originalAvdtPrs{};
 std::atomic<void (*)(uint8_t **, const void *)> originalAvdtBld{};
 using SetconfigHandler = void (*)(void *, Info);
@@ -237,8 +275,10 @@ void avdtSetconfigRejHook(void *scb, Info data) {
     }
     if (adaptiveEnabled() && codec.adaptive()) {
       ++adRejHits;
-      noteAptxAdaptiveAvdtResult(true, data ? data[0] : 0, data ? data[1] : 0);
-      if (data) adLastRejection = fields;
+      if (data) {
+        noteAptxAdaptiveAvdtResult(true, data[0], data[1], data[4], data[2]);
+        adLastRejection = fields;
+      }
     }
     if (data)
       recordEvent("AVDT_REJ", "err=%02x param=%02x label=%u seid=%u sig=%u tx=%s", unsigned(data[0]),
@@ -307,20 +347,37 @@ uint8_t a2dpTransportStartRequestHook(void *self, bool lowLatency) {
 }
 
 bool halClientUpdateAudioConfigHook(void *self, const void *config) {
+  const bool observe = adaptiveEnabled();
+  HalConfig sent;
+  if (observe && config && adaptive.halAudioTagOff >= 0x68)
+    sent.readAudio(static_cast<Info>(config), adaptive.halAudioTagOff);
   const bool ok = delegate(originalUpdateConfig, self, config);
-  if (adaptiveEnabled()) {
-    ++halUpdateConfig.hits;
-    if (halUpdateConfig.update(ok, !ok, ok)) recordEvent("HAL_UPD_CFG", "ok=%d", ok);
-  }
+  if (observe && halUpdateConfig.record(ok, !ok, sent))
+    recordEvent("HAL_UPD_CFG", "ok=%d atag=%d ctype=%d stag=%d", ok,
+                sent.audioTag, sent.codecType, sent.specificTag);
   return ok;
 }
 
 int halClientStartSessionHook(void *self) {
-  const int rc = delegate(originalStartSession, self);
-  if (adaptiveEnabled()) {
-    ++halStartSession.hits;
-    if (halStartSession.update(uint32_t(rc), rc != 0, rc == 0)) recordEvent("HAL_START_SES", "rc=%d", rc);
+  const bool observe = adaptiveEnabled();
+  HalConfig sent;
+  if (observe && self && adaptive.halTransportOff && adaptive.halTransportAudioTagOff >= 0x70) {
+    Info transport;
+    std::memcpy(&transport, static_cast<Info>(self) + adaptive.halTransportOff, sizeof(transport));
+    if (transport) {
+      sent.sessionType = transport[0];
+      sent.readAudio(transport + 8, adaptive.halTransportAudioTagOff - 8);
+      if (sent.audioTag == 1) {
+        sent.sampleRateHz = 0;
+        if (sent.specificTag == 4)
+          std::memcpy(&sent.sampleRateHz, transport + 0x28, sizeof(sent.sampleRateHz));
+      }
+    }
   }
+  const int rc = delegate(originalStartSession, self);
+  if (observe && halStartSession.record(rc, rc != 0, sent))
+    recordEvent("HAL_START_SES", "rc=%d ses=%d atag=%d ctype=%d stag=%d hz=%d", rc,
+                sent.sessionType, sent.audioTag, sent.codecType, sent.specificTag, sent.sampleRateHz);
   return rc;
 }
 
@@ -548,20 +605,21 @@ void *createCodec(int index, int priority) noexcept {
 void updateHal(void *info) noexcept {
   ++halCalls;
   const auto skip = [](const char *reason) {
-    halSkipReason = reason;
-    recordEvent("HAL_UPD", "skip=%s", reason);
+    if (std::strcmp(halSkipReason.exchange(reason), reason))
+      recordEvent("HAL_UPD", "skip=%s", reason);
   };
   try {
     auto original = loadOriginal(originalUpdate);
     if (!original) return skip("no_target");
     original(info);
-    if (!enabled() || !unlockAptxHd || !offloadAptxHd) return skip("disabled");
+    if (!enabled() || !unlockAptxHd || !offloadAptxHd) return halSkipReason.store("disabled");
     if (!targets.getInterface || !targets.halInfo) return skip("no_target");
     const auto iface = reinterpret_cast<Address>(reinterpret_cast<GetInterface>(targets.getInterface)(3));
     if (!iface) return skip("no_iface");
     if (!image.canRead(iface, 0x40 + sizeof(Address))) return skip("unreadable");
     Address callback;
     std::memcpy(&callback, reinterpret_cast<const void *>(iface + 0x40), sizeof(callback));
+    if (!callback) return halSkipReason.store("no_callback");
     if (!image.isCode(callback)) return skip("not_code");
     reinterpret_cast<Update>(callback)(reinterpret_cast<void *>(targets.halInfo));
     ++halHits;
@@ -885,6 +943,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
   char buffer[8192];
   const auto response = offloadResponse.last.load(), started = a2dpStarted.last.load();
   const auto request = halStartRequest.last.load();
+  const auto update = halUpdateConfig.snapshot(), session = halStartSession.snapshot();
   const auto aac = aacSinkDiagSnapshot();
   const auto adRejection = adLastRejection.load();
   const auto diag = adaptiveDiagSnapshot();
@@ -942,7 +1001,10 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "hal_start_req_hits=%" PRIu64 ";hal_start_req_last_ack=%u;"
       "hal_upd_cfg_hits=%" PRIu64 ";hal_upd_cfg_fail=%" PRIu64 ";"
       "hal_start_ses_hits=%" PRIu64 ";hal_start_ses_fail=%" PRIu64 ";hal_start_ses_last_rc=%d;"
-      "hal_start_req_low_latency=%u;hal_upd_cfg_last_ok=%u;aptx_ad_hal_cap_ext_ver=%u;"
+      "hal_start_req_low_latency=%u;hal_upd_cfg_last_ok=%d;"
+      "hal_upd_cfg_atag=%d;hal_upd_cfg_ctype=%d;hal_upd_cfg_stag=%d;"
+      "hal_start_ses_type=%d;hal_start_ses_atag=%d;hal_start_ses_ctype=%d;hal_start_ses_stag=%d;"
+      "hal_start_ses_hz=%d;aptx_ad_hal_cap_ext_ver=%u;"
       "aptx_ad_hal_ch_mode=%d;aptx_ad_hal_features=0x%x",
       masterEnabled ? state.load() : "disabled", scanned ? image.buildId : "",
       active && ((scan.supported && originalSupport.load()) || (scan.inlineGates() && originalCreate.load())),
@@ -996,9 +1058,10 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       offloadRequest.hits.load(), offloadResponse.hits.load(), offloadResponse.failures.load(),
       response & 255, (response >> 8) & 255, a2dpStarted.hits.load(), a2dpStarted.failures.load(),
       started & 255, (started >> 8) & 255, halStartRequest.hits.load(), request & 255,
-      halUpdateConfig.hits.load(), halUpdateConfig.failures.load(), halStartSession.hits.load(),
-      halStartSession.failures.load(), int32_t(halStartSession.last.load()), request >> 8,
-      halUpdateConfig.last.load(), unsigned(diag.halCapExtVer), diag.halChannelMode, diag.halFeatures);
+      update.hits, update.failures, session.hits, session.failures, session.result, request >> 8, update.result,
+      update.config.audioTag, update.config.codecType, update.config.specificTag, session.config.sessionType,
+      session.config.audioTag, session.config.codecType, session.config.specificTag, session.config.sampleRateHz,
+      unsigned(diag.halCapExtVer), diag.halChannelMode, diag.halFeatures);
   if (length < 0 || size_t(length) >= sizeof(buffer)) return env->NewStringUTF("state=status_overflow");
   return env->NewStringUTF(buffer);
 }

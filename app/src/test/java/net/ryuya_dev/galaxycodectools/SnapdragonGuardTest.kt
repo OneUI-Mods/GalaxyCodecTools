@@ -64,8 +64,11 @@ class SnapdragonGuardTest {
 
     @Test fun staleReportCannotRestoreOldCompanionFailure() {
         val key = SnapdragonGuard.COMPANION_STATE
-        val report = "${SnapdragonGuard.COMPANION}=1\n$key=no_metamodule"
-        val current = mapOf(SnapdragonGuard.COMPANION to "", key to "")
+        val process = SnapdragonGuard.COMPANION_PROC
+        val report = "${SnapdragonGuard.COMPANION}=1\n$key=no_metamodule\n$process=unpatched_in_proc"
+        val current = mapOf(SnapdragonGuard.COMPANION to "", key to "", process to "")
+        assertEquals("", SnapdragonGuard.deviceProperties(current, report)[process])
+        assertEquals("verified", SnapdragonGuard.deviceProperties(current + (process to "verified"), report)[process])
         val props = SnapdragonGuard.deviceProperties(current, report)
         assertEquals("", props[key])
         assertEquals(CompanionState.INACTIVE, SnapdragonGuard.companionState(props))

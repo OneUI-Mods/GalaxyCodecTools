@@ -86,11 +86,27 @@ class DiagnosticReportBuilderTest {
             "offload_vsc_rejected(fail=3,st=0x12,sub=1)", "avdtp_start_failed(fail=4,st=5)"), failures)
     }
 
+    @Test fun sessionFailureIncludesOnlyObservedFields() {
+        val base = "hal_start_ses_fail=3;hal_start_ses_last_rc=-71"
+        fun hints(status: String, process: String = "") = DiagnosticReportBuilder.diagnosisHints(CodecSettings(),
+            Snapshot(pid = 1, nativeStatus = status, properties = "other=1\n${SnapdragonGuard.COMPANION_PROC}=$process"))
+        assertEquals(listOf("hal_process_unpatched"), hints("", "unpatched_in_proc"))
+        assertEquals(listOf("hal_process_unpatched",
+            "hal_start_session_failed(fail=3,rc=-71,ses=2,atag=1,ctype=8,stag=4,proc=unpatched_in_proc)"),
+            hints("$base;hal_start_ses_type=2;hal_start_ses_atag=1;hal_start_ses_ctype=8;hal_start_ses_stag=4",
+                "unpatched_in_proc"))
+        assertEquals(listOf("hal_start_session_failed(fail=3,rc=-71,atag=0)"),
+            hints("$base;hal_start_ses_type=-1;hal_start_ses_atag=0;hal_start_ses_ctype=;hal_start_ses_stag=-1", "none"))
+        assertEquals(listOf("hal_start_session_failed(fail=3,rc=-71,proc=verified)"),
+            hints("$base;aptx_ad_hal_proc=verified"))
+    }
+
     @Test fun playbackDiagnosticsStayOutOfAutomaticWrites() {
         val previous = Snapshot(pid = 1, updatedAt = 1, nativeStatus = "state=installed",
             nativeEvents = "1 0ms HOOK\n2 1ms AD_CFG")
         val playback = previous.copy(updatedAt = 2,
-            nativeStatus = "state=installed;rva_offload_rsp=0x123;offload_rsp_fail=2;hal_start_ses_fail=1",
+            nativeStatus = "state=installed;rva_offload_rsp=0x123;offload_rsp_fail=2;hal_start_ses_fail=1;" +
+                "hal_upd_cfg_atag=1;hal_start_ses_ctype=8;hal_start_ses_hz=48000",
             nativeEvents = "2 1ms AD_CFG\n3 2ms HAL_START_SES rc=-1\n4 3ms OFFLOAD_RSP op=0001")
         assertFalse(playback.forStorage(previous).needsWrite(previous))
         assertFalse(playback.copy(nativeEvents = "5 4ms HAL_UPD_CFG ok=0").forStorage(previous).needsWrite(previous))

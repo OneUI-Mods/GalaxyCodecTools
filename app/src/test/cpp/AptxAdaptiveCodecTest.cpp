@@ -215,9 +215,14 @@ void resetPeer() {
 void checkReconnect() {
   uint8_t tlv[]{7, 10, 0, 0xff, 0xd7, 0, 0, 0, 0xad, 0, 0xf0, 2};
   assert(captureAptxAdaptivePeerTlv(tlv, sizeof(tlv), 2, 100));
-  assert(noteAptxAdaptiveAvdtResult(true, 1, 2, 500) == 1);
-  assert(noteAptxAdaptiveAvdtResult(true, 1, 2, 700) == 2);
-  assert(noteAptxAdaptiveAvdtResult(true, 1, 2, 1000) == 2);
+  assert(noteAptxAdaptiveAvdtResult(true, 7, 0, 0, 0, 200) == 0);
+  assert(noteAptxAdaptiveAvdtResult(true, 7, 0, 3, 1, 300) == 0);
+  assert(noteAptxAdaptiveAvdtResult(true, 0xc2, 7, 0, 0, 400) == 0);
+  assert(noteAptxAdaptiveAvdtResult(true, 0xc2, 7, 3, 1, 500) == 1);
+  assert(noteAptxAdaptiveAvdtResult(true, 7, 0, 0, 0, 600) == 1);
+  assert(noteAptxAdaptiveAvdtResult(true, 0x81, 1, 3, 4, 700) == 2);
+  assert(noteAptxAdaptiveAvdtResult(true, 0x81, 1, 3, 4, 1000) == 2);
+  assert(noteAptxAdaptiveAvdtResult(true, 7, 0, 0, 0, 1500) == 2);
   tlv[10] = 0x10;
   assert(captureAptxAdaptivePeerTlv(tlv, sizeof(tlv), 3, 2000));
   tlv[10] = 0xf0;
@@ -226,7 +231,7 @@ void checkReconnect() {
   assert(captureAptxAdaptivePeerTlv(tlv, sizeof(tlv), 2, 16000));
   assert(!adaptiveDiagSnapshot().compatLevel);
   assert(std::strstr(nativeEvents.read().data(), "AD_COMPAT reset=reconnect prev=2"));
-  assert(noteAptxAdaptiveAvdtResult(true, 1, 2) == 1);
+  assert(noteAptxAdaptiveAvdtResult(true, 0xc2, 7, 3, 1) == 1);
   resetAptxAdaptiveNegotiation();
   assert(!adaptiveDiagSnapshot().compatLevel);
   const auto events = nativeEvents.read();
@@ -332,7 +337,10 @@ void checkCompatibility(uint8_t *obj) {
   checkHalExtension(1, 0x0f000087, 8);
   info[10] = 0x02;
   select(2, 0x10, 0x02);
-  checkHalExtension(1, 0x0f000087, 2, 4);
+  checkHalExtension(1, 0x0f000087, 2, 0);
+  info[10] = 0x04;
+  select(2, 0x10, 0x04);
+  checkHalExtension(1, 0x0f000087, 2, 2);
   info[10] = 0x22;
   select(2, 0x10, 0x20);
   checkHalExtension(1, 0x0f000087, 2);
@@ -340,7 +348,19 @@ void checkCompatibility(uint8_t *obj) {
   assert(select(1, 0x40, 0x08)[19] == 0x97);
   checkHalExtension(1, 0x0f000097);
   checkHalExtension(1, 0x0f000087, 8);
-  assert(noteAptxAdaptiveAvdtResult(true, 0xc1, 7) == 1);
+  capture(12);
+  const auto repeated = adaptiveDiagSnapshot();
+  assert(repeated.negotiatedFeatures == 0x0f000097 && repeated.negotiatedRateHz == 44100 &&
+         repeated.negotiatedMode == 8);
+  tlv[20] ^= 1;
+  capture(3);
+  const auto changed = adaptiveDiagSnapshot();
+  assert(!changed.negotiatedFeatures && changed.negotiatedRateHz == 44100 && changed.negotiatedMode == 8);
+  capture(12);
+  assert(!adaptiveDiagSnapshot().negotiatedRateHz && !adaptiveDiagSnapshot().negotiatedMode);
+  tlv[20] ^= 1;
+  capture(12);
+  assert(noteAptxAdaptiveAvdtResult(true, 0xc1, 7, 3, 1) == 1);
   capture(12);
   assert(adaptiveDiagSnapshot().compatLevel == 1);
   // R2.1 の送信機能と受信側固有の上位ビットを合成する。
@@ -348,8 +368,8 @@ void checkCompatibility(uint8_t *obj) {
   assert(select(8, 0x20, 0x08)[19] == 0x83);
   assert(select(1, 0x10, 0x08)[19] == 0x83);
   assert(noteAptxAdaptiveAvdtResult(false, 0, 0) == 1);
-  assert(noteAptxAdaptiveAvdtResult(true, 0xc1, 7) == 2);
-  assert(noteAptxAdaptiveAvdtResult(true, 0xc1, 7) == 2);
+  assert(noteAptxAdaptiveAvdtResult(true, 0xc1, 7, 3, 1) == 2);
+  assert(noteAptxAdaptiveAvdtResult(true, 0xc1, 7, 3, 1) == 2);
   assert(peer(obj, info.data()) && load<int>(obj + verified.selectableOff + 8) == 2);
   wire = select(0, 0x10, 0x08);
   assert(!wire[18] && wire[19] == 0xaa && !adaptiveDiagSnapshot().negotiatedFeatures);
@@ -370,7 +390,7 @@ void checkCompatibility(uint8_t *obj) {
   tlv[20] = 0x07;
   capture(2);
   assert(!adaptiveDiagSnapshot().compatLevel);
-  assert(noteAptxAdaptiveAvdtResult(true, 0xc1, 7) == 1);
+  assert(noteAptxAdaptiveAvdtResult(true, 0xc1, 7, 3, 1) == 1);
   wire = select(0, 0x10, 0x08);
   assert(load<uint32_t>(wire.data() + 19) == 0x0f000003);
   resetAptxAdaptiveNegotiation("disconnected");
@@ -396,10 +416,11 @@ void checkNegotiation(uint8_t *obj, const uintptr_t *original, uint8_t success, 
     for (auto offset : {verified.currentOff, verified.capabilityOff, verified.selectableOff})
       assert(load<int>(obj + offset + 12) == 2);
   };
-  checkDepth();
-  auto info = buildAptxAdaptiveOta({0x70, 0x0e, {10, 20, 30, 40, 50, 60}});
+  for (auto offset : {8, 12, 16}) assert(!load<int>(obj + verified.selectableOff + offset));
+  auto info = buildAptxAdaptiveOta({0x70, 0x0e, {0x53, 0x53, 0xfa, 0x7d, 0x64, 0x7d}});
   info[0] = 41;
-  assert(peer(obj, info.data()) && load<int>(obj + 0xe8) == 11);
+  assert(peer(obj, info.data()) && load<int>(obj + verified.selectableOff + 8) == 11);
+  assert(load<int>(obj + verified.selectableOff + 16) == 2);
   checkDepth();
   assert(load<AdaptiveInfo>(obj + 0x1b4) == info);
   AdaptiveInfo result{};
@@ -484,8 +505,10 @@ void checkVtables() {
   auto status = create(true);
   auto legacy = create(false);
   assert(status && legacy);
-  checkCompatibility(status);
+  for (auto obj : {status, legacy})
+    for (auto offset : {8, 12, 16}) assert(!load<int>(obj + verified.selectableOff + offset));
   checkNegotiation(status, original, 0, 0xc1);
+  checkCompatibility(status);
   checkNegotiation(legacy, original, 1, 0);
   ::operator delete(status);
   ::operator delete(legacy);
@@ -547,7 +570,7 @@ int main() {
   checkSourceCapsAndEquals();
   checkWire();
   resetPeer();
-  checkHal(defaultTtp, 0);
+  checkHal({197, 228, 228, 228, 228, 228}, 0);
   checkVtables();
-  checkHal({10, 20, 30, 40, 50, 60}, 2);
+  checkHal({0xd3, 0xd3, 0x7a, 0xfd, 0xe4, 0xfd}, 2);
 }

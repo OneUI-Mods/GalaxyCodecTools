@@ -30,8 +30,21 @@ internal object DiagnosticReportBuilder {
             add("native_adaptive_not_ready(fail=${status["ad_fail_step"] ?: "none"})")
         if (enabled && status["aptx_ad_ready"] == "1" && 5 !in CodecEvidence.from(snapshot).supported)
             add("bt_toggle_required")
-        if (hits("hal_start_ses_fail") > 0)
-            add("hal_start_session_failed(fail=${hits("hal_start_ses_fail")},rc=${status["hal_start_ses_last_rc"] ?: "?"})")
+        val process = snapshot.properties.lineSequence()
+            .firstOrNull { it.startsWith("${SnapdragonGuard.COMPANION_PROC}=") }
+            ?.substringAfter('=')?.trim()?.ifBlank { null } ?: status["aptx_ad_hal_proc"]?.trim()
+        if (process == "unpatched_in_proc") add("hal_process_unpatched")
+        if (hits("hal_start_ses_fail") > 0) {
+            add(buildString {
+                append("hal_start_session_failed(fail=${hits("hal_start_ses_fail")},rc=${status["hal_start_ses_last_rc"] ?: "?"}")
+                for (field in listOf("type", "atag", "ctype", "stag")) {
+                    val value = status["hal_start_ses_$field"]?.toIntOrNull() ?: continue
+                    if (value >= 0) append(",${if (field == "type") "ses" else field}=$value")
+                }
+                if (!process.isNullOrBlank() && process != "none" && process != "-1") append(",proc=$process")
+                append(')')
+            })
+        }
         if (hits("hal_upd_cfg_fail") > 0)
             add("hal_update_config_failed(fail=${hits("hal_upd_cfg_fail")})")
         if (hits("offload_rsp_fail") > 0)

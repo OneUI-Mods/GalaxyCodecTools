@@ -233,7 +233,23 @@ void checkPlaybackDiagnostics() {
   function({pending, busy});
   const auto request = function({pending, busy, "bluetooth-a2dp-aidl"});
   const auto update = function({"provider_->UpdateAudioConfig SessionType={}", "transport_->UpdateAudioConfig SessionType={}"});
+  --f.used;
+  f.emit(0xaa0103f5);
+  f.emit(0xf95e3808);
+  f.emit(0x39400108);
+  const auto configLoad = f.used;
+  f.emit(0xb9407ab9);
+  f.emit(0xd65f03c0);
   const auto session = function({"default_audio_config={}", ": Unsupported CodecSpecific="});
+  --f.used;
+  f.emit(0xaa0003f3);
+  f.emit(0x52878e19);
+  f.emit(0xd503201f);
+  const auto transportLoad = f.used;
+  f.emit(0xf8796a68);
+  f.emit(0x39400109);
+  f.emit(0xb9408116);
+  f.emit(0xd65f03c0);
   function({"default_audio_config={}"});
   function({": Unsupported CodecSpecific="});
   for (bool delayed : {false, true}) {
@@ -241,7 +257,21 @@ void checkPlaybackDiagnostics() {
     assert(t.btaAvOffloadRsp == response && t.btifA2dpOnStarted == started);
     assert(t.a2dpTransportStartRequest == request && t.halClientUpdateAudioConfig == update);
     assert(t.halClientStartSession == session && !t.aptxAdConflictMask && !t.aptxAdFoundMask);
+    assert(t.halTransportOff == 0x3c70 && t.halAudioTagOff == 0x78 && t.halTransportAudioTagOff == 0x80);
   }
+  for (auto index : {configLoad - 1, configLoad, transportLoad - 2, transportLoad, transportLoad + 2}) {
+    f.code[index] ^= 1u << 10;
+    const auto t = resolveAptxAdaptive(f.image(), {});
+    assert(!t.halTransportOff && !t.halAudioTagOff && !t.halTransportAudioTagOff);
+    f.code[index] ^= 1u << 10;
+  }
+  // 即値を入れたレジスタが上書きされた場合は追跡を打ち切る。
+  f.code[transportLoad - 1] = movSize(8) | 25;
+  assert(!resolveAptxAdaptive(f.image(), {}).halTransportOff);
+  f.code[transportLoad] = 0xf95e3a68;
+  f.code[configLoad] = 0xb9407839;
+  f.code[configLoad - 3] = 0xd503201f;
+  assert(resolveAptxAdaptive(f.image(), {}).halTransportAudioTagOff == 0x80);
   function({"## ON A2DP STARTED ## peer {} p_av_start:{}"});
   const auto ambiguous = resolveAptxAdaptive(f.image(), {.avdtSetconfigRej = response}, true);
   assert(!ambiguous.btifA2dpOnStarted && !ambiguous.btaAvOffloadRsp && !ambiguous.aptxAdConflictMask);
