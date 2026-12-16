@@ -22,9 +22,13 @@ internal data class Snapshot(
     val sinkAacBaseline: Long = -1L,
     val missingHooks: String = "",
     val settingsState: String = "",
+    val nativeEvents: String = "",
 ) {
+    fun needsWrite(previous: Snapshot) = previous.updatedAt == 0L || copy(updatedAt = previous.updatedAt) != previous
+
     fun bundle() = Bundle().apply {
-        putString("nativeStatus", DiagnosticText.clean(nativeStatus))
+        putString("nativeStatus", DiagnosticText.clean(nativeStatus).take(6144))
+        putString("nativeEvents", DiagnosticText.clean(nativeEvents).take(4096))
         putString("supportedCodecTypes", DiagnosticText.clean(supportedCodecTypes))
         putString("prioritiesSummary", DiagnosticText.clean(prioritiesSummary))
         putString("offloadingSummary", DiagnosticText.clean(offloadingSummary))
@@ -45,14 +49,14 @@ internal data class Snapshot(
 
     companion object {
         fun from(data: Bundle): Snapshot {
-            fun field(key: String) = DiagnosticText.clean(data.getString(key).orEmpty()).take(4096)
+            fun field(key: String, limit: Int = 4096) = DiagnosticText.clean(data.getString(key).orEmpty()).take(limit)
             return Snapshot(
-                field("nativeStatus"), field("supportedCodecTypes"),
+                field("nativeStatus", 6144), field("supportedCodecTypes"),
                 field("prioritiesSummary"), field("offloadingSummary"),
                 data.getBoolean("hookReady"), data.getBoolean("snapdragonSupported"),
                 data.getInt("pid"), data.getLong("updatedAt"), field("properties"), field("hooks"),
                 data.sinkMode(), data.getLong("sinkOpusBaseline", -1L), data.getLong("sinkAacBaseline", -1L),
-                field("missingHooks"), field("settingsState").take(64),
+                field("missingHooks"), field("settingsState").take(64), field("nativeEvents"),
             )
         }
     }
@@ -132,11 +136,20 @@ internal class ConfigStore(context: Context) {
     fun snapshot() = Snapshot.from(bundleOfValues(reports.all))
 
     fun reportSettings(state: String) = synchronized(reports) {
-        reports.edit().putString("settingsState", state).apply()
+        if (reports.getString("settingsState", "") != state) reports.edit().putString("settingsState", state).apply()
     }
 
-    fun report(s: Snapshot) {
+    fun report(report: Snapshot) = synchronized(reports) {
+        val previous = snapshot()
+        // Bluetooth 側から省略される設定アプリの状態は保存済みの値を維持する。
+        val s = report.copy(
+            nativeStatus = DiagnosticText.clean(report.nativeStatus).take(6144),
+            nativeEvents = DiagnosticText.clean(report.nativeEvents).take(4096),
+            settingsState = DiagnosticText.clean(report.settingsState).take(64).ifEmpty { previous.settingsState },
+        )
+        if (!s.needsWrite(previous)) return@synchronized
         reports.edit()
+            .putString("nativeEvents", s.nativeEvents)
             .putString("nativeStatus", s.nativeStatus)
             .putString("supportedCodecTypes", s.supportedCodecTypes)
             .putString("prioritiesSummary", s.prioritiesSummary)

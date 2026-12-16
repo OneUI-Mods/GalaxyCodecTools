@@ -23,6 +23,10 @@ struct AacConfig {
   bool operator==(const AacConfig &) const = default;
 };
 
+enum class AacLatmError : uint8_t {
+  None, InvalidArgs, MuxHeader, Asc, NoFallback, PayloadLen, TailMismatch, PayloadRead
+};
+
 // 同期語のない AudioMuxElement を一つずつ扱う。単一の AAC-LC ストリームに限定する。
 class AacLatmParser {
   class Bits {
@@ -93,7 +97,9 @@ class AacLatmParser {
     return config.sampleRate != 0;
   }
 
-  static bool readMux(Bits &bits, Mux &mux) {
+  AacLatmError error{};
+
+  bool readMux(Bits &bits, Mux &mux) {
     uint32_t version, ignored;
     if (!bits.read(1, version) ||
         (version && (!bits.expect(1, 0) || !bits.latmValue(ignored))))
@@ -101,6 +107,7 @@ class AacLatmParser {
     // 全ストリーム同時刻、サブフレーム・プログラム・レイヤーは各一つ。
     if (!bits.expect(1, 1) || !bits.expect(6 + 4 + 3, 0))
       return false;
+    error = AacLatmError::Asc;
     uint32_t ascBits = 0;
     if (version && (!bits.latmValue(ascBits) || ascBits > bits.remaining()))
       return false;
@@ -111,6 +118,7 @@ class AacLatmParser {
     if (version && (ascBits < consumed || !bits.skip(ascBits - consumed)))
       return false;
 
+    error = AacLatmError::MuxHeader;
     uint32_t other, crc;
     if (!bits.expect(3, 0) || !bits.skip(8) || !bits.read(1, other))
       return false;
@@ -132,14 +140,17 @@ class AacLatmParser {
   }
 
 public:
-  void reset() noexcept { cached = {}; }
+  void reset() noexcept { cached = {}; error = {}; }
+  AacLatmError lastError() const noexcept { return error; }
   const AacConfig &config() const noexcept { return cached.config; }
 
   bool parse(const uint8_t *data, size_t size, std::span<uint8_t> output, size_t &length,
              AacConfig fallback = {}) noexcept {
     length = 0;
+    error = AacLatmError::InvalidArgs;
     if (!data || !size || size > UINT16_MAX)
       return false;
+    error = AacLatmError::MuxHeader;
     Bits bits(data, size);
     Mux next = cached;
     uint32_t same;
@@ -150,11 +161,13 @@ public:
         return false;
     } else if (!next.config.sampleRate) {
       // 接続途中で受信を始めた場合だけ、選択済みの CIE で初期設定を補う。
+      error = AacLatmError::NoFallback;
       if (!fallback.sampleRate)
         return false;
       next.config = fallback;
     }
 
+    error = AacLatmError::PayloadLen;
     size_t bytes = 0;
     uint32_t part;
     do {
@@ -166,11 +179,13 @@ public:
     } while (part == 255);
     if (!bytes)
       return false;
+    error = AacLatmError::TailMismatch;
     const auto tail = bits.remaining() - bytes * 8;
     if (tail < next.otherBits || tail - next.otherBits >= 8)
       return false;
 
     // ペイロード先頭がバイト境界にない場合も、上位ビットから順に取り出す。
+    error = AacLatmError::PayloadRead;
     for (size_t i = 0; i < bytes; ++i) {
       uint32_t byte;
       if (!bits.read(8, byte))
@@ -179,6 +194,7 @@ public:
     }
     // 切り詰められた新設定で継続パケットの復号を壊さない。
     cached = next;
+    error = AacLatmError::None;
     length = bytes;
     return true;
   }

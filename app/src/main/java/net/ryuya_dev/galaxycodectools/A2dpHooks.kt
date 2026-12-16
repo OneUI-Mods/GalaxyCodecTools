@@ -20,6 +20,7 @@ import android.os.SystemClock
 import io.github.libxposed.api.XposedInterface.Chain
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 private typealias Config = BluetoothCodecConfig
@@ -56,7 +57,10 @@ internal data class CodecDiagnostic(
     val sampleRate: Int, val bitsPerSample: Int, val channelMode: Int, val priority: Int,
 ) {
     private fun format() = "sampleRate=$sampleRate bitsPerSample=$bitsPerSample channelMode=$channelMode priority=$priority"
-    fun preference() = "index=$index extendedCodecId=${extendedCodecId ?: "-"} ${format()}"
+    fun preference(vararg specific: Long) = buildString {
+        append("index=$index extendedCodecId=${extendedCodecId ?: "-"} ${format()}")
+        specific.forEachIndexed { slot, value -> if (value != 0L) append(" cs${slot + 1}=$value") }
+    }
     fun current() = "index=$index name=$name ${format()}"
     fun selectable() = "$index:$name:$sampleRate:$channelMode"
 }
@@ -74,12 +78,47 @@ internal fun nativeStatusParts(status: String): List<String> = buildList {
 }
 
 internal class CodecStatusChanges {
-    private val previous = AtomicReference<String>()
+    private var previous: String? = null
+    private var counters = emptyMap<String, Long>()
+    private var sequence = 0L
+    private var loggedFields = emptySet<String>()
 
-    fun changed(current: CodecDiagnostic?, selectable: List<CodecDiagnostic>, raw: Int, normalized: Int): String? {
+    // スナップショットには全項目を残し、永続ログには初回以降の変更項目だけを追記する。
+    @Synchronized fun nativeChanges(status: String): String {
+        val fields = status.split(';').toSet()
+        val delta = fields.filter { it.startsWith("state=") || it !in loggedFields }
+        loggedFields = fields
+        return delta.joinToString(";").ifEmpty { "unchanged" }
+    }
+
+    @Synchronized fun recentEvents(events: String): List<String> {
+        val lines = events.lineSequence().mapNotNull { line ->
+            line.substringBefore(' ').toLongOrNull()?.let { it to line }
+        }.toList()
+        val latest = lines.lastOrNull()?.first ?: return emptyList()
+        val after = if (latest < sequence) 0L else sequence
+        sequence = latest
+        return lines.filter { it.first > after }.takeLast(4).map { it.second }
+    }
+
+    @Synchronized fun changed(
+        current: CodecDiagnostic?, selectable: List<CodecDiagnostic>, raw: Int, normalized: Int,
+        nativeStatus: String = "",
+    ): String? {
         val summary = "raw=$raw normalized=$normalized current=[${current?.current() ?: "-"}] " +
             "selectable=[${selectable.joinToString(",") { it.selectable() }}]"
-        return summary.takeIf { previous.getAndSet(it) != it }
+        val next = nativeStatus.split(';').mapNotNull {
+            val key = it.substringBefore('=')
+            if (key.endsWith("_fail") || key == "avdt_rej_hits" || key == "aptx_ad_avdt_rej_hits" ||
+                key == "sink_aac_input_timeout" || key == "null_orig_hits") {
+                it.substringAfter('=').toLongOrNull()?.let { count -> key to count }
+            } else null
+        }.toMap()
+        val increased = next.any { (key, value) -> value > (counters[key] ?: 0L) }
+        counters = next
+        val changed = previous != summary
+        previous = summary
+        return summary.takeIf { changed || increased }
     }
 }
 
@@ -110,6 +149,8 @@ internal class A2dpHooks(
     val hookReady get() = hooksReady(ids)
     private val missingHooks get() = (expectedHooks - hookNames(ids)).joinToString(",")
     private val codecStatusChanges = CodecStatusChanges()
+    private var lastEffective: String? = null
+    private val warnedEnabled = AtomicBoolean()
     private val lastNativeState = AtomicReference<String>()
 
     private fun reportRegistration(stage: String, found: Set<A2dpTarget>) {
@@ -139,9 +180,9 @@ internal class A2dpHooks(
         cache.retire()
         handler.removeCallbacksAndMessages(null)
         if (receiverRegistered) runCatching { context.unregisterReceiver(receiver) }
-            .onFailure { hookWarning("unregisterReceiver", it) }
+            .onFailure { context.hookError("unregisterReceiver", it) }
         runCatching { context.contentResolver.unregisterContentObserver(observer) }
-            .onFailure { hookWarning("unregister", it) }
+            .onFailure { context.hookError("unregister", it) }
     }
 
     // 実行元は BLUETOOTH_CONNECT を持つ Bluetooth プロセス。
@@ -191,8 +232,7 @@ internal class A2dpHooks(
                 SinkAction.NONE -> if (requestedSinkCodecs != null) requestedSinkCodecs = next.sinkCodecs
             }
         }.onFailure {
-            context.diagnostic("InstantProfile", it.javaClass.name, "W")
-            hookWarning("InstantProfile", it)
+            context.hookError("InstantProfile", it)
         }
         publish()
     }
@@ -205,11 +245,11 @@ internal class A2dpHooks(
     @Synchronized private fun refresh(initial: CodecSettings? = null): Boolean {
         if (retired) return false
         val requested = initial ?: readSettings()
-        val next = requested.copy(unlockAptxAdaptive = requested.unlockAptxAdaptive &&
-            SnapdragonGuard.aptxAdaptiveCompanionActive(properties))
+        val companion = SnapdragonGuard.aptxAdaptiveCompanionActive(properties)
+        val next = requested.copy(unlockAptxAdaptive = requested.unlockAptxAdaptive && companion)
         runCatching { bridge.configure(next) }.onFailure {
             settings = disabled
-            context.diagnostic("native_configure", it.javaClass.name, "E")
+            context.diagnostic("native_configure", it.diagnosticSummary(), "E")
             hookWarning("configure", it)
             return false
         }
@@ -223,6 +263,23 @@ internal class A2dpHooks(
             unlockOpus = next.unlockOpus && status.contains("create_codec=1"),
             offloadAptxHd = next.offloadAptxHd && status.contains("update_hal=1"),
         )
+        val ready = if (status.contains("aptx_ad_ready=1")) 1 else 0
+        fun flag(request: Boolean, active: Boolean) = if (request == active) "$active" else "$active(requested=$request)"
+        val effective = with(settings) {
+            "master=${flag(requested.masterEnabled, masterEnabled)} " +
+                "ad=${flag(requested.unlockAptxAdaptive, masterEnabled && unlockAptxAdaptive)}(companion=$companion,ready=$ready) " +
+                "hd=${flag(requested.unlockAptxHd, masterEnabled && unlockAptxHd)}" +
+                "(offload=${flag(requested.offloadAptxHd, masterEnabled && unlockAptxHd && offloadAptxHd)}) " +
+                "lhdc=${flag(requested.unlockLhdcv5, masterEnabled && unlockLhdcv5)} " +
+                "opus=${flag(requested.unlockOpus, masterEnabled && unlockOpus)} " +
+                "aacOffload=${flag(requested.offloadAac, masterEnabled && offloadAac)} " +
+                "ldacOffload=${flag(requested.offloadLdac, masterEnabled && offloadLdac)} " +
+                "sink=${flag(requested.a2dpSinkMode, sinkEnabled)} preset=$preset"
+        }
+        if (effective != lastEffective) {
+            lastEffective = effective
+            context.diagnostic("settings_effective", effective)
+        }
         return true
     }
 
@@ -240,22 +297,25 @@ internal class A2dpHooks(
         return status
     }
 
-    fun snapshot() = Snapshot(
-        nativeStatus = nativeStatus(), supportedCodecTypes = supported,
+    fun snapshot(status: String = nativeStatus()) = Snapshot(
+        nativeStatus = status, nativeEvents = bridge.events(), supportedCodecTypes = supported,
         prioritiesSummary = priorities, offloadingSummary = offloading,
         hookReady = hookReady, snapdragonSupported = SnapdragonGuard.supported(properties),
         properties = properties.summary(), hooks = ids.joinToString(","), missingHooks = missingHooks, sinkMode = sinkMode,
         sinkOpusBaseline = sinkOpusBaseline, sinkAacBaseline = sinkAacBaseline,
     )
 
-    fun publish(codecStatus: String? = null) {
+    fun publish(codecStatus: String? = null, status: String? = null) {
         if (retired) return
-        val report = snapshot()
+        val report = snapshot(status ?: nativeStatus())
         if (codecStatus != null) {
             context.diagnostic("codec_status", codecStatus)
             // ログの 1 行上限を超えるため、同じ瞬間のネイティブ情報を分割して残す。
-            nativeStatusParts(report.nativeStatus).forEachIndexed { index, part ->
+            nativeStatusParts(codecStatusChanges.nativeChanges(report.nativeStatus)).forEachIndexed { index, part ->
                 context.diagnostic("codec_native", "part=${index + 1} $part")
+            }
+            codecStatusChanges.recentEvents(report.nativeEvents).forEach {
+                context.diagnostic("codec_native_event", it)
             }
         }
         context.exchange("report", report.bundle())
@@ -280,15 +340,15 @@ internal class A2dpHooks(
     ) {
         runCatching {
             module.hook(method).setId(id).intercept { chain ->
-                if (sync && !retired) runCatching { refresh() }.onFailure { hookWarning("refresh", it) }
-                if (before != null && !retired) runCatching { before(chain) }.onFailure { hookWarning(id, it) }
+                if (sync && !retired) runCatching { refresh() }.onFailure { context.hookError("refresh", it) }
+                if (before != null && !retired) runCatching { before(chain) }.onFailure { context.hookError(id, it) }
                 // 純正処理は一度だけ実行する。追加処理が失敗したら元の戻り値を維持する。
                 val original = chain.proceed()
                 if (retired) original else runCatching { after(chain, original) }
-                    .onFailure { hookWarning(id, it) }.getOrDefault(original)
+                    .onFailure { context.hookError(id, it) }.getOrDefault(original)
             }
             ids.add(id)
-        }.onFailure { hookWarning(id, it) }
+        }.onFailure { context.hookError(id, it) }
     }
 
     private fun registerSinkAutoOff(method: Method) {
@@ -300,7 +360,7 @@ internal class A2dpHooks(
             }
             ids.add(id)
         }.onFailure {
-            if (it !is ClassNotFoundException && it !is NoSuchMethodException) hookWarning(id, it)
+            if (it !is ClassNotFoundException && it !is NoSuchMethodException) context.hookError(id, it)
         }
     }
 
@@ -316,7 +376,7 @@ internal class A2dpHooks(
 
     @Synchronized fun install(initial: CodecSettings?, onReady: () -> Unit) {
         if (retired) return
-        runCatching { refresh(initial) }.onFailure { hookWarning("refresh", it) }
+        runCatching { refresh(initial) }.onFailure { context.hookError("refresh", it) }
         val resolver = A2dpSymbols(loader)
         val direct = A2dpTarget.entries.mapNotNull { target ->
             resolver.lookup(target)?.let { target to it }
@@ -325,7 +385,8 @@ internal class A2dpHooks(
         resolver.codecPreference()?.let { method ->
             register("codec.A2dpService.setCodecConfigPreference", method, before = { chain ->
                 val config = chain.args[1] as? Config ?: return@register
-                context.diagnostic("codec_preference", describe(config).preference())
+                context.diagnostic("codec_preference", describe(config).preference(
+                    config.codecSpecific1, config.codecSpecific2, config.codecSpecific3, config.codecSpecific4))
             })
         }
         registerNative(resolver, "A2dpSinkNativeInterface", "init",
@@ -367,12 +428,12 @@ internal class A2dpHooks(
         }
         reportRegistration("standard", direct.keys)
         runCatching { context.contentResolver.registerContentObserver(ConfigProvider.REFRESH, false, observer) }
-            .onFailure { hookWarning("observer", it) }
+            .onFailure { context.hookError("observer", it) }
         runCatching {
             val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
             context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
             receiverRegistered = true
-        }.onFailure { hookWarning("registerReceiver", it) }
+        }.onFailure { context.hookError("registerReceiver", it) }
         syncSink()
         if (hookReady) onReady()
         val missing = A2dpTarget.entries.toSet() - direct.keys
@@ -404,7 +465,7 @@ internal class A2dpHooks(
             val s = settings
             if (!s.masterEnabled) result else priorities(chain.thisObject!!, configs(result), s)
         }
-        hook(A2dpTarget.OFFLOAD) { chain, result ->
+        hook(A2dpTarget.OFFLOAD, sync = true) { chain, result ->
             val s = settings
             if (!s.masterEnabled) result else offloading(chain.thisObject!!, configs(result), s)
         }
@@ -461,9 +522,10 @@ internal class A2dpHooks(
             val normalized = if (type == null || (type == 5 && !settings.unlockAptxAdaptive)) raw
                 else CodecPolicy.normalizeBigDataCodecId(type, raw, settings.lhdcv5Supported)
             if (raw != normalized) value.setInt(event, normalized)
+            val native = nativeStatus()
             codecStatusChanges.changed(config?.let(::describe),
-                codecStatus.codecsSelectableCapabilities.orEmpty().map(::describe), raw, normalized)
-                ?.let { publish(it) }
+                codecStatus.codecsSelectableCapabilities.orEmpty().map(::describe), raw, normalized, native)
+                ?.let { publish(it, native) }
         })
     }
 
@@ -475,7 +537,10 @@ internal class A2dpHooks(
     }.getOrNull()
 
     private fun enabled(chain: Chain, index: Int): Boolean {
-        val method = requireNotNull(bindings[A2dpTarget.ENABLED]).method
+        val method = bindings[A2dpTarget.ENABLED]?.method ?: run {
+            if (!warnedEnabled.getAndSet(true)) context.diagnostic("codec_enabled", "unresolved", "W")
+            return false
+        }
         return method.invoke(chain.thisObject, chain.args[0], index) == 1
     }
 
@@ -520,12 +585,13 @@ internal class A2dpHooks(
             if (type !in fields && !(type == 5 && s.unlockAptxAdaptive)) continue
             val priority = CodecPolicy.priority(s, type, source.codecPriority)
             if (source.codecPriority != priority || type == 4) {
-                result[slot] = runCatching { build(type, priority, source) }.getOrDefault(source)
+                result[slot] = runCatching { build(type, priority, source) }
+                    .onFailure { context.hookError("priority $type", it) }.getOrDefault(source)
             }
         }
         if (s.unlockAptxAdaptive && result.none { it != null && index(it) == 5 }) {
             val added = runCatching { build(5, CodecPolicy.priority(s, 5, -1)) }
-                .onFailure { hookWarning("priority 5", it) }.getOrNull()
+                .onFailure { context.hookError("priority 5", it) }.getOrNull()
             if (added != null) {
                 val slot = result.indexOf(null)
                 if (slot < 0) result = result + added else result[slot] = added
@@ -536,7 +602,7 @@ internal class A2dpHooks(
             val type = index(config)
             if (!s.lhdcv5Supported && type >= 7) continue
             if (type in fields) runCatching { field(host, type)?.setInt(host, config.codecPriority) }
-                .onFailure { hookWarning("priority $type", it) }
+                .onFailure { context.hookError("priority $type", it) }
         }
         return result
     }
@@ -547,12 +613,14 @@ internal class A2dpHooks(
             for ((slot, type) in order.withIndex()) {
                 if (type == null) continue
                 val source = original.getOrNull(slot)
-                if (source != null && (type != 5 || !s.unlockAptxAdaptive)) continue
                 result[slot] = runCatching {
-                    val priority = source?.codecPriority ?: field(host, type)?.getInt(host)
-                        ?: CodecPolicy.stock.getValue(type)
-                    build(type, CodecPolicy.priority(s, type, priority), source)
-                }.onFailure { hookWarning("offload $type", it) }.getOrDefault(source)
+                    val targetPriority = if (source != null) {
+                        CodecPolicy.offloadPriority(s, type, source.codecPriority) ?: return@runCatching source
+                    } else {
+                        CodecPolicy.priority(s, type, field(host, type)?.getInt(host) ?: CodecPolicy.stock[type] ?: 0)
+                    }
+                    build(type, targetPriority, source)
+                }.onFailure { context.hookError("offload $type", it) }.getOrDefault(source)
             }
         }
     }

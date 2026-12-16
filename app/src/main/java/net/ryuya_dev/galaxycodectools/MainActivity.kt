@@ -584,7 +584,7 @@ class MainActivity : AppCompatActivity() {
         val preview = panel.reportText()
         refreshLog = {
             diagnosticTask(R.string.diagnostic_read_failed, { logs.readLines() }) { lines ->
-                val recent = lines.takeLast(40)
+                val recent = lines.takeLast(60)
                 count.text = if (lines.isEmpty()) getString(R.string.diagnostic_empty)
                     else getString(R.string.diagnostic_count, lines.size, recent.size)
                 preview.text = recent.joinToString("\n")
@@ -802,6 +802,8 @@ class MainActivity : AppCompatActivity() {
                 appendLine("settingsState=${report.settingsState}")
                 appendLine("snapdragonSupported=${report.snapdragonSupported}")
                 appendLine("nativeStatus=${report.nativeStatus}")
+                appendLine("\n[Native Event Ring]")
+                appendLine(DiagnosticText.clean(report.nativeEvents).ifBlank { "(empty)" })
                 appendLine(report.hooks.replace("codec.", "").replace(",", "\n"))
                 if (report.missingHooks.isNotBlank()) {
                     appendLine(getString(R.string.diagnostic_missing_hooks))

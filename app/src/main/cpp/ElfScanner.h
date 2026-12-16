@@ -32,6 +32,8 @@ enum ScanBit : uint32_t {
 
 struct Targets {
   Address supported{}, create{}, update{}, getInterface{}, halInfo{}, sinkSupported{}, getDecoder{};
+  // 診断専用。未検出でも本体の判定には影響させない。
+  Address avdtMsgPrsCfg{}, avdtMsgBldCfg{}, avdtSetconfigRej{}, avdtSetconfigRsp{};
   Address inlineAptxHdPatch{}, inlineLc3Patch{};
   uint32_t inlineAptxHdReplacement{}, inlineLc3Replacement{}, inlineAptxHdOriginal{}, inlineLc3Original{};
   bool inlineGates() const {
@@ -69,5 +71,6 @@ struct AptxAdaptiveTargets {
   bool complete() const { return aptxAdFoundMask == required && !aptxAdConflictMask && layout.valid(); }
 };
 
-AptxAdaptiveTargets resolveAptxAdaptive(const Image &image, const Targets &core);
+AptxAdaptiveTargets resolveAptxAdaptive(const Image &image, const Targets &core,
+                                        bool useCoreAvdt = false);
 }

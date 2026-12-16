@@ -20,7 +20,7 @@ class DiagnosticLogStoreTest {
         assertEquals("x".repeat(1019) + "<MAC>", DiagnosticText.line("x".repeat(1019) + "01:23:45:67:89:ab"))
         assertEquals("a b c d", DiagnosticText.line("a\rb\nc\u2028d"))
         assertEquals(1024, DiagnosticText.line("あ".repeat(2000)).length)
-        assertEquals((20..419).map { it.toString() }, DiagnosticText.trim(List(420) { it.toString() }))
+        assertEquals((20..819).map { it.toString() }, DiagnosticText.trim(List(820) { it.toString() }))
     }
 
     @Test fun emptyPersistenceOverflowAndClear() {
@@ -30,11 +30,12 @@ class DiagnosticLogStoreTest {
         logs.clear()
         repeat(403) { logs.append("I", "APP", "changed", "$it\n12:34:56:78:90:ab") }
         val restored = DiagnosticLogStore(file)
-        assertEquals(400, restored.size())
-        assertTrue(restored.readLines().first().endsWith(" | 3 <MAC>"))
+        assertEquals(403, restored.size())
+        assertTrue(restored.readLines().first().endsWith(" | 0 <MAC>"))
         assertTrue(restored.readLines().last().endsWith(" | 402 <MAC>"))
         assertFalse(file.readText().contains("12:34:56:78:90:ab"))
-        assertEquals(400, file.readLines().size)
+        assertEquals(3, file.readLines().size)
+        assertEquals(400, folder.root.resolve("diagnostic_events.prev.log").readLines().size)
         restored.clear()
         assertEquals(0, logs.size())
     }
@@ -52,5 +53,86 @@ class DiagnosticLogStoreTest {
         } finally {
             pool.shutdownNow()
         }
+    }
+
+    @Test fun generationsMoveOnlyAtBoundaries() {
+        val file = folder.root.resolve("diagnostic_events.log")
+        val prev = folder.root.resolve("diagnostic_events.prev.log")
+        val store = DiagnosticLogStore(file)
+        fun key() = java.nio.file.Files.readAttributes(file.toPath(),
+            java.nio.file.attribute.BasicFileAttributes::class.java).fileKey()
+        val keys = mutableSetOf<Any>()
+        repeat(800) {
+            store.append("I", "APP", "index", "$it")
+            keys.add(key())
+        }
+        assertEquals(2, keys.size)
+        assertEquals(400, file.readLines().size)
+        assertEquals(400, prev.readLines().size)
+        assertEquals((0..799).toList(), store.readLines().map { it.substringAfterLast(" | ").toInt() })
+        store.append("I", "APP", "index", "800")
+        assertEquals(401, store.size())
+        assertTrue(store.readLines().first().endsWith(" | 400"))
+        val temp = folder.root.resolve("diagnostic_events.log.tmp")
+        temp.writeText("unused")
+        store.clear()
+        assertTrue(listOf(file, prev, temp).none { it.exists() })
+    }
+
+    @Test fun byteCapsApplyBeforeAppendEvenForLongUtf8() {
+        for (limit in listOf(128L * 1024, 101L)) {
+            val file = folder.root.resolve("events$limit.log")
+            val prev = folder.root.resolve("events$limit.prev.log")
+            val store = DiagnosticLogStore(file, maxActiveBytes = limit)
+            repeat(120) {
+                store.append("W", "BT", "failure", "$it " + "あ".repeat(1024))
+                assertTrue(file.length() <= limit && prev.length() <= limit)
+                assertTrue(file.length() + prev.length() <= 2 * limit)
+            }
+            assertTrue(prev.exists())
+            assertFalse(store.readLines().any { '\uFFFD' in it })
+        }
+    }
+
+    @Test fun suppressedEventsAreVisibleWithoutWritingUntilNextEntry() {
+        val file = folder.root.resolve("events.log")
+        var time = 100L
+        val logs = DiagnosticLogStore(file, clockMs = { time })
+        fun append(detail: String = "same") = logs.append("W", "BT", "failure", detail)
+        assertTrue(append())
+        time += 4999
+        repeat(10) { assertFalse(append()) }
+        assertTrue(logs.readLines().last().endsWith("same (suppressed=10)"))
+        assertEquals(1, file.readLines().size)
+        time++
+        assertTrue(append())
+        assertTrue(file.readLines()[1].endsWith("same (suppressed=10)"))
+        assertFalse(append())
+        assertTrue(append("next"))
+        assertTrue(file.readLines()[3].endsWith("same (suppressed=1)"))
+        assertEquals(5, logs.size())
+        logs.clear()
+        assertTrue(append("next"))
+        assertEquals(1, logs.size())
+    }
+
+    @Test fun oversizedLegacyLogIsTrimmedOnceAndKeepsItsNewestEntries() {
+        val file = folder.newFile("legacy.log")
+        val previous = folder.root.resolve("legacy.prev.log")
+        file.writeText((1..400).joinToString("\n", postfix = "\n") { "$it AA:BB:CC:DD:EE:FF " + "x".repeat(100) })
+        val store = DiagnosticLogStore(file, maxActiveBytes = 256)
+        store.append("I", "APP", "changed", "new")
+        assertTrue(file.length() <= 256 && previous.length() <= 256)
+        assertTrue(store.readLines().any { it.startsWith("400 <MAC>") })
+        assertTrue(store.readLines().last().endsWith(" | new"))
+        assertFalse(folder.root.resolve("legacy.log.tmp").exists())
+    }
+
+    @Test fun smallGenerationsAndInitialContentsAreCounted() {
+        val file = folder.newFile("events.log")
+        file.writeText("original\n")
+        val store = DiagnosticLogStore(file, maxActiveLines = 2)
+        repeat(4) { store.append("I", "APP", "index", "$it") }
+        assertEquals(listOf("1", "2", "3"), store.readLines().map { it.substringAfterLast(" | ") })
     }
 }

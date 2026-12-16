@@ -532,6 +532,26 @@ Address emitAvdtBuilder(Fixture &f) {
 }
 
 void checkAvdtScan() {
+  {
+    Fixture standalone;
+    const auto rejectAddress = standalone.next();
+    standalone.emit(paciasp);
+    standalone.reference("avdt_scb_hdl_setconfig_rej");
+    const auto responseAddress = standalone.next();
+    standalone.emit(paciasp);
+    standalone.reference("avdt_scb_hdl_setconfig_rsp");
+    auto core = standalone.scan();
+    assert(core.avdtSetconfigRej == rejectAddress && core.avdtSetconfigRsp == responseAddress);
+    assert(!core.foundMask && !core.conflictMask);
+    standalone.emit(paciasp);
+    standalone.reference("avdt_scb_hdl_setconfig_rej");
+    core = standalone.scan();
+    assert(!core.avdtSetconfigRej && core.avdtSetconfigRsp == responseAddress && !core.conflictMask);
+    standalone.emit(paciasp);
+    standalone.reference("avdt_scb_hdl_setconfig_rsp");
+    core = standalone.scan();
+    assert(!core.avdtSetconfigRej && !core.avdtSetconfigRsp && !core.conflictMask);
+  }
   Fixture f;
   const auto parser = f.next();
   f.emit(paciasp);
@@ -540,6 +560,7 @@ void checkAvdtScan() {
   const auto builder = emitAvdtBuilder(f);
   const auto scan = [&] { return resolveAptxAdaptive(f.image(), {}); };
   assert(scan().avdtMsgPrsCfg == parser && scan().avdtMsgBldCfg == builder);
+  assert(f.scan().avdtMsgPrsCfg == parser && f.scan().avdtMsgBldCfg == builder);
   for (size_t i = 1; i <= 5; ++i) {
     const auto saved = f.code[start + i];
     f.code[start + i] = 0xd503201f;
@@ -767,6 +788,12 @@ void checkAdaptive() {
   assert(t.complete() && t.aptxAdFoundMask == 0xfffff && !t.aptxAdConflictMask);
   assert(t.avdtMsgPrsCfg == parser && t.avdtMsgBldCfg == builder);
   assert(t.avdtSetconfigRej == rej && t.avdtSetconfigRsp == rsp);
+  // コア登録で AVDTP の関数先頭が分岐に置き換わった後でも、同じ入口を再利用する。
+  for (auto entry : {parser, builder, rej, rsp}) *reinterpret_cast<uint32_t *>(entry) = 0x14000000;
+  const auto shared = resolveAptxAdaptive(image, core, true);
+  assert(shared.complete() && shared.avdtMsgPrsCfg == parser && shared.avdtMsgBldCfg == builder);
+  assert(shared.avdtSetconfigRej == rej && shared.avdtSetconfigRsp == rsp);
+  for (auto entry : {parser, builder, rej, rsp}) *reinterpret_cast<uint32_t *>(entry) = paciasp;
   image.executable[0].end = rej;
   assert(scan().complete() && !scan().avdtSetconfigRej && !scan().avdtSetconfigRsp);
   image.executable[0].end = f.next();

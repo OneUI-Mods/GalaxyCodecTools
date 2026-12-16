@@ -561,7 +561,12 @@ Image findImage() {
   return image;
 }
 
+namespace {
+void findAvdtBuilder(const Image &, Address, Candidate &);
+}
+
 Targets resolve(const Image &image) {
+  Candidate parser{}, builder{}, rejection{}, response{};
   Targets result{};
   Address opusStart{};
   uint32_t anchorGates{}, supportedGates{};
@@ -578,9 +583,17 @@ Targets resolve(const Image &image) {
         mask = 0;
       }
       Address addPc{};
-      const Address data = dataAddress(segment, pc, addPc);
+      const auto op = word(pc);
+      const bool direct = (op & 0x9f000000) == 0x10000000;
+      const Address data = direct ? pc + adrOffset(op) : dataAddress(segment, pc, addPc);
       if (!data) continue;
       const auto label = constant(image, data);
+      if (start) {
+        if (label == "avdt_msg_prs_cfg") parser.record(start);
+        if (label == "avdt_scb_hdl_setconfig_rej") rejection.record(start);
+        if (label == "avdt_scb_hdl_setconfig_rsp") response.record(start);
+      }
+      if (direct) continue;
       if (label.empty()) continue;
       for (size_t i = 0; i < texts.size(); ++i) {
         if (i == OpusPriority || i == HalDisabled) {
@@ -661,6 +674,21 @@ Targets resolve(const Image &image) {
   if (result.sinkSupported) result.foundMask |= SinkBit;
   if (result.getDecoder) result.foundMask |= DecoderBit;
   if (result.aacSinkCtor) result.foundMask |= CtorBit;
+  findAvdtBuilder(image, parser.unique(), builder);
+  const auto optional = [&](const Candidate &candidate) -> Address {
+    const auto target = candidate.unique();
+    if (!target) return 0;
+    for (auto other : {&parser, &builder, &rejection, &response})
+      if (&candidate != other && other->value == target) return 0;
+    for (auto reserved : {result.supported, result.create, result.update, result.getInterface,
+                          result.sinkSupported, result.getDecoder, result.aacSinkCtor, result.aacSinkAlloc})
+      if (reserved == target) return 0;
+    return target;
+  };
+  result.avdtMsgPrsCfg = optional(parser);
+  result.avdtMsgBldCfg = optional(builder);
+  result.avdtSetconfigRej = optional(rejection);
+  result.avdtSetconfigRsp = optional(response);
   return result;
 }
 
@@ -713,6 +741,30 @@ Range functionRange(const Image &image, Address start, size_t limit) {
   while (end - start < limit && segment.contains(end, 4) && !isPrologue(segment, end))
     end += 4;
   return {start, end};
+}
+
+// 構築関数はログを持たないため、解析関数の近傍でコピー上限とサービス分類を照合する。
+void findAvdtBuilder(const Image &image, Address anchor, Candidate &builder) {
+  if (!anchor) return;
+  const auto segment = codeRange(image, anchor);
+  const auto begin = anchor - std::min<Address>(anchor - segment.start, 0x4000);
+  for (auto pc = begin; segment.contains(pc, 4) && pc <= anchor + 0x4000; pc += 4) {
+    if (pc == anchor || !isPrologue(segment, pc)) continue;
+    const auto fn = functionRange(image, pc, 0x304);
+    if (fn.end - pc > 0x300) continue;
+    bool codecLimit = false, protectionLimit = false, codec = false, protection = false, delay = false;
+    for (auto p = pc; p < fn.end; p += 4) {
+      const auto op = word(p);
+      const auto cmp = op & 0x7ffffc1f;
+      const auto mov = op & 0xffffffe0;
+      codecLimit |= cmp == (0x7100001f | (0x14 << 10));
+      protectionLimit |= cmp == (0x7100001f | (0x5a << 10));
+      codec |= mov == (0x52800000 | (7 << 5));
+      protection |= mov == (0x52800000 | (4 << 5));
+      delay |= mov == (0x52800000 | (8 << 5));
+    }
+    if (codecLimit && protectionLimit && codec && protection && delay) builder.record(pc);
+  }
 }
 
 bool immediate(uint32_t op, unsigned value) {
@@ -1077,33 +1129,8 @@ struct AdaptiveScan {
     });
   }
 
-  // 構築関数はログを持たないため、解析関数の近傍でコピー上限とサービス分類を照合する。
-  void nearbyAvdtBuilder() {
-    const auto anchor = matches[AvdtPrs].unique();
-    if (!anchor) return;
-    const auto segment = codeRange(image, anchor);
-    const auto begin = anchor - std::min<Address>(anchor - segment.start, 0x4000);
-    for (auto pc = begin; segment.contains(pc, 4) && pc <= anchor + 0x4000; pc += 4) {
-      if (pc == anchor || !isPrologue(segment, pc)) continue;
-      const auto fn = functionRange(image, pc, 0x304);
-      if (fn.end - pc > 0x300) continue;
-      bool codecLimit = false, protectionLimit = false, codec = false, protection = false, delay = false;
-      for (auto p = pc; p < fn.end; p += 4) {
-        const auto op = word(p);
-        const auto cmp = op & 0x7ffffc1f;
-        const auto mov = op & 0xffffffe0;
-        codecLimit |= cmp == (0x7100001f | (0x14 << 10));
-        protectionLimit |= cmp == (0x7100001f | (0x5a << 10));
-        codec |= mov == (0x52800000 | (7 << 5));
-        protection |= mov == (0x52800000 | (4 << 5));
-        delay |= mov == (0x52800000 | (8 << 5));
-      }
-      if (codecLimit && protectionLimit && codec && protection && delay) matches[AvdtBld].record(pc);
-    }
-  }
-
   void finish() {
-    nearbyAvdtBuilder();
+    findAvdtBuilder(image, matches[AvdtPrs].unique(), matches[AvdtBld]);
     nearbyPeer();
     nearbyRtp();
     // 候補がない場合や競合時は、ビット深度と同じフレームを持つ直後の関数に絞る。
@@ -1137,7 +1164,8 @@ struct AdaptiveScan {
 };
 }
 
-AptxAdaptiveTargets resolveAptxAdaptive(const Image &image, const Targets &core) {
+AptxAdaptiveTargets resolveAptxAdaptive(const Image &image, const Targets &core,
+                                        bool useCoreAvdt) {
   AptxAdaptiveTargets out{};
   adaptiveFactory(image, core, out);
   AdaptiveScan scan{image};
@@ -1146,6 +1174,14 @@ AptxAdaptiveTargets resolveAptxAdaptive(const Image &image, const Targets &core)
   // 個別の HAL 変換しかない旧版では部分一致したフック候補を公開しない。
   if (core.inlineGates() && !scan.matches[HalConfig].value) return out;
   scan.finish();
+  // コア登録後はフックされた先頭命令から関数境界を再検出できない。
+  // 任意診断の登録前に確定した候補だけを再利用し、未検出なら通常の探索結果に従う。
+  if (useCoreAvdt) {
+    if (core.avdtMsgPrsCfg) scan.matches[AvdtPrs] = {core.avdtMsgPrsCfg};
+    if (core.avdtMsgBldCfg) scan.matches[AvdtBld] = {core.avdtMsgBldCfg};
+    if (core.avdtSetconfigRej) scan.matches[AvdtRej] = {core.avdtSetconfigRej};
+    if (core.avdtSetconfigRsp) scan.matches[AvdtRsp] = {core.avdtSetconfigRsp};
+  }
   const auto reserved = [&](Address target) {
     for (auto p : {core.supported, core.create, core.update, core.getInterface, core.sinkSupported,
                    core.getDecoder, core.aacSinkCtor, out.aptxAlloc, out.aptxHdCtor, out.a2dpCodecConfigCtor})

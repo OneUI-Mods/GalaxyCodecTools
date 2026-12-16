@@ -271,4 +271,18 @@ class CodecPolicyTest {
         assertEquals(listOf(0, 1, 3, 4, 5), policy.offloadOrder(enabled, listOf(0, null)))
         assertEquals(full, policy.offloadOrder(enabled.copy(masterEnabled = false), full))
     }
+
+    @Test fun existingOffloadSlotsFollowPrioritiesWithoutReplacingUnknownTypes() {
+        val settings = CodecSettings(unlockAptxAdaptive = true, preset = PriorityPreset.CUSTOM,
+            custom = mapOf(1 to 1234, 3 to 4567, 4 to 9876, 5 to 4321))
+        assertEquals(1234, CodecPolicy.offloadPriority(settings, 1, 2001))
+        assertEquals(4567, CodecPolicy.offloadPriority(settings, 3, -1))
+        assertEquals(9876, CodecPolicy.offloadPriority(settings, 4, 9876))
+        assertEquals(4321, CodecPolicy.offloadPriority(settings, 5, 4321))
+        assertEquals(null, CodecPolicy.offloadPriority(settings, 1, 1234))
+        assertEquals(null, CodecPolicy.offloadPriority(settings, 23, 0))
+        assertEquals(null, CodecPolicy.offloadPriority(settings.copy(unlockAptxAdaptive = false), 5, 123))
+        for (type in 7..9) assertEquals(null,
+            CodecPolicy.offloadPriority(settings.copy(lhdcv5Supported = false), type, 123))
+    }
 }

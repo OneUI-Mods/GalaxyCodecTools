@@ -21,6 +21,7 @@ struct AMediaCodec {
 };
 namespace fake {
 inline AMediaFormat format;
+inline int busyInputs{}, retries{}, drains{};
 inline int starts{}, stops{}, flushes{}, releases{}, callbacks{};
 inline bool unavailable{}, invalidOutput{}, shortInput{}, failStart{};
 }
@@ -55,7 +56,12 @@ inline void AMediaCodec_delete(AMediaCodec *codec) {
   delete codec;
 }
 inline int AMediaCodec_dequeueInputBuffer(AMediaCodec *codec, int timeout) {
-  assert(codec->started && timeout == 5000);
+  assert(codec->started && (timeout == 5000 || timeout == 2000));
+  if (timeout == 2000) ++fake::retries;
+  if (fake::busyInputs > 0) {
+    --fake::busyInputs;
+    return AMEDIACODEC_INFO_TRY_AGAIN_LATER;
+  }
   return 1;
 }
 inline uint8_t *AMediaCodec_getInputBuffer(AMediaCodec *codec, size_t index, size_t *capacity) {
@@ -72,6 +78,7 @@ inline int AMediaCodec_queueInputBuffer(AMediaCodec *codec, size_t index, int of
 }
 inline int AMediaCodec_dequeueOutputBuffer(AMediaCodec *codec, AMediaCodecBufferInfo *info, int timeout) {
   assert(timeout == 2000);
+  ++fake::drains;
   if (codec->changed) {
     codec->changed = false;
     return AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED;

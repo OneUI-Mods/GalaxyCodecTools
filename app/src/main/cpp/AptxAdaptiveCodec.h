@@ -11,7 +11,20 @@ constexpr size_t avdtAdaptiveCodecLen = 42;
 constexpr size_t avdtAdaptiveWireSize = avdtAdaptiveCodecLen + 1;
 using AdaptiveWireInfo = std::array<uint8_t, avdtAdaptiveWireSize>;
 
+struct AdaptiveFailure {
+  const char *reason{"none"};
+  uint8_t losc{}, rates{}, modes{};
+};
+
 struct AdaptiveDiagSnapshot {
+  AdaptiveFailure peerFailure{}, configFailure{};
+  uint64_t bldFail{}, halCfgFail{};
+  const char *bldReason{"none"}, *halCfgReason{"none"};
+  int halTag{};
+  bool peerHasExt{};
+  uint8_t peerCapExtVer{}, negotiatedMode{};
+  uint32_t peerSupFeatures{}, negotiatedFeatures{};
+  int negotiatedRateHz{};
   uint64_t setPeerOk{}, setPeerFail{}, setConfigOk{}, setConfigFail{};
   uint64_t prsHits{}, bldHits{};
   uint8_t peerRawLosc{}, peerRawSigId{};

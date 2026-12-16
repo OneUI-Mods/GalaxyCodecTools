@@ -46,8 +46,9 @@ class ConfigProvider : ContentProvider() {
             val event = extras.getString("event") ?: return null
             val detail = extras.getString("detail").orEmpty()
             return runCatching {
-                logs.append(level, source, event, detail)
-                context?.contentResolver?.notifyChange(LOGS, null, 0)
+                if (logs.append(level, source, event, detail)) {
+                    context?.contentResolver?.notifyChange(LOGS, null, 0)
+                }
                 Bundle.EMPTY
             }.getOrNull()
         }

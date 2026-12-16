@@ -33,4 +33,17 @@ class CompanionModuleInstallerTest {
         assertTrue(InstallResult(RootResult(false, "Denied", rootDenied = true)).rootDenied)
         assertFalse(InstallResult(RootResult(false, "Unsupported HAL")).rootDenied)
     }
+
+    @Test fun outputIsBoundedAndInheritedPipeDoesNotDiscardTheMarker() {
+        val stream = "a".repeat(100000).byteInputStream()
+        assertTrue(CompanionModuleInstaller.Output(stream).collect().length == 65536)
+        assertTrue(stream.available() == 0)
+        val pipe = java.io.PipedInputStream()
+        java.io.PipedOutputStream(pipe).use { writer ->
+            writer.write("GCT_ROOT_GRANTED".toByteArray())
+            val output = CompanionModuleInstaller.Output(pipe)
+            assertTrue(output.collect(500) == "GCT_ROOT_GRANTED")
+            assertTrue(output.timedOut)
+        }
+    }
 }

@@ -143,6 +143,14 @@ internal object CodecPolicy {
     fun checkHqCodecState(s: CodecSettings, original: Boolean, uhq: Boolean) =
         if (s.masterEnabled && s.offloadLdac) uhq else original
 
+    // null は純正のオブジェクトをそのまま使う。LDAC と有効な Adaptive は形式も同期する。
+    fun offloadPriority(s: CodecSettings, type: Int, original: Int): Int? {
+        if (!s.masterEnabled || type !in stock || (!s.lhdcv5Supported && type >= 7)) return null
+        return priority(s, type, original).takeIf {
+            it != original || type == 4 || (type == 5 && s.unlockAptxAdaptive)
+        }
+    }
+
     fun offloadOrder(s: CodecSettings, original: List<Int?>): List<Int?> {
         if (!s.masterEnabled || (original.isEmpty() && !s.unlockAptxAdaptive)) return original
         val result = original.toMutableList()

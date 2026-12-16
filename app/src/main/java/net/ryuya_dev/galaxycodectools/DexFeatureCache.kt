@@ -52,7 +52,7 @@ internal class DexFeatureCache(
         if (retired || worker != null) return
         worker = thread(name = "CodecDex-$feature") {
             runCatching {
-                val key = runCatching { hostKey() }.onFailure { hookWarning("key $feature", it) }.getOrNull()
+                val key = runCatching { hostKey() }.onFailure { context.hookError("key $feature", it) }.getOrNull()
                 val request = Bundle().apply { putString(KEY, key) }
                 val cached = if (key == null) null else context.exchange(METHOD_READ, request)
                     ?.getString(DATA)?.let(::decode)
@@ -102,7 +102,7 @@ internal class DexFeatureCache(
                 deliver(result, install, onFinished)
             }.onFailure {
                 if (!retired) {
-                    context.diagnostic("DexKit", "$feature failed=${it.javaClass.name}", "E")
+                    context.diagnostic("DexKit", "$feature failed=${it.diagnosticSummary()}", "E")
                     hookWarning("DEXKIT_FAILED feature=$feature", it)
                     main.post { if (!retired) onError() }
                 }
@@ -118,7 +118,7 @@ internal class DexFeatureCache(
                 if (result != null) install(result)
                 if (!retired) onFinished(result != null)
             }.onFailure {
-                context.diagnostic("install", "$feature failed=${it.javaClass.name}", "E")
+                context.diagnostic("install", "$feature failed=${it.diagnosticSummary()}", "E")
                 hookWarning("install $feature", it)
                 if (!retired) onError()
             }

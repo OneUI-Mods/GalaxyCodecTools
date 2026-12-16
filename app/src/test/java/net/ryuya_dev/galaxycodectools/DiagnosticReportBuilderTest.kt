@@ -19,7 +19,7 @@ class DiagnosticReportBuilderTest {
             nativeStatus = "state=partial;scan_mask=0x3;rva_sup=0x100;opus_hits=2;peer=$mac",
             hooks = "codec.init", missingHooks = "codec.cleanup", properties = "radio=$mac",
             prioritiesSummary = "0=1001", offloadingSummary = "1=2001", supportedCodecTypes = "0=SBC",
-            sinkMode = true, settingsState = "crash_guard")
+            sinkMode = true, settingsState = "crash_guard", nativeEvents = "1 0ms HOOK $mac\n2 3ms AVDT_RSP")
         val logs = List(400) { "event=$it $mac" }
         val text = DiagnosticReportBuilder.build("0.3.0", 12, device, settings, snapshot, logs, time, Locale.JAPAN)
         for (field in listOf("Galaxy Codec Tools 0.3.0 (12)", "2026-01-02T03:04:05+09:00", "locale=ja-JP",
@@ -31,6 +31,7 @@ class DiagnosticReportBuilderTest {
             assertTrue(field, text.contains(field))
         }
         assertFalse(text.contains(mac))
+        assertTrue("[Native Event Ring]\n1 0ms HOOK <MAC>\n2 3ms AVDT_RSP" in text)
         val snapshotLines = text.substringAfter("[Snapshot]").substringBefore("[Diagnostic Log]").lines()
         assertTrue("settingsState=crash_guard" in snapshotLines)
         assertEquals(400, text.lineSequence().count { it.startsWith("event=") })
@@ -51,8 +52,19 @@ class DiagnosticReportBuilderTest {
             "aptx_ad_peer_losc=42;aptx_ad_peer_raw=2a00ffd7;aptx_ad_tx_raw=2a00ffd7"
         val report = DiagnosticReportBuilder.build("0.3.0", 12, props, CodecSettings(unlockAptxAdaptive = true),
             Snapshot(pid = 1, nativeStatus = status), emptyList())
+        assertTrue("[Native Event Ring]\n(empty)" in report)
         assertTrue("15:vendor_init 16:codec_equals 17:factory 18:avdt_prs 19:avdt_bld" in report)
         for (field in status.split(';') + "unlockAptxAdaptive=true" + "debug.galaxycodectools.aptx_ad_hal=1")
             assertTrue(field, field in report.lines())
+    }
+
+    @Test fun snapshotTimestampAloneDoesNotRequireSaving() {
+        val previous = Snapshot(pid = 1, updatedAt = 10, nativeEvents = "1 0ms HOOK")
+        assertFalse(previous.copy(updatedAt = 20).needsWrite(previous))
+        assertTrue(previous.needsWrite(previous.copy(updatedAt = 0)))
+        assertTrue(previous.copy(nativeEvents = "2 1ms HOOK").needsWrite(previous))
+        assertTrue(previous.copy(sinkMode = false).needsWrite(previous))
+        assertTrue(previous.copy(pid = 2).needsWrite(previous))
+        assertTrue(previous.copy(settingsState = "installed").needsWrite(previous))
     }
 }

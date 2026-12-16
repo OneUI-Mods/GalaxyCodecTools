@@ -39,10 +39,17 @@ void fixedPackets() {
   std::array<uint8_t, 6> out;
   size_t length = 99;
   assert(!parser.parse(nullptr, 1, out, length) && !length);
+  assert(parser.lastError() == AacLatmError::InvalidArgs);
   assert(!parser.parse(stereo44100.data(), 65536, out, length));
   assert(!parser.parse(continuation.data(), continuation.size(), out, length));
+  assert(parser.lastError() == AacLatmError::NoFallback);
   assert(parser.parse(stereo44100.data(), stereo44100.size(), out, length));
+  assert(parser.lastError() == AacLatmError::None);
   assert(out == silence && length == 6);
+  auto extra = continuation;
+  extra[0] = 0x82;
+  assert(!parser.parse(extra.data(), extra.size(), out, length));
+  assert(parser.lastError() == AacLatmError::TailMismatch && !length);
   assert(parser.config().sampleRate == 44100 && parser.config().channelCount == 2);
   assert(parser.config().csd[0] == 0x12 && parser.config().csd[1] == 0x10);
   const auto previous = parser.config();
@@ -70,6 +77,7 @@ void fixedPackets() {
     if (bit == 21)
       packet[3] ^= 0x80;  // 周波数インデックス 13 は予約値。
     assert(!parser.parse(packet.data(), packet.size(), out, length));
+    assert(parser.lastError() == (bit >= 16 && bit < 32 ? AacLatmError::Asc : AacLatmError::MuxHeader));
   }
   constexpr uint8_t versionA[]{0x60};
   assert(!parser.parse(versionA, 1, out, length));
@@ -104,6 +112,7 @@ void sizes() {
   // 宣言長が残りの入力を超える場合は、十分に大きな出力先でも失敗する。
   const uint8_t shortPayload[]{0x82, 0, 0, 0};
   assert(!parser.parse(shortPayload, sizeof(shortPayload), out, length) && !length);
+  assert(parser.lastError() == AacLatmError::PayloadLen);
   const uint8_t noLength[]{0x80, 0};
   assert(!parser.parse(noLength, sizeof(noLength), out, length) && !length);
   std::vector<uint8_t> excessive(65535, 0xff);

@@ -3,6 +3,9 @@
 #include <array>
 #include <cassert>
 #include <string>
+#include <tuple>
+
+AacSinkDiagSnapshot codec::aacSinkDiagSnapshot() noexcept { return {}; }
 
 // ホストでは NDK の代わりに比較用の固定アドレスを返す。
 const A2dpDecoderInterface *codec::aacSinkDecoderInterface() noexcept {
@@ -223,6 +226,7 @@ void checkInstallation() {
   failAt = 5;
   installTargets();
   assert(!ready && !supported(14) && installed == 0 && std::string_view(state.load()) == "hook_failed");
+  assert(std::string_view(coreFailStep.load()) == "getDecoder" && coreFailRc == -2);
   failAt = 0;
   installTargets();
   assert(ready && installed == 5 && originalGetDecoder.load() == stockDecoder);
@@ -414,7 +418,7 @@ void checkAvdtDelegation(const AdaptiveInfo &info) {
   uint8_t rx[44]{7}, tx[512]{}, elem{};
   const auto caps = buildAptxAdaptiveWireOta(aptxAdaptiveSourceCaps().data(), true, true);
   std::memcpy(rx + 1, caps.data(), caps.size());
-  uint8_t error[]{0xc1, 7};
+  uint8_t error[]{0xc1, 7, 3, 4, 5};
   for (bool active : {false, true}) {
     unlockAptxAdaptive = active;
     auto end = tx;
@@ -432,6 +436,74 @@ void checkAvdtDelegation(const AdaptiveInfo &info) {
                      "aptx_ad_avdt_rsp_hits=1;aptx_ad_peer_losc=42;aptx_ad_peer_raw=2a00ffd7000000ad00f02e") != status.npos);
   assert(status.find(";aptx_ad_tx_raw=2a00ffd7000000ad001002") != status.npos);
   assert(status.size() - status.rfind('=') - 1 == 86);
+  assert(status.find("avdt_rej_hits=3;avdt_rsp_hits=2;avdt_last_rej_err=0xc1;avdt_last_rej_param=0x7;"
+                     "avdt_last_rej_label=3;avdt_last_rej_seid=4;avdt_last_rej_sig=5;") != status.npos);
+  originalAvdtBld = [](uint8_t **p, const void *cfg) {
+    const auto info = static_cast<Info>(cfg);
+    *(*p)++ = 7;
+    std::memcpy(*p, info, 1 + info[0]);
+    *p += 1 + info[0];
+  };
+  const auto failures = adaptiveDiagSnapshot().bldFail;
+  const auto check = [&](Info config, const char *name) {
+    auto end = tx;
+    avdtMsgBldCfgHook(&end, config);
+    assert(end == tx + 2 + config[0] && !std::memcmp(tx + 1, config, 1 + config[0]));
+    assert(std::string_view(identifyCodec(tx, end - tx, true).name().data()) == name);
+    error[0] = 0x42;
+    avdtSetconfigRejHook(nullptr, error);
+    avdtSetconfigRspHook(nullptr, error);
+  };
+  uint8_t sbc[]{6, 0, 0, 0, 0, 0, 0};
+  check(sbc, "SBC");
+  check(aac.data(), "AAC");
+  check(opus.data(), "Opus");
+  for (const auto &[vendor, codec, name] : {
+      std::tuple{0x4f, 1, "aptX"}, {0xd7, 0x24, "aptX-HD"}, {0x12d, 0xaa, "LDAC"},
+      {0x53a, 0x4c35, "LHDCv5"}, {0x75, 0x103, "SSC"}, {0x1234, 0x5678, "vendor:1234:5678"}}) {
+    uint8_t config[]{9, 0, 0xff, uint8_t(vendor), uint8_t(vendor >> 8), 0, 0,
+                     uint8_t(codec), uint8_t(codec >> 8), 0};
+    check(config, name);
+    for (size_t len = 0; len < sizeof(config) + 1; ++len) assert(!identifyCodec(tx, len, true).losc);
+  }
+  assert(adaptiveDiagSnapshot().bldFail == failures);
+  readStatus();
+  assert(status.find("avdt_rej_hits=12;avdt_rsp_hits=11;avdt_last_rej_err=0x42;") != status.npos);
+  assert(status.find("aptx_ad_avdt_rej_hits=2;aptx_ad_last_rej_err=0xc1;aptx_ad_last_rej_param=0x7;"
+                     "aptx_ad_avdt_rsp_hits=1;") != status.npos);
+  const auto ring = nativeEvents.read();
+  assert(std::strstr(ring.data(), "tx=vendor:1234:5678"));
+  assert(std::count(ring.begin(), ring.end(), '\n') == 23);
+  NativeEventRing local;
+  for (int i = 0; i < 30; ++i) {
+    char detail[16];
+    std::snprintf(detail, sizeof(detail), "sig=%d", i);
+    local.record("AVDT_PRS", detail);
+    local.record("AVDT_PRS", detail);
+  }
+  const auto lines = local.read();
+  assert(std::string_view(lines.data()).starts_with("7 ") && std::strstr(lines.data(), "\n30 "));
+  assert(std::count(lines.begin(), lines.end(), '\n') == 23);
+}
+
+void checkCoreDiagnostics() {
+  ready = unlockAptxAdaptive = aptxAdReady = false;
+  originalAvdtPrs = nullptr;
+  originalAvdtBld = nullptr;
+  originalAvdtRej = originalAvdtRsp = nullptr;
+  targets = {.supported = 1, .avdtMsgPrsCfg = 2, .avdtMsgBldCfg = 3,
+             .avdtSetconfigRej = 4, .avdtSetconfigRsp = 5};
+  static int calls{};
+  installHook = [](void *entry, void *hook, void **backup) {
+    ++calls;
+    assert(reinterpret_cast<Address>(entry) == Address(calls));
+    if (calls == 4) assert(hook == reinterpret_cast<void *>(avdtSetconfigRejHook));
+    if (calls == 5) assert(hook == reinterpret_cast<void *>(avdtSetconfigRspHook));
+    *backup = reinterpret_cast<void *>(stockSupport);
+    return 0;
+  };
+  installTargets();
+  assert(ready && calls == 5 && originalAvdtPrs && originalAvdtBld && originalAvdtRej && originalAvdtRsp);
 }
 
 void checkAdaptiveHooks() {
@@ -501,6 +573,7 @@ void checkAdaptiveHooks() {
   for (failure = 1; failure <= 19; ++failure) {
     installAdaptiveHooks(t);
     assert(!count && !aptxAdReady && !supported(5));
+    assert(adFailRc == -1 && std::string_view(adFailStep.load()) != "none");
     assert(ready && std::string_view(state.load()) == "installed" && supported(13));
     assert(originalGetDecoder == stockDecoder);
   }
@@ -525,6 +598,15 @@ void checkAdaptiveHooks() {
     assert(count == 19 && aptxAdReady && optionalCalls == 2);
     assert(bool(originalAvdtRej.load()) == (fail != 20) && bool(originalAvdtRsp.load()) == (fail != 21));
   }
+  // コアですでに登録された 4 箇所は再登録もロールバックもしない。
+  targets.avdtMsgPrsCfg = 18;
+  targets.avdtMsgBldCfg = 19;
+  targets.avdtSetconfigRej = 20;
+  targets.avdtSetconfigRsp = 21;
+  count = optionalCalls = 0;
+  aptxAdReady = false;
+  installAdaptiveHooks(t);
+  assert(count == 17 && !optionalCalls && aptxAdReady);
   checkAdaptiveDelegation(info);
   originalIndex = [](Info) { return 77; };
   originalHalConfig = [](Info, uint8_t *) { return false; };
@@ -660,4 +742,14 @@ int main() {
   expectStock(opus.data());
   checkAdaptiveHooks();
   checkInlineHooks();
+  assert(sinkAacCtorFail == 2);
+  const auto missing = nullOrigHits.load();
+  originalUpdate = nullptr;
+  updateHal(nullptr);
+  assert(nullOrigHits == missing + 1 && std::string_view(halSkipReason.load()) == "no_target");
+  originalUpdate = [](void *) {};
+  offloadAptxHd = false;
+  updateHal(nullptr);
+  assert(std::string_view(halSkipReason.load()) == "disabled");
+  checkCoreDiagnostics();
 }

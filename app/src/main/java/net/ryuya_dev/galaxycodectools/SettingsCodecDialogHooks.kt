@@ -29,6 +29,17 @@ internal class SettingsCodecDialogHooks(
         if (!retired) context.reportSettings("startup_error")
     }
     private lateinit var symbols: SettingsSymbols
+    private val skipped = mutableMapOf<String, String>()
+
+    private fun skip(stage: String, reason: String) {
+        if (synchronized(skipped) { skipped.put(stage, reason) != reason }) {
+            context.diagnostic("settings_skip", "$stage $reason", "W")
+        }
+    }
+
+    private fun resumed(stage: String) {
+        synchronized(skipped) { skipped.remove(stage) }
+    }
 
     @Synchronized fun retire() {
         retired = true
@@ -73,7 +84,7 @@ internal class SettingsCodecDialogHooks(
         check(!Modifier.isStatic(method.modifiers))
         module.hook(method).setId(id).intercept { chain ->
             val original = chain.proceed()
-            if (!retired) runCatching { action(chain, original) }.onFailure { hookWarning(id, it) }
+            if (!retired) runCatching { action(chain, original) }.onFailure { context.hookError(id, it) }
             original
         }
         ids.add(id)
@@ -84,15 +95,15 @@ internal class SettingsCodecDialogHooks(
     private fun updateState(controller: Any, pref: Any) {
         // 純正表示に戻った場合や取得失敗時に、直前の選択可否を流用しない。
         synchronized(flags) { flags.remove(pref) }
-        val settings = context.exchange("read") ?: return
-        if (!settings.getBoolean("masterEnabled")) return
+        val settings = context.exchange("read") ?: return skip("updateState", "no_settings")
+        if (!settings.getBoolean("masterEnabled")) return resumed("updateState")
         val adaptive = settings.getBoolean("unlockAptxAdaptive") && settings.getBoolean("adaptiveReady")
-        val a2dp = symbols.a2dp.get(controller) as? BluetoothA2dp ?: return
+        val a2dp = symbols.a2dp.get(controller) as? BluetoothA2dp ?: return skip("updateState", "no_a2dp")
         val status = symbols.status.invoke(controller) as BluetoothCodecStatus?
         val local = status?.codecsLocalCapabilities.orEmpty().mapNotNull { CodecCompat.option(it, adaptive) }
         // 接続中の能力一覧から省かれた端末側のコーデックも末尾に補い、重複時は前者を優先する。
         val supported = runCatching { CodecCompat.supported(a2dp) }
-            .onFailure { hookWarning("Settings.getSupportedCodecTypes", it) }.getOrDefault(emptyList())
+            .onFailure { context.hookError("Settings.getSupportedCodecTypes", it) }.getOrDefault(emptyList())
         val selectable = status?.codecsSelectableCapabilities.orEmpty()
             .mapNotNull { CodecCompat.option(it, adaptive)?.first }.toSet()
         val hd = status != null && symbols.hd.invoke(controller) == true
@@ -106,9 +117,10 @@ internal class SettingsCodecDialogHooks(
             deviceConnected = status != null,
             unsupportedSuffix = if (japanese) "（非対応）" else "(Unsupported)",
         )
-        if (plan.entries.isEmpty()) return
+        if (plan.entries.isEmpty()) return skip("updateState", "empty")
         applyPlan(pref, plan)
         synchronized(flags) { flags[pref] = plan.enabled.toBooleanArray() }
+        resumed("updateState")
     }
 
     private fun applyPlan(pref: Any, plan: CodecDialogPlan) {
@@ -126,40 +138,50 @@ internal class SettingsCodecDialogHooks(
     }
 
     private fun dialogFlags(fragment: Any): BooleanArray? {
+        fun unavailable(reason: String): BooleanArray? {
+            skip("dialogFlags", reason)
+            return null
+        }
         if (synchronized(flags) { flags.isEmpty() }) return null
-        val pref = symbols.getPreference.invoke(fragment) ?: return null
+        val pref = symbols.getPreference.invoke(fragment) ?: return unavailable("no_preference")
         if (!symbols.isCodecPreference(pref)) return null
-        val enabled = synchronized(flags) { flags[pref] } ?: return null
-        val values = (symbols.getValues?.invoke(pref) ?: symbols.valuesField?.get(pref)) as? Array<*> ?: return null
-        if (enabled.size != values.size) return null
+        val enabled = synchronized(flags) { flags[pref] } ?: return unavailable("no_flags")
+        val values = (symbols.getValues?.invoke(pref) ?: symbols.valuesField?.get(pref)) as? Array<*>
+            ?: return unavailable("no_values")
+        if (enabled.size != values.size) return unavailable("size=${enabled.size}/${values.size}")
         // 画面回転で復元されたダイアログと現在の一覧の並びが違う場合は介入しない。
         val saved = symbols.savedValues?.get(fragment) as? Array<*>
-        return enabled.takeIf { saved == null || saved.contentEquals(values) }
+        if (saved != null && !saved.contentEquals(values)) return unavailable("saved_values_changed")
+        resumed("dialogFlags")
+        return enabled
     }
 
     private fun guardClicks(fragment: Any, builder: Any, enabled: BooleanArray) {
-        val params = symbols.params.get(builder) ?: return
+        val params = symbols.params.get(builder) ?: return skip("guardClicks", "no_params")
         val items = symbols.items?.get(params) as? Array<*>
-        if (items != null && items.size != enabled.size) return
+        if (items != null && items.size != enabled.size) return skip("guardClicks", "size=${items.size}/${enabled.size}")
         val listener = symbols.listener
-        val original = listener.get(params) as? DialogInterface.OnClickListener ?: return
+        val original = listener.get(params) as? DialogInterface.OnClickListener ?: return skip("guardClicks", "no_listener")
         listener.set(params, DialogInterface.OnClickListener { dialog, which ->
             if (which !in enabled.indices || !enabled[which]) return@OnClickListener
             // 表示中に切断や接続先の変更があった場合も古い選択を渡さない。
-            val allowed = runCatching { dialogFlags(fragment)?.getOrNull(which) == true }.getOrDefault(false)
+            val allowed = runCatching { dialogFlags(fragment)?.getOrNull(which) == true }
+                .onFailure { context.hookError("guardClicks", it) }.getOrDefault(false)
             if (allowed) original.onClick(dialog, which)
         })
+        resumed("guardClicks")
     }
 
     private fun wrapAdapter(dialog: Any, enabled: BooleanArray) {
-        val alert = symbols.alert.get(dialog) ?: return
+        val alert = symbols.alert.get(dialog) ?: return skip("wrapAdapter", "no_alert")
         val adapter = symbols.adapter
-        val original = adapter.get(alert) as? ListAdapter ?: return
-        if (original.count != enabled.size) return
+        val original = adapter.get(alert) as? ListAdapter ?: return skip("wrapAdapter", "no_adapter")
+        if (original.count != enabled.size) return skip("wrapAdapter", "size=${original.count}/${enabled.size}")
         val list = symbols.listView.get(alert) as? ListView
         val wrapped = CodecAdapter(original, enabled)
         adapter.set(alert, wrapped)
         if (list?.adapter != null) list.adapter = wrapped
+        resumed("wrapAdapter")
     }
 }
 

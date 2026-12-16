@@ -77,4 +77,40 @@ class CodecStatusChangesTest {
         assertFalse(hooksReady(required - "codec.A2dpNativeInterface.init" + preference))
         assertNull(A2dpSymbols(javaClass.classLoader!!).codecPreference())
     }
+
+    @Test fun counterIncreasesTriggerReportsAndOnlyRecentEventsAreLogged() {
+        val changes = CodecStatusChanges()
+        fun update(status: String) = changes.changed(aptx, listOf(aptx), 8, 8, status)
+        assertNotNull(update("avdt_rej_hits=0"))
+        assertNull(update("avdt_rej_hits=0;sink_aac_decoded_frames=123"))
+        assertNotNull(update("avdt_rej_hits=1"))
+        assertNull(update("avdt_rej_hits=1"))
+        assertNull(update("avdt_rej_hits=0"))
+        for (key in listOf("aptx_ad_setcfg_fail", "aptx_ad_bld_fail", "aptx_ad_hal_cfg_fail")) {
+            assertNotNull(update("$key=2"))
+            assertNull(update("$key=2"))
+        }
+        assertEquals("state=installed;hits=1;raw=ab", changes.nativeChanges("state=installed;hits=1;raw=ab"))
+        assertEquals("state=installed;hits=2", changes.nativeChanges("state=installed;hits=2;raw=ab"))
+        val events = (1..8).map { "$it 10ms AVDT_PRS" }
+        val ring = events.joinToString("\n")
+        assertEquals(events.takeLast(4), changes.recentEvents(ring))
+        assertTrue(changes.recentEvents(ring).isEmpty())
+        assertEquals(listOf("9 10ms AVDT_REJ"), changes.recentEvents("$ring\n9 10ms AVDT_REJ"))
+        assertTrue(aptx.preference(0, 2, 0, -1).endsWith(" cs2=2 cs4=-1"))
+    }
+
+    @Test fun missingNativeLibraryReturnsAnEmptyRing() {
+        // ホスト側には JNI の実装がないため、旧ライブラリと同じ呼び出し失敗を確認できる。
+        val bridge = NativeBridge(javaClass.classLoader!!)
+        assertEquals("", bridge.events())
+    }
+
+    @Test fun sanitizedExceptionIncludesOriginAndFitsLimit() {
+        val error = IllegalStateException("AA:BB:CC:DD:EE:FF\n" + "x".repeat(300))
+        error.stackTrace = arrayOf(StackTraceElement("Hook", "call", "Hook.kt", 31))
+        val summary = error.diagnosticSummary()
+        assertTrue(summary.startsWith("IllegalStateException: <MAC> "))
+        assertTrue(summary.length <= 200 && summary.endsWith(" @ Hook.kt:31"))
+    }
 }

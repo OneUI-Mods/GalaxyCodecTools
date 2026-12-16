@@ -1,4 +1,5 @@
 #include "AptxAdaptiveCodec.h"
+#include "NativeEvents.h"
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -43,7 +44,25 @@ struct PeerExtension {
 };
 std::mutex diagMutex;
 AdaptiveDiagSnapshot diag{};
-PeerExtension peerExtension{};
+const char *validate(const void *self, const uint8_t *info, AdaptiveOta &peer) {
+  if (!self || !info) return "null";
+  if (!parseAptxAdaptiveOta(info, peer)) return "parse";
+  if (!peer.rates) return "no_rate";
+  if (!(peer.modes & stereoMask)) return "no_stereo";
+  return nullptr;
+}
+
+void negotiationFailure(bool config, const uint8_t *info, const char *reason) {
+  std::lock_guard lock(diagMutex);
+  ++(config ? diag.setConfigFail : diag.setPeerFail);
+  auto &failure = config ? diag.configFailure : diag.peerFailure;
+  failure.reason = reason;
+  failure.losc = info ? info[0] : 0;
+  failure.rates = failure.losc >= 9 ? info[9] : 0;
+  failure.modes = failure.losc >= 10 ? info[10] : 0;
+  recordEvent(config ? "AD_CFG" : "AD_PEER", "%s losc=%u rates=%x modes=%x",
+              reason, unsigned(failure.losc), unsigned(failure.rates), unsigned(failure.modes));
+}
 
 // 末尾まで検証してから選んだ IE を返す。送信側だけは純正のコピー上限を考慮する。
 template<class Byte> Byte *findAdaptiveInfo(Byte *tlv, size_t len, bool compact) {
@@ -89,9 +108,8 @@ void setFormat(uint8_t *obj, size_t offset, int flags) {
 
 bool setPeer(void *self, const uint8_t *info) {
   AdaptiveOta peer;
-  if (!self || !parseAptxAdaptiveOta(info, peer) || !peer.rates || !(peer.modes & stereoMask)) {
-    std::lock_guard lock(diagMutex);
-    ++diag.setPeerFail;
+  if (const auto reason = validate(self, info, peer)) {
+    negotiationFailure(false, info, reason);
     return false;
   }
   auto obj = static_cast<uint8_t *>(self);
@@ -103,6 +121,8 @@ bool setPeer(void *self, const uint8_t *info) {
   std::memmove(obj + layout.peerCapsOff, info, avdtCodecSize);
   std::lock_guard lock(diagMutex);
   ++diag.setPeerOk;
+  recordEvent("AD_PEER", "rates=%x modes=%x ext=%u features=%08x", unsigned(peer.rates),
+              unsigned(peer.modes), unsigned(diag.peerCapExtVer), diag.peerSupFeatures);
   return true;
 }
 
@@ -112,10 +132,8 @@ uint8_t setConfig(void *self, const uint8_t *info, bool isCapability, uint8_t *r
   constexpr uint8_t success = returnsStatus ? 0 : 1;  // A2DP_SUCCESS / true
   constexpr uint8_t invalid = returnsStatus ? 0xc1 : 0;  // A2DP_INVALID_PARAMS / false
   AdaptiveOta peer;
-  if (!self || !result || !parseAptxAdaptiveOta(info, peer) || !peer.rates ||
-      !(peer.modes & stereoMask)) {
-    std::lock_guard lock(diagMutex);
-    ++diag.setConfigFail;
+  if (const auto reason = result ? validate(self, info, peer) : "null") {
+    negotiationFailure(true, info, reason);
     return invalid;
   }
   auto obj = static_cast<uint8_t *>(self);
@@ -124,11 +142,20 @@ uint8_t setConfig(void *self, const uint8_t *info, bool isCapability, uint8_t *r
 #endif
   const auto available = rateFlags(peer.rates);
   const auto preferred = available & read<int>(obj, layout.userOff + 8);
+  int rateHz = 0;
   for (auto rate : rates) {
     if (!((preferred ? preferred : available) & rate.flag)) continue;
-    peer.rates &= rate.mask;
+    const uint8_t selected = peer.rates & rate.mask;
+    if (!selected) continue;
+    // 96 kHz の二つの表現を同時に設定しない。
+    peer.rates = selected & 0x20 ? 0x20 : selected & static_cast<uint8_t>(-selected);
+    rateHz = rate.hz;
     setFormat(obj, layout.currentOff, rate.flag);
     break;
+  }
+  if (!rateHz) {
+    negotiationFailure(true, info, "no_match");
+    return invalid;
   }
   for (auto mode : {0x20, 0x02, 0x08, 0x04}) {
     if (!(peer.modes & mode)) continue;
@@ -143,6 +170,9 @@ uint8_t setConfig(void *self, const uint8_t *info, bool isCapability, uint8_t *r
   negotiatedTtp = pack(peer.ttp);
   std::lock_guard lock(diagMutex);
   ++diag.setConfigOk;
+  diag.negotiatedRateHz = rateHz;
+  diag.negotiatedMode = peer.modes;
+  recordEvent("AD_CFG", "hz=%d mode=%x cap=%d", rateHz, unsigned(peer.modes), int(isCapability));
   return success;
 }
 
@@ -222,7 +252,15 @@ bool captureAptxAdaptivePeerTlv(const uint8_t *tlv, size_t len, uint8_t sigId) {
   diag.peerRawBytes.fill(0);
   std::copy_n(info, diag.peerRawLen, diag.peerRawBytes.begin());
   // 能力応答に拡張がなければ、以前の接続先の機能を引き継がない。
-  if (sigId == 2 || sigId == 12 || info[0] >= 18) peerExtension = parseExtension(info);
+  if (sigId == 2 || sigId == 12 || info[0] >= 18) {
+    const auto ext = parseExtension(info);
+    diag.peerHasExt = ext.hasPeerExt;
+    diag.peerCapExtVer = ext.peerCapExtVer;
+    diag.peerSupFeatures = ext.peerSupFeatures;
+    diag.negotiatedFeatures = 0;
+    diag.negotiatedRateHz = 0;
+    diag.negotiatedMode = 0;
+  }
   return true;
 }
 
@@ -234,14 +272,16 @@ AdaptiveWireInfo buildAptxAdaptiveWireOta(const uint8_t *compactInfo, bool isCap
   uint32_t features = r22Enabled ? 0x0f000017u : 0x0f000003u;
   if (!isCapability) {
     std::lock_guard lock(diagMutex);
-    if (peerExtension.hasPeerExt) {
-      if (!peerExtension.peerCapExtVer) {
+    diag.negotiatedFeatures = 0;
+    if (diag.peerHasExt) {
+      if (!diag.peerCapExtVer) {
         wire[19] = 0xaa;
         return wire;
       }
       // 機能の先頭バイトは上位 4 ビットの和集合と下位 4 ビットの積集合を使う。
-      const auto sink = peerExtension.peerSupFeatures;
+      const auto sink = diag.peerSupFeatures;
       features = (sink & 0xffffff00u) | ((sink | features) & 0xf0u) | ((sink & features) & 0x0fu);
+      diag.negotiatedFeatures = features;
     }
   }
   wire[18] = 1;
@@ -253,17 +293,25 @@ AdaptiveWireInfo buildAptxAdaptiveWireOta(const uint8_t *compactInfo, bool isCap
 }
 
 bool expandAptxAdaptiveAvdtTlv(uint8_t *start, uint8_t **endPtr, size_t maxTotalBytes, bool r22Enabled) {
-  if (!start || !endPtr || !*endPtr || *endPtr < start) return false;
+  const auto fail = [r22Enabled](const char *reason, unsigned losc = 0, int cap = -1) {
+    std::lock_guard lock(diagMutex);
+    ++diag.bldFail;
+    diag.bldReason = reason;
+    recordEvent("AVDT_BLD", "codec=aptX-AD losc=%u expanded=0 r22=%d cap=%d error=%s",
+                losc, int(r22Enabled), cap, reason);
+    return false;
+  };
+  if (!start || !endPtr || !*endPtr || *endPtr < start) return fail("bad_args");
   const size_t len = *endPtr - start;
-  if (len > maxTotalBytes) return false;
+  if (len > maxTotalBytes) return fail("too_large");
   const auto info = findAdaptiveInfo(start, len, true);
-  if (!info) return false;
+  if (!info) return fail("bad_tlv");
   const size_t oldSize = 1 + std::min<size_t>(info[0], avdtCodecSize - 1);
   const size_t growth = avdtAdaptiveWireSize - oldSize;
-  if (growth > maxTotalBytes - len) return false;
   // 96 kHz の 0xa0 は 2 ビットでも 1 種類のレートとして数える。
   const bool isCap = std::popcount(unsigned(rateFlags(info[9]))) > 1 ||
                      std::popcount(info[10] & 0x3fu) > 1;
+  if (growth > maxTotalBytes - len) return fail("overflow", info[0], isCap);
   const auto wire = buildAptxAdaptiveWireOta(info, isCap, r22Enabled);
   auto tail = info + oldSize;
   std::memmove(tail + growth, tail, *endPtr - tail);
@@ -273,6 +321,8 @@ bool expandAptxAdaptiveAvdtTlv(uint8_t *start, uint8_t **endPtr, size_t maxTotal
   ++diag.bldHits;
   diag.txRawLen = wire.size();
   diag.txRawBytes = wire;
+  recordEvent("AVDT_BLD", "codec=aptX-AD losc=%u expanded=1 r22=%d cap=%d features=%08x",
+              unsigned(wire[0]), int(r22Enabled), int(isCap), read<uint32_t>(wire.data(), 19));
   return true;
 }
 
@@ -324,9 +374,17 @@ void *createAptxAdaptive(int priority, AdaptiveAllocator allocate, uintptr_t con
 }
 
 bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAllocator allocate) {
-  if (!config || !hal || !allocate || read<int>(config, 0x20) != 5) return false;
+  const auto fail = [](const char *reason, int tag = 0) {
+    std::lock_guard lock(diagMutex);
+    ++diag.halCfgFail;
+    diag.halCfgReason = reason;
+    diag.halTag = tag;
+    recordEvent("AD_HAL_CFG", "%s tag=%d", reason, tag);
+    return false;
+  };
+  if (!config || !hal || !allocate || read<int>(config, 0x20) != 5) return fail("bad_args");
   const int tag = read<int>(hal, 0x58);
-  if (tag != 0 && tag != -1) return false;
+  if (tag != 0 && tag != -1) return fail("bad_tag", tag);
   auto rate = defaultRate;
   for (auto entry : rates)
     if (entry.flag == read<int>(config, 0x28)) rate = entry;
@@ -334,11 +392,16 @@ bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAll
   auto bitrate = read<uint32_t>(config, 8);
   // HAL が aptxMode に OR する先頭 2 バイトはゼロのまま、44.1 kHz のみ QTI R2.2 拡張を渡す。
   std::array<uint8_t, 11> sinkCaps{};
-  if (rate.hz == 44100) sinkCaps = {0x00, 0x00, 0x01, 0x17, 0x00, 0x00, 0x0f};
+  if (rate.hz == 44100) {
+    sinkCaps = {0x00, 0x00, 0x01, 0x17, 0x00, 0x00, 0x0f};
+    std::lock_guard lock(diagMutex);
+    if (diag.peerHasExt && diag.peerCapExtVer && diag.negotiatedFeatures)
+      write(sinkCaps.data(), 3, diag.negotiatedFeatures);
+  }
   uint8_t *data;
   try { data = static_cast<uint8_t *>(allocate(sinkCaps.size())); }
-  catch (...) { return false; }
-  if (!data) return false;
+  catch (...) { return fail("alloc_fail", tag); }
+  if (!data) return fail("alloc_fail", tag);
   std::memcpy(data, sinkCaps.data(), sinkCaps.size());
   // 途中で失敗しても元の共用体に触れない。ベクターの所有権は純正の破棄処理に渡す。
   std::memset(hal, 0, 96);
@@ -356,6 +419,7 @@ bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAll
   write(hal, 0x48, data + sinkCaps.size());
   write(hal, 0x50, data + sinkCaps.size());
   write(hal, 0x58, 4);
+  recordEvent("AD_HAL_CFG", "hz=%d tag=%d features=%08x", rate.hz, tag, read<uint32_t>(sinkCaps.data(), 3));
   return true;
 }
 }

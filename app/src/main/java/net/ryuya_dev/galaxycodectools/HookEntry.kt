@@ -25,6 +25,19 @@ private const val SETTINGS = "com.android.settings"
 private const val LIBRARY = "libgalaxycodectools.so"
 internal const val TAG = "GalaxyCodecTools"
 
+internal fun Throwable.diagnosticSummary(): String {
+    val frame = stackTrace.firstOrNull()
+    val location = frame?.let { " @ ${it.fileName ?: it.className}:${it.lineNumber}" }.orEmpty()
+    val prefix = DiagnosticText.line("${javaClass.simpleName}: ${message.orEmpty()}")
+    val suffix = DiagnosticText.line(location).take(96)
+    return prefix.take(200 - suffix.length) + suffix
+}
+
+internal fun Context.hookError(event: String, error: Throwable) {
+    hookWarning(event, error)
+    diagnostic(event, error.diagnosticSummary(), "W")
+}
+
 internal fun hookWarning(event: String, error: Throwable) {
     runCatching {
         Log.w(TAG, DiagnosticText.clean("$event\n${Log.getStackTraceString(error)}"))
@@ -87,6 +100,9 @@ internal class NativeBridge(val loader: ClassLoader) {
         Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
     private val status = bindings.getMethod("nativeStatus")
 
+    private val events = runCatching { bindings.getMethod("nativeEvents") }.getOrNull()
+
+    fun events() = runCatching { events?.invoke(null) as? String }.getOrNull().orEmpty()
     fun load() { bindings.getMethod("load").invoke(null) }
     fun configure(s: CodecSettings) {
         configure.invoke(null, s.masterEnabled, s.unlockAptxHd, s.unlockLhdcv5, s.unlockOpus,
@@ -112,7 +128,10 @@ class HookEntry : XposedModule() {
     // モジュール読み込み時点では Context がないため、取得できた時点で開始を記録する。
     private fun recordStart(context: Context, supported: Boolean, props: Map<String, String>) {
         context.diagnostic("module_load", "process=$processName version=${BuildConfig.VERSION_NAME}")
-        context.diagnostic("SnapdragonGuard", "supported=$supported ${props.summary()}", if (supported) "I" else "W")
+        val detail = if (context.packageName == SETTINGS) {
+            "companion=${SnapdragonGuard.companionState(props).name.lowercase()}(${SnapdragonGuard.companionVersionCode(props)})"
+        } else props.summary()
+        context.diagnostic("SnapdragonGuard", "supported=$supported $detail", if (supported) "I" else "W")
     }
 
     private fun withApplication(target: String, action: (Application) -> Unit) {
@@ -147,13 +166,13 @@ class HookEntry : XposedModule() {
                     val app = chain.thisObject as Application
                     if (app.packageName == target && current == null && settingsHooks == null) start(app, loader)
                 }.onFailure { error ->
-                    (chain.thisObject as? Context)?.diagnostic("startup_error", error.javaClass.name, "E")
+                    (chain.thisObject as? Context)?.diagnostic("startup_error", error.diagnosticSummary(), "E")
                     hookWarning("attach", error)
                 }
                 result
             }
         }.onFailure { error ->
-            withApplication(param.packageName) { it.diagnostic("package_error", error.javaClass.name, "E") }
+            withApplication(param.packageName) { it.diagnostic("package_error", error.diagnosticSummary(), "E") }
             hookWarning("package", error)
         }
     }
@@ -189,7 +208,7 @@ class HookEntry : XposedModule() {
             connect(context, loader, bridge, digest, epoch, null, settingsFrom(data))
         }.onFailure {
             hookWarning("startup", it)
-            stop("startup_error", it.javaClass.name)
+            stop("startup_error", it.diagnosticSummary())
         }
     }
 
@@ -228,7 +247,7 @@ class HookEntry : XposedModule() {
                     CrashGuard.markHealthy(context.createDeviceProtectedStorageContext(), resetEpoch = epoch)
                     hooks.publish()
                 }
-            }.onFailure { hookWarning("health", it) }
+            }.onFailure { context.hookError("health", it) }
         }, 15000)
         return hooks
     }
@@ -258,7 +277,7 @@ class HookEntry : XposedModule() {
         main.removeCallbacksAndMessages(null)
         true
     }.onFailure { error ->
-        (current?.context ?: settingsHooks?.context)?.diagnostic("hot_reload", error.javaClass.name, "E")
+        (current?.context ?: settingsHooks?.context)?.hookError("hot_reload", error)
     }.getOrDefault(false)
 
     override fun onHotReloaded(param: HotReloadedParam) {
@@ -290,10 +309,10 @@ class HookEntry : XposedModule() {
                 else -> return
             }
             param.oldHookHandles.forEach { old ->
-                if (old.id !in ids) runCatching { old.unhook() }.onFailure { hookWarning("unhook", it) }
+                if (old.id !in ids) runCatching { old.unhook() }.onFailure { context.hookError("unhook", it) }
             }
         }.onFailure { error ->
-            withApplication(param.processName) { it.diagnostic("hot_reload", error.javaClass.name, "E") }
+            withApplication(param.processName) { it.diagnostic("hot_reload", error.diagnosticSummary(), "E") }
             hookWarning("reload", error)
         }
     }

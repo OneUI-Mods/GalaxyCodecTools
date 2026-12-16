@@ -1,9 +1,18 @@
 #pragma once
 
+#include "AacLatmParser.h"
 #include <cstddef>
 #include <cstdint>
 
 namespace codec {
+struct AacSinkDiagSnapshot {
+  uint64_t decodedFrames{}, parseFail{}, codecFail{}, inputTimeout{}, drainFail{}, requeuedAfterDrain{};
+  AacLatmError lastParseError{};
+  int activeSampleRate{}, activeChannels{}, fallbackSampleRate{}, fallbackChannels{};
+};
+
+AacSinkDiagSnapshot aacSinkDiagSnapshot() noexcept;
+
 struct BtHdr {
   uint16_t event;
   uint16_t len;

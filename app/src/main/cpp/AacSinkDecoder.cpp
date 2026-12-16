@@ -1,6 +1,7 @@
 #include "AacSinkDecoder.h"
-#include "AacLatmParser.h"
+#include "NativeEvents.h"
 #include "SinkCodecPolicy.h"
+#include <atomic>
 #include <cstring>
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
@@ -28,9 +29,31 @@ AacConfig configFromCie(const uint8_t *info) {
 
 // 純正の受信デコーダーと同様、全入口で一つのセッションを共有する。
 std::mutex mutex;
+AacConfig fallback{}, active{};
+// PCM コールバック中の照会でも復号用のロックを取り直さない。
+std::mutex diagMutex;
+AacSinkDiagSnapshot diag;
+std::atomic<uint64_t> decodedFrames{};
+
+void recordConfig() {
+  std::lock_guard lock(diagMutex);
+  diag.activeSampleRate = active.sampleRate;
+  diag.activeChannels = active.channelCount;
+  diag.fallbackSampleRate = fallback.sampleRate;
+  diag.fallbackChannels = fallback.channelCount;
+  recordEvent("SINK_AAC", "active=%d/%d fallback=%d/%d", active.sampleRate, active.channelCount,
+              fallback.sampleRate, fallback.channelCount);
+}
+
+bool failure(uint64_t AacSinkDiagSnapshot::*counter, const char *reason) {
+  std::lock_guard lock(diagMutex);
+  ++(diag.*counter);
+  recordEvent("SINK_AAC", "%s", reason);
+  return false;
+}
+
 DecodedDataCallback callback{};
 AacLatmParser parser;
-AacConfig fallback{}, active{};
 AMediaCodec *decoder{};
 uint64_t samples{};
 std::array<uint8_t, UINT16_MAX> raw{};
@@ -41,14 +64,20 @@ void closeCodec() {
     AMediaCodec_delete(decoder);
     decoder = nullptr;
   }
-  active = {};
+  if (active.sampleRate) {
+    active = {};
+    recordConfig();
+  }
   samples = 0;
 }
 
 void reset() {
   closeCodec();
   parser.reset();
-  fallback = {};
+  if (fallback.sampleRate) {
+    fallback = {};
+    recordConfig();
+  }
   callback = nullptr;
 }
 
@@ -67,9 +96,11 @@ void cleanup() {
 void configure(const uint8_t *info) {
   std::lock_guard lock(mutex);
   const auto next = configFromCie(info);
-  if (next != fallback)
+  if (next != fallback) {
     parser.reset();
-  fallback = next;
+    fallback = next;
+    recordConfig();
+  }
 }
 
 bool ensureCodec(const AacConfig &config) {
@@ -97,6 +128,7 @@ bool ensureCodec(const AacConfig &config) {
   }
   decoder = candidate;
   active = config;
+  recordConfig();
   return true;
 }
 
@@ -133,20 +165,32 @@ bool drain() {
 }
 
 bool decode(BtHdr *packet) {
-  if (!packet || !packet->len)
-    return false;
   std::lock_guard lock(mutex);
+  if (!callback) return false;
   size_t length;
-  if (!callback || !parser.parse(packet->data + packet->offset, packet->len, raw, length, fallback) ||
-      !ensureCodec(parser.config()))
+  if (!packet || !packet->len ||
+      !parser.parse(packet->data + packet->offset, packet->len, raw, length, fallback)) {
+    std::lock_guard guard(diagMutex);
+    ++diag.parseFail;
+    diag.lastParseError = packet && packet->len ? parser.lastError() : AacLatmError::InvalidArgs;
+    recordEvent("SINK_AAC", "parse=%u", unsigned(diag.lastParseError));
     return false;
-
-  const auto index = AMediaCodec_dequeueInputBuffer(decoder, 5000);
-  if (index == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
-    // 出力待ちで入力が詰まっている場合は、既存の PCM を先に引き取る。
-    if (!drain())
-      closeCodec();
-    return false;
+  }
+  if (!ensureCodec(parser.config())) return failure(&AacSinkDiagSnapshot::codecFail, "configure");
+  const auto drainFailed = [] {
+    closeCodec();
+    return failure(&AacSinkDiagSnapshot::drainFail, "drain");
+  };
+  auto index = AMediaCodec_dequeueInputBuffer(decoder, 5000);
+  const bool retry = index == AMEDIACODEC_INFO_TRY_AGAIN_LATER;
+  if (retry) {
+    // 出力を引き取った後、一度だけ同じフレームの投入を再試行する。
+    if (!drain()) return drainFailed();
+    index = AMediaCodec_dequeueInputBuffer(decoder, 2000);
+    if (index < 0) {
+      if (index != AMEDIACODEC_INFO_TRY_AGAIN_LATER) closeCodec();
+      return failure(&AacSinkDiagSnapshot::inputTimeout, "input_timeout");
+    }
   }
   size_t capacity = 0;
   auto *buffer = index < 0 ? nullptr : AMediaCodec_getInputBuffer(decoder, index, &capacity);
@@ -155,13 +199,18 @@ bool decode(BtHdr *packet) {
     const auto timestampUs = samples * 1000000 / active.sampleRate;
     if (AMediaCodec_queueInputBuffer(decoder, index, 0, length, timestampUs, 0) == AMEDIA_OK) {
       samples += 1024;
-      if (drain())
-        return true;
+      if (retry) {
+        std::lock_guard guard(diagMutex);
+        ++diag.requeuedAfterDrain;
+      }
+      if (!drain()) return drainFailed();
+      decodedFrames.fetch_add(1, std::memory_order_relaxed);
+      return true;
     }
   }
   // 入力バッファの所有権を返せなかった場合も含め、次のパケットで作り直す。
   closeCodec();
-  return false;
+  return failure(&AacSinkDiagSnapshot::codecFail, "input");
 }
 
 void start() {
@@ -170,9 +219,18 @@ void start() {
 
 void suspend() {
   std::lock_guard lock(mutex);
-  if (decoder && AMediaCodec_flush(decoder) != AMEDIA_OK)
+  if (decoder && AMediaCodec_flush(decoder) != AMEDIA_OK) {
     closeCodec();
+    failure(&AacSinkDiagSnapshot::codecFail, "flush");
+  }
 }
+}
+
+AacSinkDiagSnapshot aacSinkDiagSnapshot() noexcept {
+  std::lock_guard lock(diagMutex);
+  auto result = diag;
+  result.decodedFrames = decodedFrames.load(std::memory_order_relaxed);
+  return result;
 }
 
 const A2dpDecoderInterface *aacSinkDecoderInterface() noexcept {

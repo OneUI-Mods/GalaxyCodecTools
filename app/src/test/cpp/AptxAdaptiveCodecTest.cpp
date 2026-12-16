@@ -103,11 +103,22 @@ void checkWire() {
   assert(load<uint32_t>(buildAptxAdaptiveWireOta(selected.data(), false, true).data() + 19) == 0x563412b5);
   assert(load<uint32_t>(buildAptxAdaptiveWireOta(selected.data(), false, false).data() + 19) == 0x563412a1);
   assert(load<uint32_t>(buildAptxAdaptiveWireOta(selected.data(), true, true).data() + 19) == 0x0f000017);
+  diag = adaptiveDiagSnapshot();
+  assert(diag.peerHasExt && diag.peerCapExtVer == 1 && diag.peerSupFeatures == 0x563412a5);
+  assert(diag.negotiatedFeatures == 0x563412a1);
+  std::array<uint8_t, 96> config{}, hal{};
+  config[0x20] = 5;
+  config[0x28] = 1;
+  assert(buildAptxAdaptiveHalConfig(config.data(), hal.data(), allocate));
+  auto data = load<uint8_t *>(hal.data() + 0x40);
+  assert(data[2] == 1 && load<uint32_t>(data + 3) == 0x563412a1);
+  ::operator delete(data);
   // 短い設定通知では能力を維持し、能力の再取得時は古い交渉結果を消す。
   peer[0] = 10;
   assert(captureAptxAdaptivePeerTlv(rx.data(), 14, 3));
   assert(buildAptxAdaptiveWireOta(selected.data(), false, true)[19] == 0xb5);
   assert(captureAptxAdaptivePeerTlv(rx.data(), 14, 2));
+  assert(!adaptiveDiagSnapshot().peerHasExt && !adaptiveDiagSnapshot().negotiatedFeatures);
   assert(buildAptxAdaptiveWireOta(selected.data(), false, false) == expected);
   peer[0] = 22;
   peer[19] = peer[20] = peer[21] = 0;
@@ -147,6 +158,7 @@ void checkWire() {
     auto end = tx.data() + 3 + compact + sizeof(tail);
     const auto oldEnd = end;
     assert(!expandAptxAdaptiveAvdtTlv(tx.data(), &end, 49, true));
+    assert(std::string_view(adaptiveDiagSnapshot().bldReason) == "overflow");
     assert(tx == original && end == oldEnd);
     assert(expandAptxAdaptiveAvdtTlv(tx.data(), &end, 50, true));
     assert(end == tx.data() + 50 && *end == 0xcd && tx[0] == 1 && !tx[1] && tx[2] == 7);
@@ -176,7 +188,12 @@ void checkWire() {
   const auto beforeNonAdaptive = adaptiveDiagSnapshot();
   assert(!captureAptxAdaptivePeerTlv(malformed.data(), 20, 2));
   assert(!expandAptxAdaptiveAvdtTlv(malformed.data(), &end, 64, true));
+  assert(std::string_view(adaptiveDiagSnapshot().bldReason) == "bad_tlv");
+  assert(!expandAptxAdaptiveAvdtTlv(malformed.data(), &end, 1, true));
+  assert(std::string_view(adaptiveDiagSnapshot().bldReason) == "too_large");
   assert(!expandAptxAdaptiveAvdtTlv(malformed.data(), nullptr, 64, true));
+  assert(std::string_view(adaptiveDiagSnapshot().bldReason) == "bad_args");
+  assert(adaptiveDiagSnapshot().bldFail == beforeNonAdaptive.bldFail + 3);
   const auto afterNonAdaptive = adaptiveDiagSnapshot();
   assert(afterNonAdaptive.prsHits == beforeNonAdaptive.prsHits &&
          afterNonAdaptive.bldHits == beforeNonAdaptive.bldHits);
@@ -215,6 +232,7 @@ void checkNegotiation(uint8_t *obj, const uintptr_t *original, uint8_t success, 
   assert(set(obj, info.data(), true, nullptr) == error);
   assert(set(obj, info.data(), true, result.data()) == success);
   const auto diag = adaptiveDiagSnapshot();
+  assert(std::string_view(diag.peerFailure.reason) == "null" && std::string_view(diag.configFailure.reason) == "null");
   assert(diag.setPeerOk == baseline.setPeerOk + 1 && diag.setPeerFail == baseline.setPeerFail + 1);
   assert(diag.setConfigOk == baseline.setConfigOk + 1 && diag.setConfigFail == baseline.setConfigFail + 2);
   assert(result[0] == 18 && result[9] == 0x10 && result[10] == 2);
@@ -235,8 +253,10 @@ void checkNegotiation(uint8_t *obj, const uintptr_t *original, uint8_t success, 
     }
   };
   info[10] = 0x2e;
-  select(0xf0, 8, 0xa0, 8, 96000);
+  select(0xf0, 8, 0x20, 8, 96000);
+  select(0xa0, 0, 0x20, 8, 96000);
   assert(result[10] == 0x20);
+  assert(adaptiveDiagSnapshot().negotiatedRateHz == 96000 && adaptiveDiagSnapshot().negotiatedMode == 0x20);
   select(0x80, 0, 0x80, 8, 96000);
   select(0xf0, 0, 0x10, 2, 48000);
   info[10] = 0x0e;
@@ -262,9 +282,17 @@ void checkNegotiation(uint8_t *obj, const uintptr_t *original, uint8_t success, 
   assert(set(obj, info.data(), false, result.data()) == success && result[9] == 0x40);
   info[10] = 1;
   assert(set(obj, info.data(), false, result.data()) == error);
+  assert(std::string_view(adaptiveDiagSnapshot().configFailure.reason) == "no_stereo");
+  assert(adaptiveDiagSnapshot().configFailure.modes == 1 && adaptiveDiagSnapshot().configFailure.rates == 0x40);
   info[10] = 2;
   info[9] = 0;
   assert(!peer(obj, info.data()) && set(obj, info.data(), true, result.data()) == error);
+  assert(std::string_view(adaptiveDiagSnapshot().peerFailure.reason) == "no_rate");
+  assert(std::string_view(adaptiveDiagSnapshot().configFailure.reason) == "no_rate");
+  uint8_t shortInfo[]{0};
+  assert(!peer(obj, shortInfo) && set(obj, shortInfo, true, result.data()) == error);
+  assert(std::string_view(adaptiveDiagSnapshot().peerFailure.reason) == "parse");
+  assert(std::string_view(adaptiveDiagSnapshot().configFailure.reason) == "parse");
   checkDepth();
 }
 
@@ -291,11 +319,14 @@ void checkHal(Ttp ttp) {
   std::array<uint8_t, 96> config{}, hal{};
   assert(!buildAptxAdaptiveHalConfig(config.data(), hal.data(), allocate));
   config[0x20] = 5;
+  assert(std::string_view(adaptiveDiagSnapshot().halCfgReason) == "bad_args");
   hal[0x58] = 3;
   auto before = hal;
   assert(!buildAptxAdaptiveHalConfig(config.data(), hal.data(), allocate) && hal == before);
+  assert(std::string_view(adaptiveDiagSnapshot().halCfgReason) == "bad_tag" && adaptiveDiagSnapshot().halTag == 3);
   hal.fill(0);
   assert(!buildAptxAdaptiveHalConfig(config.data(), hal.data(), [](size_t) -> void * { return nullptr; }));
+  assert(std::string_view(adaptiveDiagSnapshot().halCfgReason) == "alloc_fail" && adaptiveDiagSnapshot().halCfgFail >= 3);
   constexpr std::array<uint8_t, 11> emptyCaps{};
   constexpr std::array<uint8_t, 11> r22Caps{
       0x00, 0x00, 0x01, 0x17, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x00};

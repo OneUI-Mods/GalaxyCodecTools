@@ -2,10 +2,12 @@ package net.ryuya_dev.galaxycodectools
 
 import android.content.Context
 import android.provider.Settings
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import kotlin.concurrent.thread
 
 internal data class RootResult(val success: Boolean, val output: String, val rootDenied: Boolean = false)
@@ -116,11 +118,45 @@ internal object CompanionModuleInstaller {
         """.trimIndent()
     }
 
-    private fun drain(stream: InputStream): FutureTask<String> {
-        val reader = FutureTask { stream.bufferedReader().use { it.readText() } }
-        thread(isDaemon = true, name = "CompanionOutput") { reader.run() }
-        return reader
+    internal class Output(stream: InputStream) {
+        var timedOut = false
+            private set
+        private val bytes = ByteArrayOutputStream()
+        private val reader = FutureTask {
+            runCatching {
+                stream.use {
+                    val buffer = ByteArray(4096)
+                    while (true) {
+                        val count = it.read(buffer)
+                        if (count < 0) break
+                        // 上限以降もパイプを空にし、出力待ちでインストーラが停止するのを防ぐ。
+                        val keep = minOf(count, 64 * 1024 - bytes.size())
+                        if (keep > 0) bytes.write(buffer, 0, keep)
+                    }
+                }
+            }
+            Unit
+        }
+
+        init {
+            thread(isDaemon = true, name = "CompanionOutput") { reader.run() }
+        }
+
+        fun collect(timeoutMs: Long = 2000): String {
+            try {
+                reader.get(timeoutMs, TimeUnit.MILLISECONDS)
+            } catch (_: TimeoutException) {
+                // 子孫がパイプを保持していても、取得済みのマーカーと終了コードを使う。
+                timedOut = true
+                reader.cancel(true)
+            } catch (_: Exception) {
+                reader.cancel(true)
+            }
+            return bytes.toString("UTF-8")
+        }
     }
+
+    private fun drain(stream: InputStream) = Output(stream)
 
     private fun runRoot(command: String, timeoutSeconds: Long): RootResult {
         // su が拒否された場合と、権限取得後にインストーラが失敗した場合を区別する。
@@ -139,11 +175,13 @@ internal object CompanionModuleInstaller {
                 return RootResult(false, "su timed out")
             }
             // 子プロセスがパイプを継承していても無期限には待たない。
-            val out = stdout.get(2, TimeUnit.SECONDS)
-            val err = stderr.get(2, TimeUnit.SECONDS)
-            val denied = ROOT_MARKER !in out
+            val exitCode = process.exitValue()
+            val out = stdout.collect()
+            val err = stderr.collect()
+            // 読み取りが未完了ならマーカーの欠落だけで権限拒否と判定しない。
+            val denied = ROOT_MARKER !in out && !stdout.timedOut
             val output = (out.replace(ROOT_MARKER, "").trim() + "\n" + err.trim()).trim()
-            RootResult(!denied && process.exitValue() == 0, output, denied)
+            RootResult(!denied && exitCode == 0, output, denied)
         } catch (e: Exception) {
             process.destroyForcibly()
             RootResult(false, e.toString())

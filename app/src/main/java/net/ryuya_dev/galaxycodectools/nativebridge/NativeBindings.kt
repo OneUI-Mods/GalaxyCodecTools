@@ -18,4 +18,6 @@ object NativeBindings {
     @JvmStatic external fun configureSink(enableSinkOpus: Boolean, enableSinkAac: Boolean)
 
     @JvmStatic external fun nativeStatus(): String
+
+    @JvmStatic external fun nativeEvents(): String
 }
