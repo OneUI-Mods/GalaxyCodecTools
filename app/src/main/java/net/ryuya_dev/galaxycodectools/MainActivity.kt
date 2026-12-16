@@ -52,6 +52,11 @@ import java.io.File
 import java.util.Date
 import kotlin.concurrent.thread
 
+internal fun needsBluetoothToggleForAdaptive(
+    settings: CodecSettings, report: Snapshot, companionActive: Boolean,
+): Boolean = report.updatedAt > 0 && settings.masterEnabled && settings.unlockAptxAdaptive && companionActive &&
+    report.status["aptx_ad_ready"] == "1" && 5 !in CodecEvidence.from(report).supported
+
 class MainActivity : AppCompatActivity() {
     private val bundledVersion = BuildConfig.COMPANION_VERSION_NAME
     private val pendingStage get() = CompanionModuleInstaller.pendingStage(this)
@@ -343,12 +348,15 @@ class MainActivity : AppCompatActivity() {
                 "config_unavailable" -> R.string.config_unavailable
                 else -> R.string.missing
             }
+            val props = deviceProperties(report)
             summary.text = buildString {
                 append(getString(title))
                 if (known) {
                     append("\n${getString(R.string.native_hooks)} · ${getString(nativeState)}")
                     append("\n${updated(report)}")
                 }
+                if (needsBluetoothToggleForAdaptive(settings, report, SnapdragonGuard.aptxAdaptiveCompanionActive(props)))
+                    append("\n${getString(R.string.adaptive_bt_toggle_required)}")
                 if (settingsBlocked) append("\n${getString(R.string.settings_blocked)}")
             }
             master.isEnabled = supported
@@ -356,7 +364,7 @@ class MainActivity : AppCompatActivity() {
                 panel.enableTree(supported && master.isChecked)
             }
             // 一括設定の後で、主スイッチに依存しない追加モジュールの操作可否を反映する。
-            updateCompanion(deviceProperties(report), supported)
+            updateCompanion(props, supported)
             val sinkEnabled = supported && master.isChecked && sinkMode.isChecked
             sinkAac.isEnabled = sinkEnabled
             sinkOpus.isEnabled = sinkEnabled
@@ -836,6 +844,8 @@ class MainActivity : AppCompatActivity() {
                 appendLine("settingsState=${report.settingsState}")
                 appendLine("snapdragonSupported=${report.snapdragonSupported}")
                 appendLine("nativeStatus=${report.nativeStatus}")
+                appendLine("\n[Adaptive Diagnosis]")
+                DiagnosticReportBuilder.diagnosisHints(settings, report).forEach { appendLine(it) }
                 appendLine("\n[Multipoint & LE Audio]")
                 appendLine(DiagnosticText.clean(report.profileDiag).ifBlank { "(unavailable)" })
                 appendLine("\n[Native Event Ring]")

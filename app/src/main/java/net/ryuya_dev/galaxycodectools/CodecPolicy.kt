@@ -27,7 +27,8 @@ internal object CodecPolicy {
     // 実機の配列では番号 5 が省略されることがある。SSC UHQ の末尾は予約枠。
     val order = listOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
     val stock = order.zip(listOf(1001, 2001, 3001, -1, 5001, -1, -1, 5002, 8001, 0)).toMap()
-    val defaults = stock + mapOf(3 to 4001, 5 to 4201, 6 to 4501)
+    // 純正順では SSC を最優先に保ち、aptX Adaptive を LHDC v5 と LDAC より上に置く。
+    val defaults = stock + mapOf(3 to 4001, 5 to 6001, 6 to 4501)
     private val universal = mapOf(5 to 9004, 4 to 9003, 7 to 9002, 3 to 9001, 8 to 8001)
 
     // サービス側のマスクは上記の番号と別体系。

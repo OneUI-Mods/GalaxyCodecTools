@@ -33,6 +33,7 @@
     <string name="sink_opus_hint">Allow Opus alongside SBC when the sender supports it. Changing this setting briefly disconnects incoming audio.</string>
     <string name="unlock">Unlock codecs</string>
     <string name="adaptive_experimental">aptX Adaptive / Lossless (R2.2)</string>
+    <string name="adaptive_bt_toggle_required">Turn Bluetooth off and back on once to activate aptX Adaptive.</string>
     <string name="unlock_adaptive">Install the Companion module and perform a full reboot. A soft reboot will not work. Metamodule-based KernelSU also requires Hybrid Mount or a similar mount metamodule. Restart Bluetooth after changing this switch. ADSP only.</string>
     <string name="companion_active">Companion HAL: Active (%1$s)</string>
     <string name="companion_active_r22">Companion HAL: Active (R2.1 / R2.2 · %1$s)</string>

@@ -33,6 +33,7 @@
     <string name="sink_opus_hint">送信機器が対応していれば、SBC に加えて Opus も使えます。変更時は受信接続が一度切れます。</string>
     <string name="unlock">コーデック解放</string>
     <string name="adaptive_experimental">aptX Adaptive / Lossless（R2.2）</string>
+    <string name="adaptive_bt_toggle_required">aptX Adaptive を有効にするため、Bluetooth を一度オフ→オンしてください。</string>
     <string name="unlock_adaptive">追加モジュールの導入後、端末の通常再起動が必要です（ソフトリブート不可）。メタモジュール方式の KernelSU では Hybrid Mount なども必要です。設定変更後は Bluetooth を入れ直してください。ADSP 専用です。</string>
     <string name="companion_active">追加モジュールの HAL：有効（%1$s）</string>
     <string name="companion_active_r22">追加モジュールの HAL：有効（R2.1 / R2.2 · %1$s）</string>

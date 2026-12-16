@@ -22,6 +22,36 @@ internal object DiagnosticReportBuilder {
         )
     }
 
+    fun diagnosisHints(settings: CodecSettings, snapshot: Snapshot): List<String> = buildList {
+        val status = snapshot.status
+        val enabled = settings.masterEnabled && settings.unlockAptxAdaptive
+        fun hits(key: String) = status[key]?.toLongOrNull() ?: 0L
+        if (enabled && status["state"] in setOf("installed", "partial") && status["aptx_ad_ready"] != "1")
+            add("native_adaptive_not_ready(fail=${status["ad_fail_step"] ?: "none"})")
+        if (enabled && status["aptx_ad_ready"] == "1" && 5 !in CodecEvidence.from(snapshot).supported)
+            add("bt_toggle_required")
+        if (hits("aptx_ad_hal_hits") > 0 && hits("aptx_ad_offload_hits") == 0L)
+            add("offload_never_started(hal=${status["aptx_ad_hal_hits"]},rate=${status["aptx_ad_rate"] ?: "0"})")
+        if (hits("aptx_ad_avdt_rej_hits") > 0)
+            add("avdt_rejected(hits=${status["aptx_ad_avdt_rej_hits"]},err=${status["aptx_ad_last_rej_err"] ?: "0x0"}," +
+                "param=${status["aptx_ad_last_rej_param"] ?: "0x0"},compat=${status["aptx_ad_compat_level"] ?: "0"})")
+        if (hits("aptx_ad_prs_hits") > 0 && status["aptx_ad_r22_peer_cap"] == "0") add("peer_no_r22_cap")
+        // 現行のプロファイル診断はセミコロン区切りの blockReasons も使用する。
+        val profile = snapshot.profileDiag
+        val blockers = profile.substringAfter("blockers=", profile.substringAfter("blockReasons=", ""))
+            .substringBefore(' ').substringBefore(';')
+        if (blockers.isNotBlank() && blockers != "none") add("profile_blockers=$blockers")
+        if (enabled) {
+            val adPriority = CodecPolicy.priority(settings, 5)
+            val aptxPriority = CodecPolicy.priority(settings, 2)
+            val ldacPriority = CodecPolicy.priority(settings, 4)
+            when {
+                adPriority < aptxPriority -> add("adaptive_priority_below_aptx(ad=$adPriority<aptx=$aptxPriority)")
+                adPriority < ldacPriority -> add("adaptive_priority_below_ldac(ad=$adPriority<ldac=$ldacPriority)")
+            }
+        }
+    }.ifEmpty { listOf("ok") }.map { DiagnosticText.clean(it) }
+
     fun build(
         versionName: String, versionCode: Int, device: Map<String, String>,
         settings: CodecSettings, snapshot: Snapshot, logs: List<String>,
@@ -60,6 +90,8 @@ internal object DiagnosticReportBuilder {
                 "15:vendor_init 16:codec_equals 17:factory 18:avdt_prs 19:avdt_bld")
             appendLine("gate_bits=1:aptX_HD 2:LHDCv5 4:Opus 8:LC3")
         }
+        appendLine("\n[Adaptive Diagnosis]")
+        diagnosisHints(settings, snapshot).forEach { appendLine(it) }
         appendLine("\n[Multipoint & LE Audio]")
         appendLine(DiagnosticText.clean(snapshot.profileDiag).ifBlank { "(unavailable)" })
         appendLine("\n[Native Event Ring]")

@@ -68,6 +68,13 @@ internal data class CodecDiagnostic(
     fun selectable() = "$index:$name:$sampleRate:$channelMode"
 }
 
+internal fun nativeStateSignature(status: String): String = buildString {
+    append(status.substringBefore(';'))
+    for (key in listOf(";aptx_ad_ready=", ";ad_fail_step=")) {
+        append(key).append(status.substringAfter(key, "").substringBefore(';'))
+    }
+}
+
 // 診断ログの行頭と連番の分を残し、送受信データをキーの途中で分けない。
 internal fun nativeStatusParts(status: String): List<String> = buildList {
     var start = 0
@@ -264,6 +271,8 @@ internal class A2dpHooks(
     private var lastEffective: String? = null
     private val warnedEnabled = AtomicBoolean()
     private val profileDiag = AtomicReference(previous?.getString("profileDiag").orEmpty())
+    private val lastPreferenceBlock = AtomicReference<String>()
+    private val lastNormalization = AtomicReference<String>()
     private val lastPreference = AtomicReference<String>()
     private val lastActivation = AtomicReference<Int>()
     private val retry = AdaptiveRetryController()
@@ -318,6 +327,8 @@ internal class A2dpHooks(
 
     private fun resetNegotiation(reason: String) {
         lastPreference.set(null)
+        lastPreferenceBlock.set(null)
+        lastNormalization.set(null)
         lastActivation.set(null)
         lastPeerOverride.set(null)
         bridge.resetAdaptiveNegotiation(reason)
@@ -325,6 +336,8 @@ internal class A2dpHooks(
 
     @Synchronized fun retire() {
         retired = true
+        lastPreferenceBlock.set(null)
+        lastNormalization.set(null)
         cancelActivation()
         cancelRetry()
         cache.retire()
@@ -455,9 +468,9 @@ internal class A2dpHooks(
 
     private fun nativeStatus(): String {
         val status = bridge.status()
-        val state = status.substringBefore(';')
+        val state = nativeStateSignature(status)
         if (lastNativeState.getAndSet(state) != state) {
-            val level = when (state) {
+            val level = when (state.substringBefore(';')) {
                 "state=hook_failed", "state=jni_error" -> "E"
                 "state=partial", "state=signature_not_found" -> "W"
                 else -> "I"
@@ -584,9 +597,13 @@ internal class A2dpHooks(
             if (registered) deoptimizeCallers("deopt.A2dpService.isPeerSupportedCodec", resolver.peerSupportedCodecCallers())
         }
         resolver.codecPreference()?.let { method ->
-            val registered = register("codec.A2dpService.setCodecConfigPreference", method, before = { chain ->
-                recordPreference(chain, method)
-            })
+            val id = "codec.A2dpService.setCodecConfigPreference"
+            val registered = registerAround(id, method) { chain ->
+                if (retired) return@registerAround chain.proceed()
+                val replacement = runCatching { recordPreference(chain, method) }
+                    .onFailure { context.hookError(id, it) }.getOrNull()
+                if (replacement == null) chain.proceed() else chain.proceed(arrayOf(chain.args[0], replacement))
+            }
             if (registered) {
                 deoptimizeCallers("deopt.A2dpService.setCodecConfigPreference", resolver.codecPreferenceCallers())
             }
@@ -767,8 +784,22 @@ internal class A2dpHooks(
         }, request, 400L)
     }
 
-    private fun recordPreference(chain: Chain, method: Method) {
-        if (retry.inRetry) return
+    private fun normalizedAdaptiveConfig(config: Config, rates: Int, level: Int, settings: CodecSettings): Config? {
+        val matches = Build.VERSION.SDK_INT < 35 ||
+            CodecApi35.option(config)?.first == SettingsCodecListPolicy.CODEC_ID_APTX_ADAPTIVE
+        val next = normalizeAdaptivePreference(config.sampleRate, config.bitsPerSample, config.channelMode,
+            config.codecPriority, rates, level, matches)
+        if (!next.changed) return null
+        val builder = BluetoothCodecConfig.Builder()
+        CodecCompat.setType(builder, 5, null, settings.lhdcv5Supported)
+        return builder.setSampleRate(next.sampleRate).setBitsPerSample(next.bitsPerSample)
+            .setChannelMode(next.channelMode).setCodecPriority(next.priority)
+            .setCodecSpecific1(config.codecSpecific1).setCodecSpecific2(config.codecSpecific2)
+            .setCodecSpecific3(config.codecSpecific3).setCodecSpecific4(config.codecSpecific4).build()
+    }
+
+    private fun recordPreference(chain: Chain, method: Method): Config? {
+        if (retry.inRetry) return null
         // 接続状態を問い合わせている間に届いた新しい要求や切断を優先する。
         val generation = synchronized(retry) {
             cancelActivation()
@@ -781,16 +812,28 @@ internal class A2dpHooks(
         val s = settings
         if (!s.masterEnabled || config == null || service == null) {
             synchronized(retry) { if (generation == preferenceGeneration) cancelRetry() }
-            return
+            return null
         }
         val type = index(config)
-        val request = device?.let { CodecRequest(service, it, config, method, type) }
-        val activate = request != null && active.isSuccess && device != active.getOrNull() &&
-            service.profileCall("getConnectionState", device) == BluetoothProfile.STATE_CONNECTED
         val native = bridge.status()
         val counters = adaptiveCounters(native)
+        val status = device?.let {
+            runCatching { bindings[A2dpTarget.STATUS]?.method?.invoke(service, it) as? BluetoothCodecStatus }
+                .onFailure { context.hookError("codecPreferenceStatus", it) }.getOrNull()
+        }
+        val capabilities = status?.codecsSelectableCapabilities.orEmpty()
+        val replacement = if (s.unlockAptxAdaptive && type == 5) {
+            val rates = capabilities.fold(0) { mask, codec ->
+                if (index(codec) == 5) mask or codec.sampleRate else mask
+            }
+            normalizedAdaptiveConfig(config, rates, counters?.second ?: 0, s)
+        } else null
+        val effectiveConfig = replacement ?: config
+        val request = device?.let { CodecRequest(service, it, effectiveConfig, method, type) }
+        val activate = request != null && active.isSuccess && device != active.getOrNull() &&
+            service.profileCall("getConnectionState", device) == BluetoothProfile.STATE_CONNECTED
         synchronized(retry) {
-            if (retired || !settings.masterEnabled || generation != preferenceGeneration) return
+            if (retired || !settings.masterEnabled || generation != preferenceGeneration) return null
             if (activate) pendingActivate.set(request)
             if (pending?.device != device) retry.reset()
             pending = if (s.unlockAptxAdaptive && type == 5 && request != null && counters != null) {
@@ -801,14 +844,33 @@ internal class A2dpHooks(
                 null
             }
         }
-        val detail = describe(config).preference(
+        if (replacement != null) {
+            val change = "from=[${describe(config).preference()}] to=[${describe(replacement).preference()}]"
+            if (lastNormalization.getAndSet(change) != change)
+                context.diagnostic("codec_preference_normalized", change)
+        } else lastNormalization.set(null)
+        // 診断に失敗しても補正済みの要求はそのまま純正処理に渡す。
+        runCatching {
+            val reason = detectPreferenceBlockReason(device != null, service.profileCall("isDualPlayEnabled") == true,
+                status != null, capabilities.any { it.isMandatoryCodec },
+                status?.isCodecConfigSelectable(effectiveConfig) == true)
+            val block = reason?.let {
+                if (it == "not_selectable") {
+                    val selectable = capabilities.joinToString(",") { codec -> describe(codec).selectable() }
+                    "reason=$it requested=[${describe(effectiveConfig).preference()}] selectable=[$selectable]"
+                } else "reason=$it codec=$type"
+            }
+            if (lastPreferenceBlock.getAndSet(block) != block && block != null)
+                context.diagnostic("codec_preference_blocked", block, "W")
+        }.onFailure { context.hookError("codecPreferenceBlock", it) }
+        val detail = describe(effectiveConfig).preference(
             config.codecSpecific1, config.codecSpecific2, config.codecSpecific3, config.codecSpecific4)
         if (lastPreference.getAndSet(detail) != detail) context.diagnostic("codec_preference", detail)
         if (updateProfiles(service, service.profileField("mA2dpServiceHelper"), device, active, counters?.second))
             publish(status = native)
         if (!activate || retired || pendingActivate.get() !== request) {
             lastActivation.set(null)
-            return
+            return replacement
         }
         val changed = lastActivation.getAndSet(type) != type
         if (changed) context.diagnostic("a2dp_activate", "requested_codec=$type reason=inactive_a2dp")
@@ -818,6 +880,7 @@ internal class A2dpHooks(
             cancelActivation(request)
             if (changed) context.diagnostic("a2dp_activate", "requested_codec=$type result=failed", "W")
         }
+        return replacement
     }
 
     private fun retryIfRejected(device: BluetoothDevice?, current: Int?, counters: Pair<Long, Int>?) {
