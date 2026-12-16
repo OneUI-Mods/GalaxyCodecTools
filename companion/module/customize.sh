@@ -1,5 +1,14 @@
 #!/system/bin/sh
 [ "$ARCH" = arm64 ] || abort "! This module requires arm64."
+vendor_build_id() {
+    fingerprint=$(getprop ro.vendor.build.fingerprint | tr -d '\r\n')
+    if [ -n "$fingerprint" ]; then
+        printf '%s' "$fingerprint"
+    else
+        getprop ro.build.fingerprint | tr -d '\r\n'
+    fi
+}
+
 stock=/vendor/lib64/libbluetooth_audio_session_aidl.so
 target="$MODPATH/system$stock"
 patcher="$MODPATH/bin/patch_bt_audio_hal"
@@ -24,6 +33,10 @@ if "$patcher" --verify-only "$stock" >/dev/null 2>&1; then
     fi
 else
     sha256sum "$stock" > "$MODPATH/stock.sha256" || abort "! Cannot hash stock HAL."
+fi
+vendor_fp=$(vendor_build_id)
+if [ -n "$vendor_fp" ]; then
+    printf '%s\n' "$vendor_fp" > "$MODPATH/stock.build" || abort "! Cannot save vendor build."
 fi
 set_perm "$target" 0 0 0644 u:object_r:vendor_file:s0
 

@@ -46,12 +46,15 @@ internal class SettingsCodecDialogHooks(
         cache.retire()
     }
 
-    fun install(onReady: () -> Unit, onFinished: (matched: Boolean) -> Unit = {}) {
+    fun install(
+        onReady: () -> Unit, onFinished: (matched: Boolean) -> Unit = {}, onCleanup: () -> Unit = {},
+    ) {
         cache.resolve(
             restore = { SettingsSymbols(loader, it.toMutableMap()) },
             standard = { SettingsSymbols.standard(loader) },
             scan = { SettingsSymbols.scan(loader, it) },
             onFinished = onFinished,
+            onCleanup = onCleanup,
         ) { resolved -> attach(resolved, onReady) }
     }
 
@@ -65,6 +68,8 @@ internal class SettingsCodecDialogHooks(
             val enabled = dialogFlags(dialog) ?: return@after
             guardClicks(dialog, chain.args[0]!!, enabled)
         }
+        runCatching { module.deoptimize(symbols.create) }
+            .onFailure { context.hookError("deopt.Settings.onCreateDialog", it) }
         after(symbols.create, "codec.Settings.onCreateDialog") { chain, result ->
             if (!symbols.listFragment.isInstance(chain.thisObject) || !symbols.dialog.isInstance(result)) return@after
             val enabled = dialogFlags(chain.thisObject!!) ?: return@after

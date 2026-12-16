@@ -276,6 +276,7 @@ internal class A2dpHooks(
 
     private val handler = Handler(Looper.getMainLooper())
     private var receiverRegistered = false
+    private var observerRegistered = false
     private var requestedSinkCodecs: SinkCodecs? = null
     private var restartAt = 0L
     private val restartSink = Runnable { syncSink() }
@@ -296,10 +297,17 @@ internal class A2dpHooks(
         cancelRetry()
         cache.retire()
         handler.removeCallbacksAndMessages(null)
-        if (receiverRegistered) runCatching { context.unregisterReceiver(receiver) }
-            .onFailure { context.hookError("unregisterReceiver", it) }
-        runCatching { context.contentResolver.unregisterContentObserver(observer) }
-            .onFailure { context.hookError("unregister", it) }
+        if (receiverRegistered) {
+            receiverRegistered = false
+            runCatching { context.unregisterReceiver(receiver) }.onFailure {
+                if (it !is IllegalArgumentException) context.hookError("unregisterReceiver", it)
+            }
+        }
+        if (observerRegistered) {
+            observerRegistered = false
+            runCatching { context.contentResolver.unregisterContentObserver(observer) }
+                .onFailure { context.hookError("unregister", it) }
+        }
     }
 
     // 実行元は BLUETOOTH_CONNECT を持つ Bluetooth プロセス。
@@ -512,8 +520,8 @@ internal class A2dpHooks(
         if (running) handler.postDelayed(reportSink, 400L)
     }
 
-    @Synchronized fun install(initial: CodecSettings?, onReady: () -> Unit) {
-        if (retired) return
+    @Synchronized fun install(initial: CodecSettings?, onReady: () -> Unit, onFinished: () -> Unit = {}) {
+        if (retired) return onFinished()
         runCatching { refresh(initial) }.onFailure { context.hookError("refresh", it) }
         val resolver = A2dpSymbols(loader)
         val direct = A2dpTarget.entries.mapNotNull { target ->
@@ -521,9 +529,12 @@ internal class A2dpHooks(
         }.toMap()
         attach(resolver, direct)
         resolver.codecPreference()?.let { method ->
-            register("codec.A2dpService.setCodecConfigPreference", method, before = { chain ->
+            val registered = register("codec.A2dpService.setCodecConfigPreference", method, before = { chain ->
                 recordPreference(chain, method)
             })
+            if (registered) {
+                deoptimizeCallers("deopt.A2dpService.setCodecConfigPreference", resolver.codecPreferenceCallers())
+            }
         }
         registerNative(resolver, "A2dpSinkNativeInterface", "init",
             sync = true, before = {
@@ -562,6 +573,7 @@ internal class A2dpHooks(
         }
         reportRegistration("standard", direct.keys)
         runCatching { context.contentResolver.registerContentObserver(ConfigProvider.REFRESH, false, observer) }
+            .onSuccess { observerRegistered = true }
             .onFailure { context.hookError("observer", it) }
         runCatching {
             val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
@@ -571,8 +583,9 @@ internal class A2dpHooks(
         syncSink()
         if (hookReady) onReady()
         val missing = A2dpTarget.entries.toSet() - direct.keys
-        if (missing.isEmpty()) return
+        if (missing.isEmpty()) return onFinished()
         cache.resolve(
+            onCleanup = onFinished,
             restore = { resolver.restore(missing, it) },
             scan = { resolver.scan(missing, it) },
         ) { resolved ->

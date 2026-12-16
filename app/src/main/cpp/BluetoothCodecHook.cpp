@@ -395,7 +395,6 @@ void *createCodec(int index, int priority) noexcept {
     priority = opusPriority.load();
     ++priorityHits;
   }
-  void *obj = nullptr;
   const bool useAdaptive = index == 5 && adaptiveEnabled();
   bool constructingAac = false;
   try {
@@ -436,7 +435,7 @@ void *createCodec(int index, int priority) noexcept {
 
     // 純正の init() が失敗した場合のみ、同じ確保関数とコンストラクタで再生成する。
     constructingAac = true;
-    obj = reinterpret_cast<Alloc>(targets.aacSinkAlloc)(targets.aacSinkSize);
+    auto obj = reinterpret_cast<Alloc>(targets.aacSinkAlloc)(targets.aacSinkSize);
     if (!obj) {
       ++sinkAacCtorFail;
       return nullptr;
@@ -448,8 +447,8 @@ void *createCodec(int index, int priority) noexcept {
   } catch (...) {
     if (useAdaptive) ++adCreateFail;
     if (constructingAac) ++sinkAacCtorFail;
-    if (obj)
-      ::operator delete(obj);
+    // libbluetooth_jni.so 側の確保領域は別アロケータの ::operator delete で解放しない。
+    // 例外時はヒープ破壊を避けるためリークを許容する。
     return nullptr;
   }
 }

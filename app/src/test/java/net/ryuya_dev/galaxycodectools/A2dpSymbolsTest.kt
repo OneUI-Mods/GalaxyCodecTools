@@ -87,8 +87,27 @@ class A2dpSymbolsTest {
         constructor(index: Int) : this() { require(index >= 0) }
     }
 
+    private interface Preference<T> {
+        fun setCodecConfigPreference(value: T)
+    }
+
+    private abstract class ServiceBinder : Preference<String> {
+        override fun setCodecConfigPreference(value: String) = Unit
+        abstract fun setCodecConfigPreference(value: Int)
+        companion object {
+            @JvmStatic fun setCodecConfigPreference() = Unit
+        }
+    }
+
+    @Test fun preferenceCallersExcludeStaticAbstractAndBridgeMethods() {
+        val method = ServiceBinder::class.java.getDeclaredMethod("setCodecConfigPreference", String::class.java)
+        assertEquals(listOf(method), symbols.codecPreferenceCallers())
+        assertTrue(A2dpSymbols(javaClass.classLoader!!).codecPreferenceCallers().isEmpty())
+    }
+
     private val symbols = A2dpSymbols(object : ClassLoader(javaClass.classLoader) {
         override fun loadClass(name: String): Class<*> = when (name) {
+            "com.android.bluetooth.a2dp.A2dpServiceBinder" -> ServiceBinder::class.java
             "com.android.bluetooth.a2dp.A2dpService" -> Service::class.java
             "com.android.bluetooth.a2dpsink.A2dpSinkService" -> SinkService::class.java
             A2dpTarget.EVENT.className -> SourceHelper::class.java

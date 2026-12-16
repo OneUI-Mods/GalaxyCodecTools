@@ -169,6 +169,16 @@ void checkInlineHooks() {
   assert(!std::memcmp(obj + 0x178, negotiated.data(), negotiated.size()));
   assert(!std::memcmp(obj + 0x1a0, caps.data(), caps.size()));
   ::operator delete(obj);
+  // 純正側の領域を模した静的バッファは例外時にも解放してはならない。
+  adaptive.aptxAlloc = reinterpret_cast<Address>(+[](size_t bytes) -> void * {
+    alignas(16) static uint8_t storage[0x1b8];
+    assert(bytes == sizeof(storage));
+    return storage;
+  });
+  adaptive.a2dpCodecConfigCtor = reinterpret_cast<Address>(
+      +[](void *, int, uint64_t, const std::string &, int) { throw 1; });
+  const auto failures = adCreateFail.load();
+  assert(!createCodec(5, 4201) && adCreateFail == failures + 1);
   targets.hasLhdcv5Gate = true;
   assert(supported(7));
 }
@@ -285,6 +295,8 @@ void checkCreate() {
   failCtor = true;
   assert(!createCodec(14, 789) && allocCalls == 2 && ctorCalls == 1 && !sinkAacCtorHits);
   assert(lastPriority == 789 && ctorPriority == 789);
+  // テスト用アロケータの所有者が例外時の領域を回収する。
+  ::operator delete(allocated);
   failCtor = false;
   auto obj = createCodec(14, -1);
   assert(obj && obj == allocated && createCalls == before + 4);

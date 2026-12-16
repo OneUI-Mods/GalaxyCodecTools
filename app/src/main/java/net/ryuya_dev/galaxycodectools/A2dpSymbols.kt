@@ -51,6 +51,10 @@ internal class A2dpSymbols(private val loader: ClassLoader) {
         ).takeUnless { Modifier.isStatic(it.modifiers) || Modifier.isAbstract(it.modifiers) || it.isBridge }
     }.getOrNull()
 
+    fun codecPreferenceCallers(): List<Executable> =
+        load("com.android.bluetooth.a2dp.A2dpServiceBinder")
+            ?.instanceMethods { it.name == "setCodecConfigPreference" }.orEmpty()
+
     // init の整数やフラグ引数は世代ごとに位置が変わる。構成配列の出現順だけを使う。
     fun nativeMethods(owner: String, name: String): List<Method> = runCatching {
         val namespace = if (owner == "A2dpSinkNativeInterface") "a2dpsink" else "a2dp"

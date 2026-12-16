@@ -18,6 +18,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import java.io.File
 import java.security.MessageDigest
 import java.util.WeakHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipFile
 
 private const val HOST = "com.android.bluetooth"
@@ -113,6 +114,16 @@ internal class NativeBridge(val loader: ClassLoader) {
         configureSink.invoke(null, CodecPolicy.shouldUnlockSinkOpus(s), CodecPolicy.shouldUnlockSinkAac(s))
     }
     fun status() = runCatching { status.invoke(null) as String }.getOrDefault("state=jni_error")
+}
+
+internal fun <T> unhookStale(
+    handles: Collection<T>, activeIds: Set<String>, done: AtomicBoolean,
+    id: (T) -> String?, unhook: (T) -> Unit, onError: (Throwable) -> Unit,
+) {
+    if (!done.compareAndSet(false, true)) return
+    handles.forEach { old ->
+        runCatching { if (id(old) !in activeIds) unhook(old) }.onFailure(onError)
+    }
 }
 
 class HookEntry : XposedModule() {
@@ -215,10 +226,12 @@ class HookEntry : XposedModule() {
     private fun connectSettings(
         context: Context, loader: ClassLoader, epoch: Long,
         flags: WeakHashMap<Any, BooleanArray> = WeakHashMap(), onReady: () -> Unit = {},
+        onCleanup: (Set<String>) -> Unit = {},
     ): SettingsCodecDialogHooks {
         val hooks = SettingsCodecDialogHooks(this, context, loader, epoch, flags)
         settingsHooks = hooks
         hooks.install(
+            onCleanup = { onCleanup(hooks.ids) },
             onReady = {
                 onReady()
                 context.reportSettings("installed")
@@ -237,10 +250,11 @@ class HookEntry : XposedModule() {
     private fun connect(
         context: Context, loader: ClassLoader, bridge: NativeBridge, digest: String, epoch: Long,
         previous: Bundle?, startup: CodecSettings? = null, onReady: () -> Unit = {},
+        onCleanup: (Set<String>) -> Unit = {},
     ): A2dpHooks {
         val hooks = A2dpHooks(this, context, loader, bridge, digest, epoch, previous)
         current = hooks
-        hooks.install(startup, onReady)
+        hooks.install(startup, onReady) { onCleanup(hooks.ids) }
         main.postDelayed({
             runCatching {
                 if (current === hooks) {
@@ -281,6 +295,13 @@ class HookEntry : XposedModule() {
     }.getOrDefault(false)
 
     override fun onHotReloaded(param: HotReloadedParam) {
+        val done = AtomicBoolean()
+        val handles = param.oldHookHandles.toList()
+        fun cleanup(context: Context?, ids: Set<String>) {
+            unhookStale(handles, ids, done, { it.id }, { it.unhook() }) {
+                context?.hookError("unhook", it) ?: hookWarning("unhook", it)
+            }
+        }
         runCatching {
             val saved = param.savedInstanceState as Array<*>
             val context = saved[0] as Context
@@ -293,25 +314,24 @@ class HookEntry : XposedModule() {
                 log(Log.INFO, TAG, "ONEUI_MODS_HOT_RELOAD " +
                     "package=${BuildConfig.APPLICATION_ID} version=${BuildConfig.VERSION_CODE} pid=${Process.myPid()}")
             }
-            val ids = when (param.processName) {
+            when (param.processName) {
                 SETTINGS -> {
                     check(SnapdragonGuard.supported(SnapdragonGuard.properties()))
                     @Suppress("UNCHECKED_CAST")
                     val flags = saved[3] as WeakHashMap<Any, BooleanArray>
-                    connectSettings(context, loader, saved[2] as Long, flags, ::ready).ids
+                    connectSettings(context, loader, saved[2] as Long, flags, ::ready) { cleanup(context, it) }
                 }
                 HOST -> {
                     val digest = saved[3] as String
                     check(nativeDigest(moduleApplicationInfo) == digest)
                     connect(context, loader, NativeBridge(saved[2] as ClassLoader),
-                        digest, saved[4] as Long, saved[5] as Bundle, onReady = ::ready).ids
+                        digest, saved[4] as Long, saved[5] as Bundle, onReady = ::ready) { cleanup(context, it) }
                 }
-                else -> return
-            }
-            param.oldHookHandles.forEach { old ->
-                if (old.id !in ids) runCatching { old.unhook() }.onFailure { context.hookError("unhook", it) }
+                else -> cleanup(context, emptySet())
             }
         }.onFailure { error ->
+            // 旧世代は停止済み。同期登録の途中で失敗した場合も登録済みの ID は残す。
+            cleanup(current?.context ?: settingsHooks?.context, current?.ids ?: settingsHooks?.ids ?: emptySet())
             withApplication(param.processName) { it.diagnostic("hot_reload", error.diagnosticSummary(), "E") }
             hookWarning("reload", error)
         }

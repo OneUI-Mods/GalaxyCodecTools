@@ -73,6 +73,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var navigation: BottomNavigationView
     private lateinit var content: LinearLayout
     private lateinit var scroll: ScrollView
+    private val customEdits = CustomPriorityEdits(
+        current = { settings.custom },
+        schedule = { task, delay -> scroll.postDelayed(task, delay) },
+        cancel = { scroll.removeCallbacks(it) },
+        save = { save(settings.copy(custom = it), showMessage = false) },
+    )
     private var filter: Category? = null
     private var update: (Snapshot) -> Unit = {}
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -142,6 +148,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
+        customEdits.flush()
         scroll.removeCallbacks(reminder)
         store.reports.unregisterOnSharedPreferenceChangeListener(listener)
         contentResolver.unregisterContentObserver(logObserver)
@@ -156,6 +163,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun show(tab: Int) {
+        customEdits.flush()
         WindowCompat.getInsetsController(window, scroll).hide(Type.ime())
         refreshLog = {}
         content.removeAllViews()
@@ -212,7 +220,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun preferences() {
-        checkCompanionUpdate(automatic = true)
         val updateBanner = companionBanner()
         val status = card(R.string.status_title)
         val badge = status.label("")
@@ -375,6 +382,7 @@ class MainActivity : AppCompatActivity() {
                 minHeight = dp(52)
                 isChecked = preset == settings.preset
                 setOnClickListener {
+                    customEdits.flush()
                     custom.isVisible = preset == PriorityPreset.CUSTOM
                     save(settings.copy(preset = preset))
                 }
@@ -392,13 +400,20 @@ class MainActivity : AppCompatActivity() {
                 filters = arrayOf(InputFilter.LengthFilter(6))
                 setSingleLine()
                 setText(settings.custom.getValue(index).toString())
+                var formatting = false
                 doAfterTextChanged { value ->
-                    val priority = value.toString().toIntOrNull() ?: return@doAfterTextChanged
-                    val next = settings.custom + (index to CodecPolicy.clamp(priority))
-                    save(settings.copy(custom = next), showMessage = false)
+                    if (!formatting) customEdits.edit(index, value.toString().toIntOrNull())
                 }
                 setOnFocusChangeListener { _, focused ->
-                    if (!focused) setText(settings.custom.getValue(index).toString())
+                    if (!focused) {
+                        customEdits.flush()
+                        val committed = settings.custom.getValue(index).toString()
+                        if (text.toString() != committed) {
+                            formatting = true
+                            setText(committed)
+                            formatting = false
+                        }
+                    }
                 }
             }
             field.addView(input, -1, -2)
@@ -499,7 +514,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun appEvent(event: String, detail: String = "") {
         runCatching {
-            diagnosticWorker.execute { runCatching { logs.append("I", "APP", event, detail) } }
+            val app = applicationContext
+            diagnosticWorker.execute {
+                runCatching {
+                    if (logs.append("I", "APP", event, detail)) {
+                        app.contentResolver.notifyChange(ConfigProvider.LOGS, null, 0)
+                    }
+                }
+            }
         }
     }
 
@@ -644,13 +666,15 @@ class MainActivity : AppCompatActivity() {
             val result = CompanionModuleInstaller.installBundled(app)
             val detail = "automatic=$automatic rootDenied=${result.rootDenied} warning=${result.noMetamoduleWarning}"
             runCatching {
-                DiagnosticLogStore(app).append(
+                val appended = DiagnosticLogStore(app).append(
                     if (result.success) "I" else "E", "APP", "companion_${action.name.lowercase()}",
                     if (result.success) detail else "$detail ${result.output.takeLast(600)}",
                 )
-            }.getOrNull()
+                if (appended) app.contentResolver.notifyChange(ConfigProvider.LOGS, null, 0)
+            }
             app.mainExecutor.execute {
-                if (result.success || !automatic) CompanionSession.result = result
+                CompanionSession.result = result
+                CompanionSession.resultAutomatic = automatic
                 CompanionSession.operation.value = null
             }
         }
@@ -660,6 +684,10 @@ class MainActivity : AppCompatActivity() {
         val result = CompanionSession.result ?: return
         CompanionSession.result = null
         if (!result.success) {
+            if (CompanionSession.resultAutomatic) {
+                message(if (result.rootDenied) R.string.companion_root_denied else R.string.companion_install_failed)
+                return
+            }
             val reason = if (result.rootDenied) getString(R.string.companion_root_denied)
                 else result.output.takeLast(1200).ifBlank { getString(R.string.companion_check_log) }
             MaterialAlertDialogBuilder(this)
@@ -793,7 +821,13 @@ class MainActivity : AppCompatActivity() {
                 appendLine(getString(R.string.sink_aac_decoder_hits, data["sink_aac_decoder_hits"] ?: "—"))
                 appendLine(getString(R.string.sink_opus_hits, data["sink_opus_hits"] ?: "—"))
                 appendLine(getString(R.string.sink_codec_hits, data["sink_codec_hits"] ?: "—"))
-                append("Opus priority  ${data["priority_hits"] ?: "—"}   HAL  ${data["hal_hits"] ?: "—"}")
+                appendLine("Opus priority  ${data["priority_hits"] ?: "—"}   HAL  ${data["hal_hits"] ?: "—"}")
+                fun counter(key: String) = data[key]?.ifBlank { "—" } ?: "—"
+                appendLine("aptX AD compat  ${counter("aptx_ad_compat_level")}   R2.2 peer  ${counter("aptx_ad_r22_peer_cap")}")
+                appendLine("AVDTP reject / AD / response  ${counter("avdt_rej_hits")} / " +
+                    "${counter("aptx_ad_avdt_rej_hits")} / ${counter("avdt_rsp_hits")}")
+                append("AD failures peer / config / HAL  ${counter("aptx_ad_setpeer_fail")} / " +
+                    "${counter("aptx_ad_setcfg_fail")} / ${counter("aptx_ad_hal_cfg_fail")}")
             }
             host.text = buildString {
                 appendLine("com.android.bluetooth  PID ${report.pid}")
@@ -937,5 +971,6 @@ internal fun companionInstallState(props: Map<String, String>, pendingReboot: Bo
 private object CompanionSession {
     val operation = MutableLiveData<CompanionOperation?>(null)
     var autoUpdateAttempted = false
+    var resultAutomatic = false
     var result: InstallResult? = null
 }

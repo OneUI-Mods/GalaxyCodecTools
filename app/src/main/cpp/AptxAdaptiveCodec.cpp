@@ -402,7 +402,8 @@ void *createAptxAdaptive(int priority, AdaptiveAllocator allocate, uintptr_t con
     else
       reinterpret_cast<LegacyConstructor>(constructor)(obj, 5, adaptiveName, priority);
   } catch (...) {
-    ::operator delete(obj);
+    // libbluetooth_jni.so 側の確保領域は別アロケータの ::operator delete で解放しない。
+    // 例外時はヒープ破壊を避けるためリークを許容する。
     throw;
   }
   write(obj, 0, methods);

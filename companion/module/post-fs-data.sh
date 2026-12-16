@@ -2,6 +2,15 @@
 # 起動元のシェルに依存せず、KernelSU・APatch・Magisk の resetprop を使えるようにする。
 PATH="/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:$PATH"
 MODDIR=${0%/*}
+vendor_build_id() {
+    fingerprint=$(getprop ro.vendor.build.fingerprint | tr -d '\r\n')
+    if [ -n "$fingerprint" ]; then
+        printf '%s' "$fingerprint"
+    else
+        getprop ro.build.fingerprint | tr -d '\r\n'
+    fi
+}
+
 stock=/vendor/lib64/libbluetooth_audio_session_aidl.so
 target="$MODDIR/system$stock"
 patcher="$MODDIR/bin/patch_bt_audio_hal"
@@ -17,13 +26,14 @@ if [ -n "$MOD_VER_CODE" ]; then
 fi
 
 fallback() {
-    rm -f "$target" "$MODDIR/stock.sha256.tmp"
+    rm -f "$target" "$MODDIR/stock.sha256.tmp" "$MODDIR/stock.build.tmp"
     resetprop -n debug.galaxycodectools.aptx_ad_hal 0 || true
     resetprop -n debug.galaxycodectools.aptx_ad_hal_state patch_failed || true
     exit 0
 }
 
 [ -f "$stock" ] || fallback
+vendor_fp=$(vendor_build_id)
 if "$patcher" --verify-only "$stock" >/dev/null 2>&1; then
     # マウント済みの HAL を純正として記録せず、旧版が誤記録したハッシュだけを消す。
     if [ -f "$MODDIR/stock.sha256" ]; then
@@ -32,6 +42,19 @@ if "$patcher" --verify-only "$stock" >/dev/null 2>&1; then
         saved_sha=$(cat "$MODDIR/stock.sha256") || fallback
         if [ "${saved_sha%%[[:space:]]*}" = "${mounted_sha%%[[:space:]]*}" ]; then
             rm -f "$MODDIR/stock.sha256" || fallback
+        fi
+    fi
+    # 先行マウントで純正ファイルが隠れている場合はビルド識別子で更新を検出する。
+    if [ -n "$vendor_fp" ]; then
+        if [ -f "$MODDIR/stock.build" ]; then
+            saved_build=$(cat "$MODDIR/stock.build") || fallback
+            if [ -n "$saved_build" ] && [ "$saved_build" != "$vendor_fp" ]; then
+                echo "post-fs-data: vendor build changed ($saved_build -> $vendor_fp) while patched HAL is mounted; clearing target for stock re-patch"
+                rm -f "$MODDIR/stock.sha256" "$MODDIR/stock.build"
+                fallback
+            fi
+        else
+            printf '%s\n' "$vendor_fp" > "$MODDIR/stock.build" || fallback
         fi
     fi
     echo "post-fs-data: stock already patched (mounted); skipping stock hash update"
@@ -46,6 +69,10 @@ else
         "$patcher" "$stock" "$target" || fallback
     fi
     mv -f "$MODDIR/stock.sha256.tmp" "$MODDIR/stock.sha256" || fallback
+    if [ -n "$vendor_fp" ]; then
+        printf '%s\n' "$vendor_fp" > "$MODDIR/stock.build.tmp" || fallback
+        mv -f "$MODDIR/stock.build.tmp" "$MODDIR/stock.build" || fallback
+    fi
 fi
 chmod 0644 "$target" || fallback
 chcon u:object_r:vendor_file:s0 "$target" || fallback

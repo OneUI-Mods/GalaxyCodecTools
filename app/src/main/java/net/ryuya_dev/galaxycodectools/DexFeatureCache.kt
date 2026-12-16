@@ -11,6 +11,7 @@ import android.util.Log
 import org.luckypray.dexkit.DexKitBridge
 import java.io.File
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 /** 一つのホストの一世代につき一度だけ探索する。永続化するのはクラス名とメンバー名だけ。 */
@@ -22,11 +23,29 @@ internal class DexFeatureCache(
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var retired = false
     private var worker: Thread? = null
+    private val cleanup = AtomicReference<(() -> Unit)?>(null)
+
+    // 探索結果の反映と世代交代が重なっても一度だけ旧ハンドルを解放する。
+    private fun finish() {
+        cleanup.getAndSet(null)?.invoke()
+    }
+
+    private fun postResult(action: () -> Unit) {
+        val posted = main.post {
+            try {
+                if (!retired) action()
+            } finally {
+                finish()
+            }
+        }
+        if (!posted) finish()
+    }
 
     @Synchronized fun retire() {
         retired = true
         worker?.interrupt()
         main.removeCallbacksAndMessages(null)
+        finish()
     }
 
     private fun hostKey(): String {
@@ -47,9 +66,11 @@ internal class DexFeatureCache(
         standard: () -> T? = { null },
         scan: (DexKitBridge) -> Map<String, String>,
         onFinished: (matched: Boolean) -> Unit = {},
+        onCleanup: () -> Unit = {},
         install: (T) -> Unit,
     ) {
-        if (retired || worker != null) return
+        if (retired || worker != null) return onCleanup()
+        cleanup.set(onCleanup)
         worker = thread(name = "CodecDex-$feature") {
             runCatching {
                 val key = runCatching { hostKey() }.onFailure { context.hookError("key $feature", it) }.getOrNull()
@@ -104,7 +125,7 @@ internal class DexFeatureCache(
                 if (!retired) {
                     context.diagnostic("DexKit", "$feature failed=${it.diagnosticSummary()}", "E")
                     hookWarning("DEXKIT_FAILED feature=$feature", it)
-                    main.post { if (!retired) onError() }
+                    postResult(onError)
                 }
             }
         }
@@ -113,8 +134,8 @@ internal class DexFeatureCache(
     @Synchronized private fun <T : Any> deliver(
         result: T?, install: (T) -> Unit, onFinished: (Boolean) -> Unit,
     ) {
-        if (!retired) main.post {
-            if (!retired) runCatching {
+        if (!retired) postResult {
+            runCatching {
                 if (result != null) install(result)
                 if (!retired) onFinished(result != null)
             }.onFailure {
