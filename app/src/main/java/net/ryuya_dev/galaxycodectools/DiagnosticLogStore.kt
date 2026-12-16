@@ -28,7 +28,8 @@ internal object DiagnosticText {
     fun format(time: LocalDateTime, level: String, source: String, event: String, detail: String) =
         line("${timestamp.format(time)} | $level | $source | ${event.replace('|', ' ')} | $detail")
 
-    fun trim(lines: List<String>) = lines.takeLast(LIMIT).map(::line)
+    fun trim(lines: List<String>) = lines.asReversed().asSequence()
+        .map(::line).filter { it.isNotBlank() }.take(LIMIT).toList().asReversed()
 }
 
 // 同じプロセスのプロバイダーと画面が別インスタンスでも書き込みを直列化する。
@@ -87,7 +88,9 @@ internal class DiagnosticLogStore(
             val tail = ArrayDeque<ByteArray>()
             var size = 0L
             file.forEachLine {
-                val bytes = encode(DiagnosticText.line(it))
+                val line = DiagnosticText.line(it)
+                if (line.isBlank()) return@forEachLine
+                val bytes = encode(line)
                 tail.addLast(bytes)
                 size += bytes.size
                 while (size > maxActiveBytes || tail.size > maxActiveLines) size -= tail.removeFirst().size

@@ -18,6 +18,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import io.github.libxposed.api.XposedInterface.Chain
+import java.lang.reflect.Executable
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.concurrent.atomic.AtomicBoolean
@@ -170,7 +171,10 @@ internal class CodecStatusChanges {
 // Samsung 独自の入口は世代ごとに異なるため、項目ごとに失敗を閉じ込める。
 private fun Any?.profileField(name: String): Any? = runCatching {
     this ?: return null
-    javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)
+    val field = generateSequence<Class<*>>(javaClass) { it.superclass }
+        .takeWhile { it != Any::class.java }
+        .firstNotNullOfOrNull { type -> runCatching { type.getDeclaredField(name) }.getOrNull() }
+    field?.apply { isAccessible = true }?.get(this)
 }.getOrNull()
 
 private fun Any?.profileCall(name: String, device: BluetoothDevice? = null): Any? = runCatching {
@@ -188,7 +192,8 @@ internal fun readProfileDiagnostics(
     active: Result<BluetoothDevice?>, level: Int?,
 ): ProfileDiagnostics {
     val device = active.getOrNull() ?: target
-    val adapter = helper.profileField("mAdapterService") ?: service.profileField("mAdapterService")
+    val adapter = helper.profileField("mAdapterService") ?: service.profileCall("getAdapterService")
+        ?: service.profileField("mAdapterService")
         ?: loader.profileStatic("btservice.AdapterService", "getAdapterService")
     val leService = adapter.profileCall("getLeAudioService")
         ?: loader.profileStatic("le_audio.LeAudioService", "getLeAudioService")
@@ -260,11 +265,11 @@ internal class A2dpHooks(
     private val retry = AdaptiveRetryController()
     @Volatile private var pending: AdaptiveRequest? = null
     private val lastNativeState = AtomicReference<String>()
-    private var deoptAttempts = 0
+    private val attemptedDeopt = mutableSetOf<Executable>()
     private var deoptimized = 0
 
     private fun reportRegistration(stage: String, found: Set<A2dpTarget>) {
-        context.diagnostic("java_hooks", "$stage count=${ids.size} ready=$hookReady deopt=$deoptimized/$deoptAttempts " +
+        context.diagnostic("java_hooks", "$stage count=${ids.size} ready=$hookReady deopt=$deoptimized/${attemptedDeopt.size} " +
             "missing=$missingHooks " +
             "resolved=${found.joinToString { it.methodName }}")
     }
@@ -453,13 +458,16 @@ internal class A2dpHooks(
             }
             if (success) registered = true
         }
-        if (!registered) return
+        if (registered) deoptimizeCallers("deopt.$owner.$name", resolver.inlineCallers(owner, name))
+    }
+
+    private fun deoptimizeCallers(tag: String, callers: List<Executable>) {
         // 未コンパイルの場合は false が返る。例外が発生しても残りの呼び出し元を処理する。
-        for (caller in resolver.inlineCallers(owner, name)) {
-            deoptAttempts++
+        for (caller in callers) {
+            if (!attemptedDeopt.add(caller)) continue
             runCatching { module.deoptimize(caller) }
                 .onSuccess { if (it) deoptimized++ }
-                .onFailure { context.hookError("deopt.$owner.$name", it) }
+                .onFailure { context.hookError(tag, it) }
         }
     }
 
@@ -481,9 +489,9 @@ internal class A2dpHooks(
             ids.add(id)
         }.onFailure { context.hookError(id, it) }.isSuccess
 
-    private fun registerSinkAutoOff(method: Method) {
+    private fun registerSinkAutoOff(method: Method): Boolean {
         val id = A2dpTarget.AUTO_OFF.id
-        runCatching {
+        return runCatching {
             module.hook(method).setId(id).intercept { chain ->
                 // 切断・再設定に伴う自動停止だけを抑止し、明示的な停止要求はそのまま届ける。
                 if (InstantProfilePolicy.suppressAutoOff(settings, retired)) null else chain.proceed()
@@ -491,7 +499,7 @@ internal class A2dpHooks(
             ids.add(id)
         }.onFailure {
             if (it !is ClassNotFoundException && it !is NoSuchMethodException) context.hookError(id, it)
-        }
+        }.isSuccess
     }
 
     @Synchronized private fun recordSink(running: Boolean) {
@@ -511,7 +519,7 @@ internal class A2dpHooks(
         val direct = A2dpTarget.entries.mapNotNull { target ->
             resolver.lookup(target)?.let { target to it }
         }.toMap()
-        attach(direct)
+        attach(resolver, direct)
         resolver.codecPreference()?.let { method ->
             register("codec.A2dpService.setCodecConfigPreference", method, before = { chain ->
                 recordPreference(chain, method)
@@ -571,7 +579,7 @@ internal class A2dpHooks(
             synchronized(this) {
                 if (retired) return@synchronized
                 val ready = hookReady
-                attach(resolved)
+                attach(resolver, resolved)
                 reportRegistration("DexKit", resolved.keys)
                 publish()
                 if (!ready && hookReady) onReady()
@@ -579,14 +587,19 @@ internal class A2dpHooks(
         }
     }
 
-    private fun attach(resolved: Map<A2dpTarget, A2dpBinding>) {
+    private fun attach(resolver: A2dpSymbols, resolved: Map<A2dpTarget, A2dpBinding>) {
         bindings = bindings + resolved
-        fun hook(target: A2dpTarget, sync: Boolean = false, after: (Chain, Any?) -> Any?) {
-            val method = resolved[target]?.method ?: return
-            register(target.id, method, sync, after = after)
+        fun attachTarget(target: A2dpTarget, installHook: (A2dpBinding) -> Boolean) {
+            val binding = resolved[target] ?: return
+            if (installHook(binding)) {
+                deoptimizeCallers("deopt.${target.id}", resolver.inlineCallers(target, binding.method.declaringClass))
+            }
         }
-        resolved[A2dpTarget.AUTO_OFF]?.let { registerSinkAutoOff(it.method) }
-        resolved[A2dpTarget.EVENT]?.let { registerCodecConfigEvent(it) }
+        fun hook(target: A2dpTarget, sync: Boolean = false, after: (Chain, Any?) -> Any?) {
+            attachTarget(target) { register(target.id, it.method, sync, after = after) }
+        }
+        attachTarget(A2dpTarget.AUTO_OFF) { registerSinkAutoOff(it.method) }
+        attachTarget(A2dpTarget.EVENT, ::registerCodecConfigEvent)
         // initNative 前の問い合わせは空配列をキャッシュするため、ここでは戻り値だけで補完する。
         hook(A2dpTarget.PRIORITIES, sync = true) { chain, result ->
             val s = settings
@@ -725,11 +738,11 @@ internal class A2dpHooks(
         }
     }
 
-    private fun registerCodecConfigEvent(binding: A2dpBinding) {
+    private fun registerCodecConfigEvent(binding: A2dpBinding): Boolean {
         val status = requireNotNull(binding.status)
         val value = requireNotNull(binding.value)
         val id = A2dpTarget.EVENT.id
-        registerAround(id, binding.method) { chain ->
+        return registerAround(id, binding.method) { chain ->
             if (retired || !settings.masterEnabled) return@registerAround chain.proceed()
             val event = chain.args[0]
             // 純正処理が mCurCodecId に保存する前に補正し、元の ID はこの呼び出しだけで保持する。

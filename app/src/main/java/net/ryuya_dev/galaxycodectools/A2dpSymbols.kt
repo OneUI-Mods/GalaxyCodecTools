@@ -3,6 +3,7 @@ package net.ryuya_dev.galaxycodectools
 import android.bluetooth.BluetoothCodecConfig
 import android.bluetooth.BluetoothCodecStatus
 import android.bluetooth.BluetoothDevice
+import android.os.Handler
 import org.luckypray.dexkit.DexKitBridge
 import java.lang.reflect.Executable
 import java.lang.reflect.Field
@@ -65,6 +66,16 @@ internal class A2dpSymbols(private val loader: ClassLoader) {
         }.sortedBy { it.parameterTypes.joinToString { type -> type.name } }
     }.getOrDefault(emptyList())
 
+    private fun load(name: String) = runCatching { loader.loadClass(name) }.getOrNull()
+
+    private fun Class<*>.instanceMethods(matches: (Method) -> Boolean): List<Method> =
+        runCatching { declaredMethods }.getOrNull().orEmpty().filter { method ->
+            runCatching {
+                !Modifier.isStatic(method.modifiers) && !Modifier.isAbstract(method.modifiers) &&
+                    !method.isBridge && matches(method)
+            }.getOrDefault(false)
+        }
+
     // ART が短いラッパーをインライン展開するため、世代ごとの呼び出し元を解決する。
     fun inlineCallers(owner: String, name: String): List<Executable> {
         val service = when (owner) {
@@ -72,24 +83,53 @@ internal class A2dpSymbols(private val loader: ClassLoader) {
             "A2dpSinkNativeInterface" -> "com.android.bluetooth.a2dpsink.A2dpSinkService"
             else -> return emptyList()
         }
-        val host = runCatching { loader.loadClass(service) }.getOrNull() ?: return emptyList()
+        val host = load(service) ?: return emptyList()
         val callers = linkedSetOf<Executable>()
         // 一方のシグネチャに解決できない型があっても、もう一方の探索は続ける。
         if (name == "init") {
             runCatching { host.declaredConstructors }.getOrNull()?.let { callers.addAll(it) }
         }
-        runCatching { host.declaredMethods }.getOrNull().orEmpty().filterTo(callers) { method ->
-            !Modifier.isStatic(method.modifiers) && !Modifier.isAbstract(method.modifiers) &&
-                !method.isBridge && when (name) {
-                    "init" -> method.name == "start"
-                    "getSupportedCodecTypes" -> owner == "A2dpNativeInterface" &&
-                        method.name == name && method.parameterCount == 0
-                    "cleanup" -> owner == "A2dpSinkNativeInterface" &&
-                        (method.name == "cleanup" || method.name == "stop")
-                    else -> false
-                }
+        callers += host.instanceMethods { method ->
+            when (name) {
+                "init" -> method.name == "start"
+                "getSupportedCodecTypes" -> owner == "A2dpNativeInterface" &&
+                    method.name == name && method.parameterCount == 0
+                "cleanup" -> owner == "A2dpSinkNativeInterface" &&
+                    (method.name == "cleanup" || method.name == "stop")
+                else -> false
+            }
         }
         return callers.toList()
+    }
+
+    fun inlineCallers(target: A2dpTarget, host: Class<*>? = null): List<Executable> {
+        return when (target) {
+            // 判定メソッドを宣言するサービスとは別のクラスから呼ばれる。
+            A2dpTarget.SUPPORTED, A2dpTarget.NEXT, A2dpTarget.HQ ->
+                load(A2dpTarget.EVENT.className)?.instanceMethods { it.name == "updateBtDevToAudio" }.orEmpty()
+            A2dpTarget.EVENT, A2dpTarget.AUTO_OFF -> {
+                val helper = host ?: load(target.className)
+                val callers = linkedSetOf<Executable>()
+                if (target == A2dpTarget.AUTO_OFF && helper != null) {
+                    callers += helper.instanceMethods { it.name == "changedConnectionState" }
+                }
+                // 内部クラスの列挙や個々の型の解決に失敗しても、既知の名前から直接探索する。
+                val handlers = linkedSetOf<Class<*>>()
+                runCatching { helper?.declaredClasses }.getOrNull().orEmpty().filterTo(handlers) { type ->
+                    runCatching {
+                        Handler::class.java.isAssignableFrom(type) || type.simpleName == "IntentBroadcastHandler"
+                    }.getOrDefault(false)
+                }
+                load("${target.className}\$IntentBroadcastHandler")?.let { handlers.add(it) }
+                for (handler in handlers) {
+                    callers += handler.instanceMethods { it.name == "handleMessage" && it.parameterCount == 1 }
+                }
+                callers.toList()
+            }
+            A2dpTarget.PRIORITIES, A2dpTarget.OFFLOAD ->
+                runCatching { (host ?: load(target.className))?.declaredConstructors?.toList() }.getOrNull().orEmpty()
+            else -> emptyList()
+        }
     }
 
     fun configPositions(method: Method): List<Int> = method.parameterTypes.withIndex()

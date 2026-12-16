@@ -1,5 +1,8 @@
 package net.ryuya_dev.galaxycodectools
 
+import android.os.Handler
+import android.os.Looper
+import android.os.Message
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -33,10 +36,66 @@ class A2dpSymbolsTest {
         }
     }
 
+    private interface AudioUpdate<T> {
+        fun updateBtDevToAudio(device: T)
+    }
+
+    private abstract class SourceHelper : AudioUpdate<String> {
+        override fun updateBtDevToAudio(device: String) = Unit
+        abstract fun updateBtDevToAudio(index: Int)
+
+        companion object {
+            @JvmStatic fun updateBtDevToAudio() = Unit
+        }
+
+        class IntentBroadcastHandler {
+            fun handleMessage(message: String) = message
+            fun handleMessage() = Unit
+            fun handleMessage(first: Int, second: Int) = first + second
+        }
+
+        class Other {
+            fun handleMessage(message: String) = message
+        }
+    }
+
+    private abstract class SinkHelper {
+        fun changedConnectionState() = Unit
+        abstract fun changedConnectionState(index: Int)
+
+        companion object {
+            @JvmStatic fun changedConnectionState(reason: String) = reason
+        }
+
+        abstract class IntentBroadcastHandler {
+            fun handleMessage(message: String) = message
+            abstract fun handleMessage(index: Int)
+
+            companion object {
+                @JvmStatic fun handleMessage(flag: Boolean) = flag
+            }
+        }
+    }
+
+    private class RenamedHelper {
+        class Dispatch(looper: Looper) : Handler(looper) {
+            override fun handleMessage(msg: Message) = Unit
+        }
+    }
+
+    private class CodecConfig() {
+        constructor(index: Int) : this() { require(index >= 0) }
+    }
+
     private val symbols = A2dpSymbols(object : ClassLoader(javaClass.classLoader) {
         override fun loadClass(name: String): Class<*> = when (name) {
             "com.android.bluetooth.a2dp.A2dpService" -> Service::class.java
             "com.android.bluetooth.a2dpsink.A2dpSinkService" -> SinkService::class.java
+            A2dpTarget.EVENT.className -> SourceHelper::class.java
+            A2dpTarget.AUTO_OFF.className -> SinkHelper::class.java
+            A2dpTarget.PRIORITIES.className -> CodecConfig::class.java
+            "${A2dpTarget.EVENT.className}\$IntentBroadcastHandler" -> SourceHelper.IntentBroadcastHandler::class.java
+            "${A2dpTarget.AUTO_OFF.className}\$IntentBroadcastHandler" -> SinkHelper.IntentBroadcastHandler::class.java
             else -> super.loadClass(name)
         }
     })
@@ -62,8 +121,53 @@ class A2dpSymbolsTest {
         checkCallers("A2dpSinkNativeInterface", "getSupportedCodecTypes")
     }
 
+    @Test fun codecChecksShareOnlyTheConcreteHelperUpdate() {
+        val helper = SourceHelper::class.java
+        assertTrue(helper.declaredMethods.any { it.isBridge && it.name == "updateBtDevToAudio" })
+        val expected = listOf(helper.getDeclaredMethod("updateBtDevToAudio", String::class.java))
+        for (target in listOf(A2dpTarget.SUPPORTED, A2dpTarget.NEXT, A2dpTarget.HQ)) {
+            assertEquals(expected, symbols.inlineCallers(target, Service::class.java))
+        }
+    }
+
+    @Test fun eventAndAutoOffFindEachConcreteCallerOnce() {
+        val event = SourceHelper.IntentBroadcastHandler::class.java.getDeclaredMethod("handleMessage", String::class.java)
+        val stop = SinkHelper.IntentBroadcastHandler::class.java.getDeclaredMethod("handleMessage", String::class.java)
+        val change = SinkHelper::class.java.getDeclaredMethod("changedConnectionState")
+        assertEquals(listOf(event), symbols.inlineCallers(A2dpTarget.EVENT))
+        assertEquals(listOf(change, stop), symbols.inlineCallers(A2dpTarget.AUTO_OFF))
+    }
+
+    @Test fun resolvedHostWorksWithoutStandardNames() {
+        val missing = A2dpSymbols(javaClass.classLoader!!)
+        val dispatch = RenamedHelper.Dispatch::class.java.getDeclaredMethod("handleMessage", Message::class.java)
+        assertEquals(listOf(dispatch), missing.inlineCallers(A2dpTarget.EVENT, RenamedHelper::class.java))
+        assertEquals(symbols.inlineCallers(A2dpTarget.AUTO_OFF),
+            missing.inlineCallers(A2dpTarget.AUTO_OFF, SinkHelper::class.java))
+        for (target in listOf(A2dpTarget.PRIORITIES, A2dpTarget.OFFLOAD)) {
+            val expected = CodecConfig::class.java.declaredConstructors.toSet()
+            assertEquals(expected, symbols.inlineCallers(target).toSet())
+            assertEquals(expected, missing.inlineCallers(target, CodecConfig::class.java).toSet())
+        }
+    }
+
+    @Test fun failedClassLoadsDoNotPreventOtherCallers() {
+        val partial = A2dpSymbols(object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String): Class<*> = when (name) {
+                A2dpTarget.EVENT.className -> throw NoClassDefFoundError(name)
+                "${A2dpTarget.EVENT.className}\$IntentBroadcastHandler" -> SourceHelper.IntentBroadcastHandler::class.java
+                "${A2dpTarget.AUTO_OFF.className}\$IntentBroadcastHandler" -> throw LinkageError(name)
+                else -> super.loadClass(name)
+            }
+        })
+        assertEquals(symbols.inlineCallers(A2dpTarget.EVENT), partial.inlineCallers(A2dpTarget.EVENT))
+        assertEquals(symbols.inlineCallers(A2dpTarget.AUTO_OFF),
+            partial.inlineCallers(A2dpTarget.AUTO_OFF, SinkHelper::class.java))
+    }
+
     @Test fun missingServicesAndUnknownTargetsAreOptional() {
         val missing = A2dpSymbols(javaClass.classLoader!!)
+        for (target in A2dpTarget.entries) assertTrue(missing.inlineCallers(target).isEmpty())
         assertTrue(missing.inlineCallers("A2dpNativeInterface", "init").isEmpty())
         assertTrue(missing.inlineCallers("A2dpSinkNativeInterface", "cleanup").isEmpty())
         checkCallers("Unknown", "init")

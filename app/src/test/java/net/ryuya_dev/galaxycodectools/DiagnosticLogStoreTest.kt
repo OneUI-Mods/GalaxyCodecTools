@@ -23,6 +23,22 @@ class DiagnosticLogStoreTest {
         assertEquals((20..819).map { it.toString() }, DiagnosticText.trim(List(820) { it.toString() }))
     }
 
+    @Test fun blankAndControlOnlyLinesDoNotUseHistorySlotsOrTriggerWrites() {
+        val garbage = listOf("", " ".repeat(1100), "\t\u0000\u001B\u2028\u2029")
+        val entries = List(DiagnosticText.LIMIT) { " $it " }
+        assertEquals(entries, DiagnosticText.trim(entries + garbage))
+
+        val previous = folder.newFile("events.prev.log")
+        val file = folder.newFile("events.log")
+        val blanks = garbage.joinToString("\n", postfix = "\n")
+        previous.writeText("${blanks}old\n")
+        file.writeText("${blanks}new\n$blanks")
+        val logs = DiagnosticLogStore(file)
+        assertEquals(listOf("old", "new"), logs.readLines())
+        assertEquals("${blanks}old\n", previous.readText())
+        assertEquals("${blanks}new\n$blanks", file.readText())
+    }
+
     @Test fun emptyPersistenceOverflowAndClear() {
         val file = folder.root.resolve("diagnostic_events.log")
         val logs = DiagnosticLogStore(file)
@@ -120,6 +136,7 @@ class DiagnosticLogStoreTest {
         val file = folder.newFile("legacy.log")
         val previous = folder.root.resolve("legacy.prev.log")
         file.writeText((1..400).joinToString("\n", postfix = "\n") { "$it AA:BB:CC:DD:EE:FF " + "x".repeat(100) })
+        file.appendText(" ".repeat(1100) + "\n\t\u0000\n")
         val store = DiagnosticLogStore(file, maxActiveBytes = 256)
         store.append("I", "APP", "changed", "new")
         assertTrue(file.length() <= 256 && previous.length() <= 256)

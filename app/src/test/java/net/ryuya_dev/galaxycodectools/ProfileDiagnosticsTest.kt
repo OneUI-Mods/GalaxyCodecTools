@@ -58,6 +58,25 @@ class ProfileDiagnosticsTest {
         }
     }
 
+    open class ProfileService(private val mAdapterService: Adapter)
+
+    class InheritedService : ProfileService(Adapter(LeService()))
+
+    class GetterService : ProfileService(Adapter(null)) {
+        fun getAdapterService() = Adapter(LeService())
+    }
+
+    @Test fun adapterLookupUsesHelperThenGetterThenInheritedField() {
+        fun read(service: Any, helper: Helper? = null) =
+            readProfileDiagnostics(javaClass.classLoader!!, service, helper, null, Result.success(null), null)
+
+        val connected = ProfileDiagnostics(a2dpActive = false, leConnected = 1, leActive = true, leBroadcast = true)
+        assertEquals(connected, read(InheritedService()))
+        assertEquals(connected, read(GetterService()))
+        assertEquals(ProfileDiagnostics(a2dpActive = false, audioSharing = true, offloadMode = false),
+            read(GetterService(), Helper(Adapter(null))))
+    }
+
     @Test fun optionalSamsungApisFailIndependentlyAndNeverExposeDeviceValues() {
         val loader = object : ClassLoader(javaClass.classLoader) {
             override fun loadClass(name: String): Class<*> =
