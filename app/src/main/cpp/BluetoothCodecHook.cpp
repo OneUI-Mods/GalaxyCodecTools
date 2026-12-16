@@ -212,6 +212,7 @@ void avdtSetconfigRejHook(void *scb, Info data) {
     }
     if (adaptiveEnabled() && codec.adaptive()) {
       ++adRejHits;
+      noteAptxAdaptiveAvdtResult(true, data ? data[0] : 0, data ? data[1] : 0);
       if (data) adLastRejection = fields;
     }
     if (data)
@@ -226,7 +227,10 @@ void avdtSetconfigRspHook(void *scb, Info data) {
   if (enabled()) {
     const auto codec = currentCodec();
     const auto hits = ++avdtRspHits;
-    if (adaptiveEnabled() && codec.adaptive()) ++adRspHits;
+    if (adaptiveEnabled() && codec.adaptive()) {
+      ++adRspHits;
+      noteAptxAdaptiveAvdtResult(false, 0, 0);
+    }
     recordEvent("AVDT_RSP", "seid=%d count=%llu tx=%s", data ? int(data[3]) : -1,
                 static_cast<unsigned long long>(hits), codec.name().data());
   }
@@ -815,6 +819,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "aptx_ad_hal_cfg_reason=%s;aptx_ad_hal_tag=%d;aptx_ad_peer_has_ext=%d;aptx_ad_peer_cap_ext_ver=%u;"
       "aptx_ad_peer_sup_features=0x%x;aptx_ad_negotiated_features=0x%x;aptx_ad_negotiated_rate_hz=%d;"
       "aptx_ad_negotiated_mode=0x%x;aptx_ad_peer_sig=%u;"
+      "aptx_ad_compat_level=%u;aptx_ad_r22_peer_cap=%d;"
       "aptx_ad_avdt_rej_hits=%llu;aptx_ad_last_rej_err=0x%x;aptx_ad_last_rej_param=0x%x;aptx_ad_avdt_rsp_hits=%llu;"
       "aptx_ad_peer_losc=%u;aptx_ad_peer_raw=%s;aptx_ad_tx_raw=%s",
       masterEnabled ? state.load() : "disabled", scanned ? image.buildId : "",
@@ -859,7 +864,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       diag.configFailure.reason, unsigned(diag.configFailure.losc), unsigned(diag.configFailure.rates), unsigned(diag.configFailure.modes),
       diag.bldFail, diag.bldReason, diag.halCfgFail, diag.halCfgReason, diag.halTag, diag.peerHasExt,
       unsigned(diag.peerCapExtVer), diag.peerSupFeatures, diag.negotiatedFeatures, diag.negotiatedRateHz,
-      unsigned(diag.negotiatedMode), unsigned(diag.peerRawSigId),
+      unsigned(diag.negotiatedMode), unsigned(diag.peerRawSigId), unsigned(diag.compatLevel), diag.peerR22Cap,
       static_cast<unsigned long long>(adRejHits.load()), unsigned(adRejection & 255), unsigned((adRejection >> 8) & 255),
       static_cast<unsigned long long>(adRspHits.load()), unsigned(diag.peerRawLosc), peer.data(), tx.data());
   if (length < 0 || size_t(length) >= sizeof(buffer)) return env->NewStringUTF("state=status_overflow");

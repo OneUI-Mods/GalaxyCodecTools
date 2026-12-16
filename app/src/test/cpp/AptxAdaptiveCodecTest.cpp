@@ -204,6 +204,83 @@ void checkWire() {
          adaptiveDiagSnapshot().prsHits == beforeNonAdaptive.prsHits + 1);
 }
 
+// 拡張のない能力応答で前のテストの交渉状態を破棄する。
+void resetPeer() {
+  std::array<uint8_t, 12> tlv{7, 10, 0, 0xff, 0xd7, 0, 0, 0, 0xad, 0, 0x10, 2};
+  assert(captureAptxAdaptivePeerTlv(tlv.data(), tlv.size(), 2));
+  assert(!adaptiveDiagSnapshot().compatLevel && !adaptiveDiagSnapshot().peerHasExt);
+}
+
+void checkCompatibility(uint8_t *obj) {
+  const auto table = load<const uintptr_t *>(obj);
+  const auto set = reinterpret_cast<uint8_t (*)(void *, const uint8_t *, bool, uint8_t *)>(table[5]);
+  auto info = aptxAdaptiveSourceCaps();
+  std::array<uint8_t, 44> tlv{7};
+  const auto caps = buildAptxAdaptiveWireOta(info.data(), true, true);
+  std::copy(caps.begin(), caps.end(), tlv.begin() + 1);
+  auto capture = [&](uint8_t sig) { assert(captureAptxAdaptivePeerTlv(tlv.data(), tlv.size(), sig)); };
+  auto select = [&](uint8_t request, uint8_t rate, uint8_t mode) {
+    obj[verified.userOff + 8] = request;
+    AdaptiveInfo result{};
+    assert(set(obj, info.data(), true, result.data()) == 0);
+    assert(result[9] == rate && result[10] == mode);
+    return buildAptxAdaptiveWireOta(result.data(), false, true);
+  };
+  auto checkHalExtension = [](uint8_t version, uint32_t features) {
+    std::array<uint8_t, 96> config{}, hal{};
+    config[0x20] = 5;
+    config[0x28] = 1;
+    assert(buildAptxAdaptiveHalConfig(config.data(), hal.data(), allocate));
+    auto data = load<uint8_t *>(hal.data() + 0x40);
+    assert(data[2] == version && load<uint32_t>(data + 3) == features);
+    ::operator delete(data);
+  };
+  tlv[20] = 0x17;
+  capture(12);
+  assert(!adaptiveDiagSnapshot().peerR22Cap);
+  auto wire = select(1, 0x10, 0x20);
+  assert(load<uint32_t>(wire.data() + 19) == 0x0f000003);
+  assert(!(load<int>(obj + verified.selectableOff + 8) & 1));
+  info[9] = 0x40;
+  select(1, 0x40, 0x20);
+  checkHalExtension(1, 0x0f000003);
+  info[9] = 0xf0;
+  tlv[20] = 0x87;
+  tlv[19] = 2;
+  capture(2);
+  assert(!adaptiveDiagSnapshot().peerR22Cap);
+  tlv[19] = 1;
+  capture(2);
+  assert(adaptiveDiagSnapshot().peerR22Cap);
+  assert(select(1, 0x40, 0x20)[19] == 0x97);
+  assert(noteAptxAdaptiveAvdtResult(true, 0xc1, 7) == 1);
+  capture(12);
+  assert(adaptiveDiagSnapshot().compatLevel == 1);
+  // R2.1 の送信機能と受信側固有の上位ビットを合成する。
+  assert(select(0, 0x10, 0x08)[19] == 0x83);
+  assert(select(8, 0x20, 0x08)[19] == 0x83);
+  assert(select(1, 0x10, 0x08)[19] == 0x83);
+  assert(noteAptxAdaptiveAvdtResult(false, 0, 0) == 1);
+  assert(noteAptxAdaptiveAvdtResult(true, 0xc1, 7) == 2);
+  assert(noteAptxAdaptiveAvdtResult(true, 0xc1, 7) == 2);
+  wire = select(0, 0x10, 0x08);
+  assert(!wire[18] && wire[19] == 0xaa && !adaptiveDiagSnapshot().negotiatedFeatures);
+  wire = select(8, 0x10, 0x08);
+  assert(!wire[18] && wire[19] == 0xaa);
+  info[9] = 0x40;
+  select(0, 0x40, 0x08);
+  checkHalExtension(0, 0);
+  info[9] = 0xf0;
+  assert(buildAptxAdaptiveWireOta(info.data(), true, true) == caps);
+  tlv[20] = 0x07;
+  capture(2);
+  assert(!adaptiveDiagSnapshot().compatLevel);
+  assert(noteAptxAdaptiveAvdtResult(true, 0xc1, 7) == 1);
+  wire = select(0, 0x10, 0x08);
+  assert(load<uint32_t>(wire.data() + 19) == 0x0f000003);
+  resetPeer();
+}
+
 void checkNegotiation(uint8_t *obj, const uintptr_t *original, uint8_t success, uint8_t error) {
   const auto baseline = adaptiveDiagSnapshot();
   auto table = load<const uintptr_t *>(obj);
@@ -309,6 +386,7 @@ void checkVtables() {
   auto status = create(true);
   auto legacy = create(false);
   assert(status && legacy);
+  checkCompatibility(status);
   checkNegotiation(status, original, 0, 0xc1);
   checkNegotiation(legacy, original, 1, 0);
   ::operator delete(status);
@@ -369,6 +447,7 @@ int main() {
   checkOta();
   checkSourceCapsAndEquals();
   checkWire();
+  resetPeer();
   checkHal(defaultTtp);
   checkVtables();
   checkHal({10, 20, 30, 40, 50, 60});

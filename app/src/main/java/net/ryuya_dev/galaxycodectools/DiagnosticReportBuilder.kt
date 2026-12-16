@@ -60,6 +60,8 @@ internal object DiagnosticReportBuilder {
                 "15:vendor_init 16:codec_equals 17:factory 18:avdt_prs 19:avdt_bld")
             appendLine("gate_bits=1:aptX_HD 2:LHDCv5 4:Opus 8:LC3")
         }
+        appendLine("\n[Multipoint & LE Audio]")
+        appendLine(DiagnosticText.clean(snapshot.profileDiag).ifBlank { "(unavailable)" })
         appendLine("\n[Native Event Ring]")
         appendLine(snapshot.nativeEvents.ifBlank { "(empty)" })
         appendLine("\n[Diagnostic Log] ${logs.size}")

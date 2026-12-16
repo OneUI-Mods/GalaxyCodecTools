@@ -23,11 +23,13 @@ internal data class Snapshot(
     val missingHooks: String = "",
     val settingsState: String = "",
     val nativeEvents: String = "",
+    val profileDiag: String = "",
 ) {
     fun needsWrite(previous: Snapshot) = previous.updatedAt == 0L || copy(updatedAt = previous.updatedAt) != previous
 
     fun bundle() = Bundle().apply {
         putString("nativeStatus", DiagnosticText.clean(nativeStatus).take(6144))
+        putString("profileDiag", DiagnosticText.clean(profileDiag).take(2048))
         putString("nativeEvents", DiagnosticText.clean(nativeEvents).take(4096))
         putString("supportedCodecTypes", DiagnosticText.clean(supportedCodecTypes))
         putString("prioritiesSummary", DiagnosticText.clean(prioritiesSummary))
@@ -56,7 +58,7 @@ internal data class Snapshot(
                 data.getBoolean("hookReady"), data.getBoolean("snapdragonSupported"),
                 data.getInt("pid"), data.getLong("updatedAt"), field("properties"), field("hooks"),
                 data.sinkMode(), data.getLong("sinkOpusBaseline", -1L), data.getLong("sinkAacBaseline", -1L),
-                field("missingHooks"), field("settingsState").take(64), field("nativeEvents"),
+                field("missingHooks"), field("settingsState").take(64), field("nativeEvents"), field("profileDiag", 2048),
             )
         }
     }
@@ -144,11 +146,13 @@ internal class ConfigStore(context: Context) {
         // Bluetooth 側から省略される設定アプリの状態は保存済みの値を維持する。
         val s = report.copy(
             nativeStatus = DiagnosticText.clean(report.nativeStatus).take(6144),
+            profileDiag = DiagnosticText.clean(report.profileDiag).take(2048),
             nativeEvents = DiagnosticText.clean(report.nativeEvents).take(4096),
             settingsState = DiagnosticText.clean(report.settingsState).take(64).ifEmpty { previous.settingsState },
         )
         if (!s.needsWrite(previous)) return@synchronized
         reports.edit()
+            .putString("profileDiag", s.profileDiag)
             .putString("nativeEvents", s.nativeEvents)
             .putString("nativeStatus", s.nativeStatus)
             .putString("supportedCodecTypes", s.supportedCodecTypes)

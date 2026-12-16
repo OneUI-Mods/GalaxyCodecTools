@@ -44,6 +44,15 @@ struct PeerExtension {
 };
 std::mutex diagMutex;
 AdaptiveDiagSnapshot diag{};
+
+bool useLegacyExtension(const AdaptiveDiagSnapshot &state) {
+  return state.compatLevel >= 2 || (state.peerHasExt && !state.peerCapExtVer);
+}
+
+bool limitToR21(const AdaptiveDiagSnapshot &state) {
+  return state.compatLevel > 0 || (state.peerHasExt && !state.peerR22Cap);
+}
+
 const char *validate(const void *self, const uint8_t *info, AdaptiveOta &peer) {
   if (!self || !info) return "null";
   if (!parseAptxAdaptiveOta(info, peer)) return "parse";
@@ -140,6 +149,13 @@ uint8_t setConfig(void *self, const uint8_t *info, bool isCapability, uint8_t *r
 #ifdef __ANDROID__
   std::lock_guard guard(*reinterpret_cast<std::recursive_mutex *>(obj + 8));
 #endif
+  const auto state = adaptiveDiagSnapshot();
+  const bool compat = state.compatLevel > 0;
+  // 44.1 kHz しかない相手は接続を優先する。最小互換では 96 kHz も避けて 48 kHz へ落とす。
+  if (limitToR21(state) && peer.rates != 0x40)
+    peer.rates &= ~0x40;
+  if (state.compatLevel >= 2 && (peer.rates & defaultRate.mask))
+    peer.rates &= ~0xa0;
   const auto available = rateFlags(peer.rates);
   const auto preferred = available & read<int>(obj, layout.userOff + 8);
   int rateHz = 0;
@@ -157,7 +173,9 @@ uint8_t setConfig(void *self, const uint8_t *info, bool isCapability, uint8_t *r
     negotiationFailure(true, info, "no_match");
     return invalid;
   }
-  for (auto mode : {0x20, 0x02, 0x08, 0x04}) {
+  constexpr std::array<uint8_t, 4> normalModes{0x20, 0x02, 0x08, 0x04};
+  constexpr std::array<uint8_t, 4> compatModes{0x08, 0x02, 0x04, 0x20};
+  for (auto mode : compat ? compatModes : normalModes) {
     if (!(peer.modes & mode)) continue;
     peer.modes = mode;
     break;
@@ -241,22 +259,39 @@ AdaptiveDiagSnapshot adaptiveDiagSnapshot() {
   return diag;
 }
 
+uint8_t noteAptxAdaptiveAvdtResult(bool rejected, uint8_t errCode, uint8_t errParam) {
+  std::lock_guard lock(diagMutex);
+  if (rejected && diag.compatLevel < 2) {
+    ++diag.compatLevel;
+    recordEvent("AD_COMPAT", "level=%u rej=%02x/%02x", unsigned(diag.compatLevel),
+                unsigned(errCode), unsigned(errParam));
+  } else if (!rejected && diag.compatLevel > 0) {
+    recordEvent("AD_COMPAT", "ok level=%u", unsigned(diag.compatLevel));
+  }
+  return diag.compatLevel;
+}
+
 bool captureAptxAdaptivePeerTlv(const uint8_t *tlv, size_t len, uint8_t sigId) {
   const auto info = findAdaptiveInfo(tlv, len, false);
   if (!info) return false;
   std::lock_guard lock(diagMutex);
   ++diag.prsHits;
+  const bool capability = sigId == 2 || sigId == 12;
+  const auto rawLen = std::min<size_t>(1 + info[0], avdtAdaptiveWireSize);
+  if (capability && (diag.peerRawLen != rawLen || std::memcmp(diag.peerRawBytes.data(), info, rawLen)))
+    diag.compatLevel = 0;
   diag.peerRawLosc = info[0];
   diag.peerRawSigId = sigId;
-  diag.peerRawLen = std::min<size_t>(1 + info[0], avdtAdaptiveWireSize);
+  diag.peerRawLen = rawLen;
   diag.peerRawBytes.fill(0);
   std::copy_n(info, diag.peerRawLen, diag.peerRawBytes.begin());
   // 能力応答に拡張がなければ、以前の接続先の機能を引き継がない。
-  if (sigId == 2 || sigId == 12 || info[0] >= 18) {
+  if (capability || info[0] >= 18) {
     const auto ext = parseExtension(info);
     diag.peerHasExt = ext.hasPeerExt;
     diag.peerCapExtVer = ext.peerCapExtVer;
     diag.peerSupFeatures = ext.peerSupFeatures;
+    diag.peerR22Cap = diag.peerHasExt && diag.peerCapExtVer == 1 && (diag.peerSupFeatures & 0x80u) != 0;
     diag.negotiatedFeatures = 0;
     diag.negotiatedRateHz = 0;
     diag.negotiatedMode = 0;
@@ -273,16 +308,21 @@ AdaptiveWireInfo buildAptxAdaptiveWireOta(const uint8_t *compactInfo, bool isCap
   if (!isCapability) {
     std::lock_guard lock(diagMutex);
     diag.negotiatedFeatures = 0;
+    if (useLegacyExtension(diag)) {
+      wire[18] = 0;
+      wire[19] = 0xaa;
+      return wire;
+    }
+    const bool useR21 = limitToR21(diag);
+    if (useR21) features = 0x0f000003u;
     if (diag.peerHasExt) {
-      if (!diag.peerCapExtVer) {
-        wire[19] = 0xaa;
-        return wire;
-      }
       // 機能の先頭バイトは上位 4 ビットの和集合と下位 4 ビットの積集合を使う。
       const auto sink = diag.peerSupFeatures;
       features = (sink & 0xffffff00u) | ((sink | features) & 0xf0u) | ((sink & features) & 0x0fu);
-      diag.negotiatedFeatures = features;
+      // 相手が送信側のビットも立てていた場合は R2.2 を再度有効にしない。
+      if (useR21) features &= ~0x10u;
     }
+    diag.negotiatedFeatures = features;
   }
   wire[18] = 1;
   write(wire.data(), 19, features);
@@ -390,13 +430,16 @@ bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAll
     if (entry.flag == read<int>(config, 0x28)) rate = entry;
   auto mtu = read<uint16_t>(config, 0);
   auto bitrate = read<uint32_t>(config, 8);
-  // HAL が aptxMode に OR する先頭 2 バイトはゼロのまま、44.1 kHz のみ QTI R2.2 拡張を渡す。
+  // HAL が aptxMode に OR する先頭 2 バイトはゼロのまま、44.1 kHz のみ交渉済みの拡張を渡す。
   std::array<uint8_t, 11> sinkCaps{};
   if (rate.hz == 44100) {
-    sinkCaps = {0x00, 0x00, 0x01, 0x17, 0x00, 0x00, 0x0f};
     std::lock_guard lock(diagMutex);
-    if (diag.peerHasExt && diag.peerCapExtVer && diag.negotiatedFeatures)
-      write(sinkCaps.data(), 3, diag.negotiatedFeatures);
+    // 44.1 kHz 専用機でも、互換交渉で外した拡張を HAL に渡さない。
+    if (!useLegacyExtension(diag)) {
+      sinkCaps[2] = 1;
+      const auto fallback = limitToR21(diag) ? 0x0f000003u : 0x0f000017u;
+      write(sinkCaps.data(), 3, diag.negotiatedFeatures ? diag.negotiatedFeatures : fallback);
+    }
   }
   uint8_t *data;
   try { data = static_cast<uint8_t *>(allocate(sinkCaps.size())); }

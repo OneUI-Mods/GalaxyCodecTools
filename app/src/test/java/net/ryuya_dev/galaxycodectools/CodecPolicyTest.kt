@@ -224,6 +224,33 @@ class CodecPolicyTest {
         assertFalse(policy.isOffloadSupportedNextCodec(defaults, false, 2, true, false))
     }
 
+    @Test fun activeOffloadOverridesStoredLdacState() {
+        val s = defaults.copy(unlockAptxAdaptive = true)
+        for (index in listOf(5, 3)) {
+            assertFalse(policy.checkHqCodecState(s, true, false, index))
+            assertTrue(policy.checkHqCodecState(s.copy(masterEnabled = false), true, false, index))
+        }
+        assertTrue(policy.checkHqCodecState(defaults, true, false, 5))
+        assertTrue(policy.checkHqCodecState(s.copy(offloadAptxHd = false), true, false, 3))
+        for (index in listOf(1, 4)) assertFalse(policy.checkHqCodecState(all, true, true, index))
+    }
+
+    @Test fun nextAdaptiveKeepsOffloadUnlessHigherPriorityCodecBlocksIt() {
+        val adaptive = policy.CODEC_APTX_ADAPTIVE
+        val ldac = adaptive or policy.CODEC_LDAC
+        val uhq = adaptive or policy.SSC_UHQ
+        val s = defaults.copy(unlockAptxAdaptive = true)
+        val preferred = s.copy(preset = PriorityPreset.UNIVERSAL_HQ)
+        assertFalse(policy.isOffloadSupportedNextCodec(defaults, false, adaptive, false, false))
+        assertTrue(policy.isOffloadSupportedNextCodec(s, false, adaptive, false, false))
+        assertFalse(policy.isOffloadSupportedNextCodec(s, false, ldac, true, false))
+        assertTrue(policy.isOffloadSupportedNextCodec(s.copy(offloadLdac = true), false, ldac, true, false))
+        assertFalse(policy.isOffloadSupportedNextCodec(s, false, uhq, false, true))
+        assertTrue(policy.isOffloadSupportedNextCodec(preferred, false, ldac or uhq, true, true))
+        val equal = s.copy(preset = PriorityPreset.CUSTOM, custom = mapOf(5 to 5001))
+        assertTrue(policy.isOffloadSupportedNextCodec(equal, false, ldac, true, false))
+    }
+
     @Test fun highQualityState() {
         assertFalse(policy.checkHqCodecState(all, true, false))
         assertTrue(policy.checkHqCodecState(all, true, true))

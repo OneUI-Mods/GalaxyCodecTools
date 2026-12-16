@@ -80,6 +80,7 @@ internal fun nativeStatusParts(status: String): List<String> = buildList {
 internal class CodecStatusChanges {
     private var previous: String? = null
     private var counters = emptyMap<String, Long>()
+    private var peerR22: String? = null
     private var sequence = 0L
     private var loggedFields = emptySet<String>()
 
@@ -116,11 +117,69 @@ internal class CodecStatusChanges {
         }.toMap()
         val increased = next.any { (key, value) -> value > (counters[key] ?: 0L) }
         counters = next
-        val changed = previous != summary
+        val peerCap = nativeStatus.substringAfter("aptx_ad_r22_peer_cap=", "").substringBefore(';')
+        val changed = previous != summary || peerR22 != peerCap
+        peerR22 = peerCap
         previous = summary
         return summary.takeIf { changed || increased }
     }
 }
+
+// Samsung 独自の入口は世代ごとに異なるため、項目ごとに失敗を閉じ込める。
+private fun Any?.profileField(name: String): Any? = runCatching {
+    this ?: return null
+    javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)
+}.getOrNull()
+
+private fun Any?.profileCall(name: String, device: BluetoothDevice? = null): Any? = runCatching {
+    this ?: return null
+    if (device == null) javaClass.getMethod(name).invoke(this)
+    else javaClass.getMethod(name, BluetoothDevice::class.java).invoke(this, device)
+}.getOrNull()
+
+private fun ClassLoader.profileStatic(owner: String, name: String): Any? = runCatching {
+    loadClass("com.android.bluetooth.$owner").getMethod(name).invoke(null)
+}.getOrNull()
+
+internal fun readProfileDiagnostics(
+    loader: ClassLoader, service: Any?, helper: Any?, target: BluetoothDevice?,
+    active: Result<BluetoothDevice?>, level: Int?,
+): ProfileDiagnostics {
+    val device = active.getOrNull() ?: target
+    val adapter = helper.profileField("mAdapterService") ?: service.profileField("mAdapterService")
+        ?: loader.profileStatic("btservice.AdapterService", "getAdapterService")
+    val leService = adapter.profileCall("getLeAudioService")
+        ?: loader.profileStatic("le_audio.LeAudioService", "getLeAudioService")
+    val le = if (leService is java.util.Optional<*>) leService.orElse(null) else leService
+    val leDevices = le.profileCall("getConnectedDevices") as? Collection<*>
+    val a2dpDevices = service.profileCall("getConnectedDevices") as? Collection<*>
+    return ProfileDiagnostics(
+        a2dpActive = active.map { it != null }.getOrNull(),
+        a2dpConnected = runCatching { a2dpDevices?.size }.getOrNull(),
+        multipointCount = device?.let { service.profileCall("getMultiPointConnectionCount", it) as? Int },
+        dualPlay = service.profileCall("isDualPlayEnabled") as? Boolean,
+        keepDual = service.profileCall("getKeepDualPlaying") as? Int,
+        offloadMode = helper.profileCall("isOffloadEnabled") as? Boolean,
+        multiSound = helper.profileField("mSemSoundAssistantManager").profileCall("isMultiSoundOn") as? Boolean,
+        audioSharing = helper.profileField("mAudioSharingEnabled") as? Boolean,
+        spatialLegacyHal = device?.let { helper.profileCall("useLegacyHalByManagerSettings", it) as? Boolean },
+        leAudioEnabled = loader.profileStatic("le_audio.LeAudioService", "isEnabled") as? Boolean,
+        dualModeAudio = loader.profileStatic("Utils", "isDualModeAudioEnabled") as? Boolean,
+        leConnected = runCatching { leDevices?.size }.getOrNull(),
+        leActive = runCatching { (le.profileCall("getActiveDevices") as? Collection<*>)?.any { it != null } }.getOrNull(),
+        sameDeviceLe = runCatching { (target ?: device)?.let { leDevices?.contains(it) } }.getOrNull(),
+        leBroadcast = le.profileCall("isBroadcastActive") as? Boolean,
+        compatLevel = level,
+    )
+}
+
+private fun adaptiveCounters(status: String): Pair<Long, Int>? {
+    val rejected = status.substringAfter(";aptx_ad_avdt_rej_hits=", "").substringBefore(';').toLongOrNull()
+    val level = status.substringAfter(";aptx_ad_compat_level=", "").substringBefore(';').toIntOrNull()
+    return if (rejected != null && level != null) rejected to level else null
+}
+
+private class AdaptiveRequest(val service: Any, val device: BluetoothDevice, val config: Config, val method: Method)
 
 // 純正実装と同じ番号指定のビルダーを使用し、拡張型だけは元のオブジェクトを引き継ぐ。
 @Suppress("DEPRECATION")
@@ -151,6 +210,11 @@ internal class A2dpHooks(
     private val codecStatusChanges = CodecStatusChanges()
     private var lastEffective: String? = null
     private val warnedEnabled = AtomicBoolean()
+    private val profileDiag = AtomicReference(previous?.getString("profileDiag").orEmpty())
+    private val lastPreference = AtomicReference<String>()
+    private val lastActivation = AtomicReference<Int>()
+    private val retry = AdaptiveRetryController()
+    @Volatile private var pending: AdaptiveRequest? = null
     private val lastNativeState = AtomicReference<String>()
 
     private fun reportRegistration(stage: String, found: Set<A2dpTarget>) {
@@ -177,6 +241,7 @@ internal class A2dpHooks(
 
     @Synchronized fun retire() {
         retired = true
+        cancelRetry()
         cache.retire()
         handler.removeCallbacksAndMessages(null)
         if (receiverRegistered) runCatching { context.unregisterReceiver(receiver) }
@@ -207,6 +272,10 @@ internal class A2dpHooks(
                 sinkMode == true, restartAt > SystemClock.uptimeMillis())
             if (!on || !next.sinkEnabled) restartAt = 0L
             if (!on) {
+                cancelRetry()
+                profileDiag.set("")
+                lastActivation.set(null)
+                lastPreference.set(null)
                 requestedSinkCodecs = null
                 sinkMode = false
             }
@@ -249,6 +318,7 @@ internal class A2dpHooks(
         val next = requested.copy(unlockAptxAdaptive = requested.unlockAptxAdaptive && companion)
         runCatching { bridge.configure(next) }.onFailure {
             settings = disabled
+            cancelRetry()
             context.diagnostic("native_configure", it.diagnosticSummary(), "E")
             hookWarning("configure", it)
             return false
@@ -263,6 +333,7 @@ internal class A2dpHooks(
             unlockOpus = next.unlockOpus && status.contains("create_codec=1"),
             offloadAptxHd = next.offloadAptxHd && status.contains("update_hal=1"),
         )
+        if (!settings.masterEnabled || !settings.unlockAptxAdaptive) cancelRetry()
         val ready = if (status.contains("aptx_ad_ready=1")) 1 else 0
         fun flag(request: Boolean, active: Boolean) = if (request == active) "$active" else "$active(requested=$request)"
         val effective = with(settings) {
@@ -299,6 +370,7 @@ internal class A2dpHooks(
 
     fun snapshot(status: String = nativeStatus()) = Snapshot(
         nativeStatus = status, nativeEvents = bridge.events(), supportedCodecTypes = supported,
+        profileDiag = profileDiag.get(),
         prioritiesSummary = priorities, offloadingSummary = offloading,
         hookReady = hookReady, snapdragonSupported = SnapdragonGuard.supported(properties),
         properties = properties.summary(), hooks = ids.joinToString(","), missingHooks = missingHooks, sinkMode = sinkMode,
@@ -337,16 +409,18 @@ internal class A2dpHooks(
     private fun register(
         id: String, method: Method, sync: Boolean = false, before: ((Chain) -> Unit)? = null,
         after: (Chain, Any?) -> Any? = { _, result -> result },
-    ) {
+    ) = registerAround(id, method) { chain ->
+        if (sync && !retired) runCatching { refresh() }.onFailure { context.hookError("refresh", it) }
+        if (before != null && !retired) runCatching { before(chain) }.onFailure { context.hookError(id, it) }
+        // 純正処理は一度だけ実行する。追加処理が失敗したら元の戻り値を維持する。
+        val original = chain.proceed()
+        if (retired) original else runCatching { after(chain, original) }
+            .onFailure { context.hookError(id, it) }.getOrDefault(original)
+    }
+
+    private fun registerAround(id: String, method: Method, intercept: (Chain) -> Any?) {
         runCatching {
-            module.hook(method).setId(id).intercept { chain ->
-                if (sync && !retired) runCatching { refresh() }.onFailure { context.hookError("refresh", it) }
-                if (before != null && !retired) runCatching { before(chain) }.onFailure { context.hookError(id, it) }
-                // 純正処理は一度だけ実行する。追加処理が失敗したら元の戻り値を維持する。
-                val original = chain.proceed()
-                if (retired) original else runCatching { after(chain, original) }
-                    .onFailure { context.hookError(id, it) }.getOrDefault(original)
-            }
+            module.hook(method).setId(id).intercept { chain -> intercept(chain) }
             ids.add(id)
         }.onFailure { context.hookError(id, it) }
     }
@@ -384,9 +458,7 @@ internal class A2dpHooks(
         attach(direct)
         resolver.codecPreference()?.let { method ->
             register("codec.A2dpService.setCodecConfigPreference", method, before = { chain ->
-                val config = chain.args[1] as? Config ?: return@register
-                context.diagnostic("codec_preference", describe(config).preference(
-                    config.codecSpecific1, config.codecSpecific2, config.codecSpecific3, config.codecSpecific4))
+                recordPreference(chain, method)
             })
         }
         registerNative(resolver, "A2dpSinkNativeInterface", "init",
@@ -481,7 +553,7 @@ internal class A2dpHooks(
         }
         hook(A2dpTarget.NEXT) { chain, result ->
             val s = settings
-            if (result == true || !s.masterEnabled || !(s.offloadAac || s.offloadLdac)) return@hook result
+            if (result == true || !s.masterEnabled || !(s.offloadAac || s.offloadLdac || s.unlockAptxAdaptive)) return@hook result
             val peer = chain.args[1] as Int
             val uhq = peer and CodecPolicy.SSC_UHQ != 0 && enabled(chain, s.sscIndex)
             val ldac = peer and CodecPolicy.CODEC_LDAC != 0 && enabled(chain, 4)
@@ -489,8 +561,9 @@ internal class A2dpHooks(
         }
         hook(A2dpTarget.HQ) { chain, result ->
             val s = settings
-            if (!s.masterEnabled || !s.offloadLdac) result
-            else CodecPolicy.checkHqCodecState(s, result as Boolean, enabled(chain, s.sscIndex))
+            if (!s.masterEnabled) return@hook result
+            val activeIndex = activeCodecIndex(chain.thisObject!!)
+            CodecPolicy.checkHqCodecState(s, result as Boolean, enabled(chain, s.sscIndex), activeIndex)
         }
     }
 
@@ -508,25 +581,128 @@ internal class A2dpHooks(
             config.channelMode, config.codecPriority)
     }
 
+    // null が正常な戻り値の場合とメソッドを取得できなかった場合を区別する。
+    private fun activeDevice(service: Any?) = runCatching {
+        val getter = bindings[A2dpTarget.ACTIVE]?.method ?: requireNotNull(service).javaClass.getMethod("getActiveDevice")
+        getter.invoke(service) as BluetoothDevice?
+    }
+
+    private fun updateProfiles(
+        service: Any?, helper: Any?, target: BluetoothDevice?, active: Result<BluetoothDevice?>, level: Int?,
+    ): Boolean {
+        val profile = readProfileDiagnostics(loader, service, helper, target, active, level).format()
+        if (retired || profileDiag.getAndSet(profile) == profile) return false
+        context.diagnostic("profile_state", profile)
+        return true
+    }
+
+    private fun cancelRetry() = synchronized(retry) {
+        pending = null
+        retry.reset()
+    }
+
+    private fun recordPreference(chain: Chain, method: Method) {
+        if (retry.inRetry) return
+        val config = chain.args[1] as? Config
+        val service = chain.thisObject
+        val active = activeDevice(service)
+        val device = chain.args[0] as? BluetoothDevice ?: active.getOrNull()
+        val s = settings
+        if (!s.masterEnabled || config == null || service == null) return cancelRetry()
+        val type = index(config)
+        val native = bridge.status()
+        val counters = adaptiveCounters(native)
+        synchronized(retry) {
+            if (retired) return
+            if (pending?.device != device) retry.reset()
+            pending = if (s.unlockAptxAdaptive && type == 5 && device != null && counters != null) {
+                retry.recordRequest(type, counters.first, counters.second)
+                AdaptiveRequest(service, device, config, method)
+            } else {
+                retry.reset()
+                null
+            }
+        }
+        val detail = describe(config).preference(
+            config.codecSpecific1, config.codecSpecific2, config.codecSpecific3, config.codecSpecific4)
+        if (lastPreference.getAndSet(detail) != detail) context.diagnostic("codec_preference", detail)
+        if (updateProfiles(service, service.profileField("mA2dpServiceHelper"), device, active, counters?.second))
+            publish(status = native)
+        if (retired || device == null || active.isFailure || device == active.getOrNull() ||
+            service.profileCall("getConnectionState", device) != 2) {
+            lastActivation.set(null)
+            return
+        }
+        val changed = lastActivation.getAndSet(type) != type
+        if (changed) context.diagnostic("a2dp_activate", "requested_codec=$type reason=inactive_a2dp")
+        if (service.profileCall("setActiveDevice", device) != true && changed)
+            context.diagnostic("a2dp_activate", "requested_codec=$type result=failed", "W")
+    }
+
+    private fun retryIfRejected(device: BluetoothDevice?, current: Int?, counters: Pair<Long, Int>?) {
+        val (hits, level) = counters ?: return
+        synchronized(retry) {
+            val request = pending ?: return
+            if (retired || device != request.device) return
+            if (current == 5) pending = null
+            if (!retry.shouldRetry(current, hits, level)) return
+            val attempt = retry.attempt
+            handler.postDelayed({
+                // 待機中の選択変更、切断、成功、ホット更新を再送で上書きしない。
+                if (retired || pending !== request || !settings.masterEnabled || !settings.unlockAptxAdaptive)
+                    return@postDelayed
+                if (request.service.profileCall("getConnectionState", device) != 2 ||
+                    activeDevice(request.service).getOrNull() != device || activeCodecIndex(request.service) == 5 ||
+                    adaptiveCounters(bridge.status()) != counters) return@postDelayed
+                if (retired || pending !== request) return@postDelayed
+                context.diagnostic("aptx_ad_retry", "attempt=$attempt compatLevel=$level rejHits=$hits")
+                runCatching {
+                    retry.resend {
+                        request.method.isAccessible = true
+                        request.method.invoke(request.service, device, request.config)
+                    }
+                }.onFailure { context.diagnostic("aptx_ad_retry", "attempt=$attempt result=failed", "W") }
+            }, 200L)
+        }
+    }
+
     private fun registerCodecConfigEvent(binding: A2dpBinding) {
         val status = requireNotNull(binding.status)
         val value = requireNotNull(binding.value)
-        // 純正処理が mCurCodecId に保存する前にイベントの ID を補正する。
-        register(A2dpTarget.EVENT.id, binding.method, before = { chain ->
-            if (!settings.masterEnabled) return@register
+        val id = A2dpTarget.EVENT.id
+        registerAround(id, binding.method) { chain ->
+            if (retired || !settings.masterEnabled) return@registerAround chain.proceed()
             val event = chain.args[0]
-            val codecStatus = status.get(event) as? BluetoothCodecStatus ?: return@register
-            val raw = value.getInt(event)
-            val config = codecStatus.codecConfig
-            val type = config?.let(::index)
-            val normalized = if (type == null || (type == 5 && !settings.unlockAptxAdaptive)) raw
-                else CodecPolicy.normalizeBigDataCodecId(type, raw, settings.lhdcv5Supported)
-            if (raw != normalized) value.setInt(event, normalized)
-            val native = nativeStatus()
-            codecStatusChanges.changed(config?.let(::describe),
-                codecStatus.codecsSelectableCapabilities.orEmpty().map(::describe), raw, normalized, native)
-                ?.let { publish(it, native) }
-        })
+            // 純正処理が mCurCodecId に保存する前に補正し、元の ID はこの呼び出しだけで保持する。
+            val raw = runCatching {
+                val original = value.getInt(event)
+                val config = (status.get(event) as? BluetoothCodecStatus)?.codecConfig
+                val type = config?.let(::index)
+                if (type != null && (type != 5 || settings.unlockAptxAdaptive)) {
+                    val normalized = CodecPolicy.normalizeBigDataCodecId(type, original, settings.lhdcv5Supported)
+                    if (original != normalized) value.setInt(event, normalized)
+                }
+                original
+            }.onFailure { context.hookError(id, it) }.getOrNull()
+            val result = chain.proceed()
+            // updateBtDevToAudio がオフロード状態を更新した後に一度だけ報告する。
+            if (!retired && settings.masterEnabled && raw != null) runCatching {
+                val codecStatus = status.get(event) as? BluetoothCodecStatus ?: return@runCatching
+                val native = nativeStatus()
+                val counters = adaptiveCounters(native)
+                val helper = chain.thisObject
+                val service = helper.profileField("mService")
+                val active = activeDevice(service)
+                val device = event.profileField("device") as? BluetoothDevice ?: active.getOrNull()
+                val current = codecStatus.codecConfig?.let(::describe)
+                if (settings.unlockAptxAdaptive) retryIfRejected(device, current?.index, counters)
+                val profilesChanged = updateProfiles(service, helper, device, active, counters?.second)
+                val change = codecStatusChanges.changed(current,
+                    codecStatus.codecsSelectableCapabilities.orEmpty().map(::describe), raw, value.getInt(event), native)
+                if (change != null || profilesChanged) publish(change, native)
+            }.onFailure { context.hookError(id, it) }
+            result
+        }
     }
 
     private fun activeCodecIndex(service: Any): Int? = runCatching {

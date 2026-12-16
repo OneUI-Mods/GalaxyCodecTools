@@ -802,6 +802,8 @@ class MainActivity : AppCompatActivity() {
                 appendLine("settingsState=${report.settingsState}")
                 appendLine("snapdragonSupported=${report.snapdragonSupported}")
                 appendLine("nativeStatus=${report.nativeStatus}")
+                appendLine("\n[Multipoint & LE Audio]")
+                appendLine(DiagnosticText.clean(report.profileDiag).ifBlank { "(unavailable)" })
                 appendLine("\n[Native Event Ring]")
                 appendLine(DiagnosticText.clean(report.nativeEvents).ifBlank { "(empty)" })
                 appendLine(report.hooks.replace("codec.", "").replace(",", "\n"))

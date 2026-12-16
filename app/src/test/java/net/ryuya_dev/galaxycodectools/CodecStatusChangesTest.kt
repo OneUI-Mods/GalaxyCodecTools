@@ -100,6 +100,16 @@ class CodecStatusChangesTest {
         assertTrue(aptx.preference(0, 2, 0, -1).endsWith(" cs2=2 cs4=-1"))
     }
 
+    @Test fun reportChangedPeerCapabilityEvenWhenCodecIsUnchanged() {
+        val changes = CodecStatusChanges()
+        fun update(cap: Int) = changes.changed(adaptive, listOf(adaptive), 0, 2048,
+            "state=installed;aptx_ad_r22_peer_cap=$cap;")
+        assertNotNull(update(1))
+        assertNull(update(1))
+        assertNotNull(update(0))
+        assertNull(update(0))
+    }
+
     @Test fun missingNativeLibraryReturnsAnEmptyRing() {
         // ホスト側には JNI の実装がないため、旧ライブラリと同じ呼び出し失敗を確認できる。
         val bridge = NativeBridge(javaClass.classLoader!!)

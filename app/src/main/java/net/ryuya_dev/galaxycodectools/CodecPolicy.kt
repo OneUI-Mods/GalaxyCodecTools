@@ -135,13 +135,25 @@ internal object CodecPolicy {
         s: CodecSettings, original: Boolean, peer: Int, ldac: Boolean, uhq: Boolean,
     ): Boolean {
         if (original || !s.masterEnabled) return original
+        if (s.unlockAptxAdaptive && peer and CODEC_APTX_ADAPTIVE != 0) {
+            val adPriority = priority(s, 5)
+            val uhqBlocked = peer and SSC_UHQ != 0 && uhq && priority(s, s.sscIndex) > adPriority
+            val ldacBlocked = peer and CODEC_LDAC != 0 && ldac && !s.offloadLdac && priority(s, 4) > adPriority
+            if (!uhqBlocked && !ldacBlocked) return true
+        }
         if (peer and SSC_UHQ != 0 && uhq) return false
         if (peer and CODEC_LDAC != 0 && ldac) return s.offloadLdac
         return peer and CODEC_APTX == 0 && peer and CODEC_AAC != 0 && s.offloadAac
     }
 
-    fun checkHqCodecState(s: CodecSettings, original: Boolean, uhq: Boolean) =
-        if (s.masterEnabled && s.offloadLdac) uhq else original
+    fun checkHqCodecState(
+        s: CodecSettings, original: Boolean, uhq: Boolean, activeIndex: Int? = null,
+    ): Boolean {
+        if (!s.masterEnabled) return original
+        // 保存済みの LDAC 設定で、現在のコーデックのオフロードを止めない。
+        if (activeIndex != null && isOffloadAllowedForCodecIndex(s, activeIndex) == true) return false
+        return if (s.offloadLdac) uhq else original
+    }
 
     // null は純正のオブジェクトをそのまま使う。LDAC と有効な Adaptive は形式も同期する。
     fun offloadPriority(s: CodecSettings, type: Int, original: Int): Int? {

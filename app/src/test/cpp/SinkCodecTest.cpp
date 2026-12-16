@@ -418,6 +418,7 @@ void checkAvdtDelegation(const AdaptiveInfo &info) {
   uint8_t rx[44]{7}, tx[512]{}, elem{};
   const auto caps = buildAptxAdaptiveWireOta(aptxAdaptiveSourceCaps().data(), true, true);
   std::memcpy(rx + 1, caps.data(), caps.size());
+  rx[20] = 0x87;
   uint8_t error[]{0xc1, 7, 3, 4, 5};
   for (bool active : {false, true}) {
     unlockAptxAdaptive = active;
@@ -427,10 +428,17 @@ void checkAvdtDelegation(const AdaptiveInfo &info) {
     assert(end == tx + (active ? 44 : 20) && tx[1] == (active ? 42 : 18));
     avdtSetconfigRejHook(nullptr, error);
     avdtSetconfigRspHook(nullptr, nullptr);
+    assert(adaptiveDiagSnapshot().compatLevel == (active ? 1 : 0));
   }
   avdtSetconfigRejHook(nullptr, nullptr);
   assert(parsed == 2 && built == 2 && rejected == 3 && responded == 2);
   readStatus();
+  assert(status.find("aptx_ad_compat_level=2;aptx_ad_r22_peer_cap=1;") != status.npos);
+  const auto events = nativeEvents.read();
+  assert(std::strstr(events.data(), "AD_COMPAT level=1 rej=c1/07"));
+  assert(std::strstr(events.data(), "AVDT_REJ err=c1 param=07"));
+  assert(std::strstr(events.data(), "AD_COMPAT ok level=1"));
+  assert(std::strstr(events.data(), "AD_COMPAT level=2 rej=00/00"));
   assert(status.find("aptx_ad_prs_hits=1;aptx_ad_bld_hits=1;") != status.npos);
   assert(status.find("aptx_ad_avdt_rej_hits=2;aptx_ad_last_rej_err=0xc1;aptx_ad_last_rej_param=0x7;"
                      "aptx_ad_avdt_rsp_hits=1;aptx_ad_peer_losc=42;aptx_ad_peer_raw=2a00ffd7000000ad00f02e") != status.npos);
@@ -474,6 +482,11 @@ void checkAvdtDelegation(const AdaptiveInfo &info) {
   const auto ring = nativeEvents.read();
   assert(std::strstr(ring.data(), "tx=vendor:1234:5678"));
   assert(std::count(ring.begin(), ring.end(), '\n') == 23);
+  // 能力の異なる次の接続には前回の拒否を引き継がない。
+  rx[20] = 0x83;
+  assert(captureAptxAdaptivePeerTlv(rx, sizeof(rx), 2));
+  readStatus();
+  assert(status.find("aptx_ad_compat_level=0;aptx_ad_r22_peer_cap=1;") != status.npos);
   NativeEventRing local;
   for (int i = 0; i < 30; ++i) {
     char detail[16];

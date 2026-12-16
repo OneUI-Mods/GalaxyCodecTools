@@ -21,7 +21,8 @@ struct AdaptiveDiagSnapshot {
   uint64_t bldFail{}, halCfgFail{};
   const char *bldReason{"none"}, *halCfgReason{"none"};
   int halTag{};
-  bool peerHasExt{};
+  bool peerHasExt{}, peerR22Cap{};
+  uint8_t compatLevel{};
   uint8_t peerCapExtVer{}, negotiatedMode{};
   uint32_t peerSupFeatures{}, negotiatedFeatures{};
   int negotiatedRateHz{};
@@ -33,6 +34,7 @@ struct AdaptiveDiagSnapshot {
 };
 
 AdaptiveDiagSnapshot adaptiveDiagSnapshot();
+uint8_t noteAptxAdaptiveAvdtResult(bool rejected, uint8_t errCode, uint8_t errParam);
 bool captureAptxAdaptivePeerTlv(const uint8_t *tlv, size_t len, uint8_t sigId);
 AdaptiveWireInfo buildAptxAdaptiveWireOta(const uint8_t *compactInfo, bool isCapability, bool r22Enabled);
 bool expandAptxAdaptiveAvdtTlv(uint8_t *start, uint8_t **endPtr, size_t maxTotalBytes, bool r22Enabled);
