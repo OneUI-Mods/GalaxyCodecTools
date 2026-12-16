@@ -475,7 +475,13 @@ void checkAvdtDelegation(const AdaptiveInfo &info) {
     avdtSetconfigRspHook(nullptr, error);
   };
   uint8_t sbc[]{6, 0, 0, 0, 0, 0, 0};
+  uint8_t sbcCaps[]{6, 0, 0, 0xff, 0xff, 2, 53};
+  auto end = tx;
+  avdtMsgBldCfgHook(&end, sbcCaps);
+  assert(lastTxCodec == vendorCodec(0xd7, 0xad));
+  assert(std::strstr(nativeEvents.read().data(), "codec=SBC losc=6 expanded=0 cap=1"));
   check(sbc, "SBC");
+  assert(lastTxCodec == 0);
   check(aac.data(), "AAC");
   check(opus.data(), "Opus");
   for (const auto &[vendor, codec, name] : {

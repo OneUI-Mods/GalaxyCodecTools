@@ -1,4 +1,5 @@
 #include "AptxAdaptiveCodec.h"
+#include "NativeEvents.h"
 #include <algorithm>
 #include <cassert>
 #include <cstring>
@@ -211,6 +212,65 @@ void resetPeer() {
   assert(!adaptiveDiagSnapshot().compatLevel && !adaptiveDiagSnapshot().peerHasExt);
 }
 
+void checkReconnect() {
+  uint8_t tlv[]{7, 10, 0, 0xff, 0xd7, 0, 0, 0, 0xad, 0, 0xf0, 2};
+  assert(captureAptxAdaptivePeerTlv(tlv, sizeof(tlv), 2, 100));
+  assert(noteAptxAdaptiveAvdtResult(true, 1, 2, 500) == 1);
+  assert(noteAptxAdaptiveAvdtResult(true, 1, 2, 700) == 2);
+  assert(noteAptxAdaptiveAvdtResult(true, 1, 2, 1000) == 2);
+  tlv[10] = 0x10;
+  assert(captureAptxAdaptivePeerTlv(tlv, sizeof(tlv), 3, 2000));
+  tlv[10] = 0xf0;
+  assert(captureAptxAdaptivePeerTlv(tlv, sizeof(tlv), 12, 15999));
+  assert(adaptiveDiagSnapshot().compatLevel == 2);
+  assert(captureAptxAdaptivePeerTlv(tlv, sizeof(tlv), 2, 16000));
+  assert(!adaptiveDiagSnapshot().compatLevel);
+  assert(std::strstr(nativeEvents.read().data(), "AD_COMPAT reset=reconnect prev=2"));
+  assert(noteAptxAdaptiveAvdtResult(true, 1, 2) == 1);
+  resetAptxAdaptiveNegotiation();
+  assert(!adaptiveDiagSnapshot().compatLevel);
+  const auto events = nativeEvents.read();
+  assert(std::strstr(events.data(), "AD_COMPAT reset=reset prev=1"));
+  resetAptxAdaptiveNegotiation("disabled");
+  assert(events == nativeEvents.read());
+}
+
+void checkCapabilities() {
+  uint8_t sbc[]{7, 6, 0, 0, 0x21, 0x15, 2, 53};
+  assert(!isCapabilityTlv(sbc, sizeof(sbc)));
+  sbc[4] = 0x31;
+  assert(isCapabilityTlv(sbc, sizeof(sbc)));
+  sbc[4] = 0x21;
+  sbc[5] = 0x1d;
+  assert(isCapabilityTlv(sbc, sizeof(sbc)));
+  uint8_t aac[]{7, 8, 0, 2, 0x80, 1, 4, 0, 0, 0};
+  assert(!isCapabilityTlv(aac, sizeof(aac)));
+  aac[6] = 0x84;
+  assert(isCapabilityTlv(aac, sizeof(aac)));
+  uint8_t vendor[]{7, 10, 0, 0xff, 0x4f, 0, 0, 0, 1, 0, 0x12, 0};
+  assert(!isCapabilityTlv(vendor, sizeof(vendor)));
+  vendor[10] = 0x32;
+  assert(isCapabilityTlv(vendor, sizeof(vendor)));
+  vendor[4] = 0xd7;
+  vendor[8] = 0x24;
+  assert(isCapabilityTlv(vendor, sizeof(vendor)));
+  vendor[10] = 0x12;
+  assert(!isCapabilityTlv(vendor, sizeof(vendor)));
+  vendor[4] = 0x2d;
+  vendor[5] = 1;
+  vendor[8] = 0xaa;
+  vendor[10] = 0x10;
+  vendor[11] = 1;
+  assert(!isCapabilityTlv(vendor, sizeof(vendor)));
+  vendor[11] = 3;
+  assert(isCapabilityTlv(vendor, sizeof(vendor)));
+  uint8_t ad[]{7, 10, 0, 0xff, 0xd7, 0, 0, 0, 0xad, 0, 0xa0, 2};
+  assert(!isAptxAdaptiveCapabilityInfo(ad + 1) && !isCapabilityTlv(ad, sizeof(ad)));
+  ad[10] |= 0x10;
+  assert(isAptxAdaptiveCapabilityInfo(ad + 1) && isCapabilityTlv(ad, sizeof(ad)));
+  for (size_t len = 0; len < sizeof(ad); ++len) assert(!isCapabilityTlv(ad, len));
+}
+
 void checkCompatibility(uint8_t *obj) {
   const auto table = load<const uintptr_t *>(obj);
   const auto set = reinterpret_cast<uint8_t (*)(void *, const uint8_t *, bool, uint8_t *)>(table[5]);
@@ -218,6 +278,7 @@ void checkCompatibility(uint8_t *obj) {
   std::array<uint8_t, 44> tlv{7};
   const auto caps = buildAptxAdaptiveWireOta(info.data(), true, true);
   std::copy(caps.begin(), caps.end(), tlv.begin() + 1);
+  const auto peer = reinterpret_cast<bool (*)(void *, const uint8_t *)>(table[verified.setPeerSlot]);
   auto capture = [&](uint8_t sig) { assert(captureAptxAdaptivePeerTlv(tlv.data(), tlv.size(), sig)); };
   auto select = [&](uint8_t request, uint8_t rate, uint8_t mode) {
     obj[verified.userOff + 8] = request;
@@ -238,6 +299,7 @@ void checkCompatibility(uint8_t *obj) {
   tlv[20] = 0x17;
   capture(12);
   assert(!adaptiveDiagSnapshot().peerR22Cap);
+  assert(peer(obj, info.data()) && load<int>(obj + verified.selectableOff + 8) == 10);
   auto wire = select(1, 0x10, 0x20);
   assert(load<uint32_t>(wire.data() + 19) == 0x0f000003);
   assert(!(load<int>(obj + verified.selectableOff + 8) & 1));
@@ -263,6 +325,7 @@ void checkCompatibility(uint8_t *obj) {
   assert(noteAptxAdaptiveAvdtResult(false, 0, 0) == 1);
   assert(noteAptxAdaptiveAvdtResult(true, 0xc1, 7) == 2);
   assert(noteAptxAdaptiveAvdtResult(true, 0xc1, 7) == 2);
+  assert(peer(obj, info.data()) && load<int>(obj + verified.selectableOff + 8) == 2);
   wire = select(0, 0x10, 0x08);
   assert(!wire[18] && wire[19] == 0xaa && !adaptiveDiagSnapshot().negotiatedFeatures);
   wire = select(8, 0x10, 0x08);
@@ -278,6 +341,9 @@ void checkCompatibility(uint8_t *obj) {
   assert(noteAptxAdaptiveAvdtResult(true, 0xc1, 7) == 1);
   wire = select(0, 0x10, 0x08);
   assert(load<uint32_t>(wire.data() + 19) == 0x0f000003);
+  resetAptxAdaptiveNegotiation("disconnected");
+  const auto cleared = adaptiveDiagSnapshot();
+  assert(!cleared.compatLevel && !cleared.negotiatedRateHz && !cleared.negotiatedFeatures && !cleared.negotiatedMode);
   resetPeer();
 }
 
@@ -444,6 +510,8 @@ void checkHal(Ttp ttp) {
 }
 
 int main() {
+  checkCapabilities();
+  checkReconnect();
   checkOta();
   checkSourceCapsAndEquals();
   checkWire();

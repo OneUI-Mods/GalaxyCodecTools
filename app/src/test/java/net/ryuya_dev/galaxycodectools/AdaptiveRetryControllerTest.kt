@@ -6,6 +6,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AdaptiveRetryControllerTest {
+    @Test fun relaxesOnlyRatesRestrictedByCompatibility() {
+        for (rate in listOf(0, 1, 2, 8)) {
+            assertFalse(shouldRelaxSampleRateForRetry(rate, 0))
+            assertEquals(rate == 1, shouldRelaxSampleRateForRetry(rate, 1))
+            assertEquals(rate != 0, shouldRelaxSampleRateForRetry(rate, 2))
+        }
+    }
+
+    @Test fun requiresSelectablePeerCodec() {
+        assertTrue(peerSupportsCodecIndex(listOf(0, 1, 3), 3))
+        assertFalse(peerSupportsCodecIndex(listOf(0, 1, 3), 5))
+        assertFalse(peerSupportsCodecIndex(emptyList(), 0))
+    }
+
     private var now = 0L
     private val controller = AdaptiveRetryController(clockMs = { now })
 

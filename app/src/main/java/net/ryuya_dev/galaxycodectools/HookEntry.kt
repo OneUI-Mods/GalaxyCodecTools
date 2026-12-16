@@ -103,6 +103,15 @@ internal class NativeBridge(val loader: ClassLoader) {
 
     private val events = runCatching { bindings.getMethod("nativeEvents") }.getOrNull()
 
+    private val resetAdaptive = runCatching {
+        bindings.getMethod("resetAptxAdaptiveNegotiation", String::class.java)
+    }.getOrNull()
+
+    fun resetAdaptiveNegotiation(reason: String) {
+        runCatching { resetAdaptive?.invoke(null, reason) }
+            .onFailure { hookWarning("resetAptxAdaptiveNegotiation", it) }
+    }
+
     fun events() = runCatching { events?.invoke(null) as? String }.getOrNull().orEmpty()
     fun load() { bindings.getMethod("load").invoke(null) }
     fun configure(s: CodecSettings) {

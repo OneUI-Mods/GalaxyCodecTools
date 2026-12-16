@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -44,6 +45,24 @@ struct PeerExtension {
 };
 std::mutex diagMutex;
 AdaptiveDiagSnapshot diag{};
+uint64_t lastRejectMs{};
+// 診断用の受信履歴には構成要求も入るため、能力応答だけを別に保持する。
+std::array<uint8_t, 256> lastCapability{};
+
+uint64_t monotonicNowMs() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+void resetNegotiationLocked(const char *reason) {
+  const auto prev = diag.compatLevel;
+  diag.compatLevel = 0;
+  diag.negotiatedFeatures = 0;
+  diag.negotiatedRateHz = 0;
+  diag.negotiatedMode = 0;
+  lastRejectMs = 0;
+  if (prev) recordEvent("AD_COMPAT", "reset=%s prev=%u", reason ? reason : "reset", unsigned(prev));
+}
 
 bool useLegacyExtension(const AdaptiveDiagSnapshot &state) {
   return state.compatLevel >= 2 || (state.peerHasExt && !state.peerCapExtVer);
@@ -51,6 +70,13 @@ bool useLegacyExtension(const AdaptiveDiagSnapshot &state) {
 
 bool limitToR21(const AdaptiveDiagSnapshot &state) {
   return state.compatLevel > 0 || (state.peerHasExt && !state.peerR22Cap);
+}
+
+uint8_t effectivePeerRates(uint8_t rawRates, const AdaptiveDiagSnapshot &state) {
+  // 単一レートの相手では接続を優先する。
+  if (limitToR21(state) && rawRates != 0x40) rawRates &= ~0x40;
+  if (state.compatLevel >= 2 && (rawRates & defaultRate.mask)) rawRates &= ~0xa0;
+  return rawRates;
 }
 
 const char *validate(const void *self, const uint8_t *info, AdaptiveOta &peer) {
@@ -126,9 +152,9 @@ bool setPeer(void *self, const uint8_t *info) {
   static_assert(sizeof(std::recursive_mutex) == 0x28);
   std::lock_guard guard(*reinterpret_cast<std::recursive_mutex *>(obj + 8));
 #endif
-  setFormat(obj, layout.selectableOff, rateFlags(peer.rates));
-  std::memmove(obj + layout.peerCapsOff, info, avdtCodecSize);
   std::lock_guard lock(diagMutex);
+  setFormat(obj, layout.selectableOff, rateFlags(effectivePeerRates(peer.rates, diag)));
+  std::memmove(obj + layout.peerCapsOff, info, avdtCodecSize);
   ++diag.setPeerOk;
   recordEvent("AD_PEER", "rates=%x modes=%x ext=%u features=%08x", unsigned(peer.rates),
               unsigned(peer.modes), unsigned(diag.peerCapExtVer), diag.peerSupFeatures);
@@ -151,11 +177,7 @@ uint8_t setConfig(void *self, const uint8_t *info, bool isCapability, uint8_t *r
 #endif
   const auto state = adaptiveDiagSnapshot();
   const bool compat = state.compatLevel > 0;
-  // 44.1 kHz しかない相手は接続を優先する。最小互換では 96 kHz も避けて 48 kHz へ落とす。
-  if (limitToR21(state) && peer.rates != 0x40)
-    peer.rates &= ~0x40;
-  if (state.compatLevel >= 2 && (peer.rates & defaultRate.mask))
-    peer.rates &= ~0xa0;
+  peer.rates = effectivePeerRates(peer.rates, state);
   const auto available = rateFlags(peer.rates);
   const auto preferred = available & read<int>(obj, layout.userOff + 8);
   int rateHz = 0;
@@ -236,6 +258,32 @@ bool isAptxAdaptiveCodecInfo(const uint8_t *info) {
          read<uint16_t>(info, 7) == 0xad;
 }
 
+bool isAptxAdaptiveCapabilityInfo(const uint8_t *info) {
+  // 96 kHz の 0xa0 は 2 ビットでも 1 種類のレートとして数える。
+  return isAptxAdaptiveCodecInfo(info) &&
+      (std::popcount(unsigned(rateFlags(info[9]))) > 1 || std::popcount(info[10] & 0x3fu) > 1);
+}
+
+// 検証済みのメディアコーデック要素を一つ受け取る。長さは実際に格納された範囲に制限する。
+bool isCapabilityTlv(const uint8_t *p, size_t len) {
+  if (!p || len < 4 || p[0] != 7 || (p[2] >> 4)) return false;
+  const auto size = std::min<size_t>(p[1], len - 2);
+  const auto multiple = [](unsigned bits) { return std::popcount(bits) > 1; };
+  if (p[3] == 0 && size >= 6)
+    return multiple(p[4] >> 4) || multiple(p[4] & 15) || multiple(p[5] >> 4) ||
+           multiple((p[5] >> 2) & 3) || multiple(p[5] & 3);
+  if (p[3] == 2 && size >= 8)
+    return multiple(p[4]) || multiple(p[5] | ((p[6] & 0xf0u) << 8)) || multiple((p[6] >> 2) & 3);
+  if (p[3] != 0xff || size < 9) return false;
+  const auto vendor = read<uint32_t>(p, 4);
+  const auto id = read<uint16_t>(p, 8);
+  if ((vendor == 0x4f && id == 1) || (vendor == 0xd7 && id == 0x24))
+    return multiple(p[10] >> 4) || multiple(p[10] & 15);
+  if (size < 10) return false;
+  if (vendor == 0x12d && id == 0xaa) return multiple(p[10] & 0x3f) || multiple(p[11] & 7);
+  return isAptxAdaptiveCapabilityInfo(p + 1);
+}
+
 bool parseAptxAdaptiveOta(const uint8_t *info, AdaptiveOta &ota) {
   if (!isAptxAdaptiveCodecInfo(info)) return false;
   ota.rates = info[9] & rateMask;
@@ -259,8 +307,14 @@ AdaptiveDiagSnapshot adaptiveDiagSnapshot() {
   return diag;
 }
 
-uint8_t noteAptxAdaptiveAvdtResult(bool rejected, uint8_t errCode, uint8_t errParam) {
+void resetAptxAdaptiveNegotiation(const char *reason) {
   std::lock_guard lock(diagMutex);
+  resetNegotiationLocked(reason);
+}
+
+uint8_t noteAptxAdaptiveAvdtResult(bool rejected, uint8_t errCode, uint8_t errParam, uint64_t nowMs) {
+  std::lock_guard lock(diagMutex);
+  if (rejected) lastRejectMs = nowMs ? nowMs : monotonicNowMs();
   if (rejected && diag.compatLevel < 2) {
     ++diag.compatLevel;
     recordEvent("AD_COMPAT", "level=%u rej=%02x/%02x", unsigned(diag.compatLevel),
@@ -271,15 +325,20 @@ uint8_t noteAptxAdaptiveAvdtResult(bool rejected, uint8_t errCode, uint8_t errPa
   return diag.compatLevel;
 }
 
-bool captureAptxAdaptivePeerTlv(const uint8_t *tlv, size_t len, uint8_t sigId) {
+bool captureAptxAdaptivePeerTlv(const uint8_t *tlv, size_t len, uint8_t sigId, uint64_t nowMs) {
   const auto info = findAdaptiveInfo(tlv, len, false);
   if (!info) return false;
   std::lock_guard lock(diagMutex);
   ++diag.prsHits;
   const bool capability = sigId == 2 || sigId == 12;
   const auto rawLen = std::min<size_t>(1 + info[0], avdtAdaptiveWireSize);
-  if (capability && (diag.peerRawLen != rawLen || std::memcmp(diag.peerRawBytes.data(), info, rawLen)))
-    diag.compatLevel = 0;
+  if (capability) {
+    const size_t size = 1 + info[0];
+    const bool changed = std::memcmp(lastCapability.data(), info, size) != 0;
+    if (changed || (diag.compatLevel && (nowMs ? nowMs : monotonicNowMs()) >= lastRejectMs + 15000ULL))
+      resetNegotiationLocked("reconnect");
+    if (changed) std::copy_n(info, size, lastCapability.begin());
+  }
   diag.peerRawLosc = info[0];
   diag.peerRawSigId = sigId;
   diag.peerRawLen = rawLen;
@@ -348,9 +407,7 @@ bool expandAptxAdaptiveAvdtTlv(uint8_t *start, uint8_t **endPtr, size_t maxTotal
   if (!info) return fail("bad_tlv");
   const size_t oldSize = 1 + std::min<size_t>(info[0], avdtCodecSize - 1);
   const size_t growth = avdtAdaptiveWireSize - oldSize;
-  // 96 kHz の 0xa0 は 2 ビットでも 1 種類のレートとして数える。
-  const bool isCap = std::popcount(unsigned(rateFlags(info[9]))) > 1 ||
-                     std::popcount(info[10] & 0x3fu) > 1;
+  const bool isCap = isAptxAdaptiveCapabilityInfo(info);
   if (growth > maxTotalBytes - len) return fail("overflow", info[0], isCap);
   const auto wire = buildAptxAdaptiveWireOta(info, isCap, r22Enabled);
   auto tail = info + oldSize;

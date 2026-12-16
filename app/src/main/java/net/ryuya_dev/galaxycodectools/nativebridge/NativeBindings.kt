@@ -15,6 +15,8 @@ object NativeBindings {
 
     @JvmStatic external fun configureAptxAdaptive(enableAptxAdaptive: Boolean)
 
+    @JvmStatic external fun resetAptxAdaptiveNegotiation(reason: String)
+
     @JvmStatic external fun configureSink(enableSinkOpus: Boolean, enableSinkAac: Boolean)
 
     @JvmStatic external fun nativeStatus(): String

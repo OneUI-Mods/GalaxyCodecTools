@@ -51,6 +51,17 @@ internal class A2dpSymbols(private val loader: ClassLoader) {
         ).takeUnless { Modifier.isStatic(it.modifiers) || Modifier.isAbstract(it.modifiers) || it.isBridge }
     }.getOrNull()
 
+    fun peerSupportedCodec(): Method? = runCatching {
+        loader.loadClass(A2dpTarget.STATUS.className).getDeclaredMethod(
+            "isPeerSupportedCodec", BluetoothDevice::class.java, Integer.TYPE,
+        ).takeIf {
+            it.returnType == java.lang.Boolean.TYPE && !Modifier.isStatic(it.modifiers) &&
+                !Modifier.isAbstract(it.modifiers) && !it.isBridge
+        }
+    }.getOrNull()
+
+    fun peerSupportedCodecCallers(): List<Executable> = listOfNotNull(codecPreference())
+
     fun codecPreferenceCallers(): List<Executable> =
         load("com.android.bluetooth.a2dp.A2dpServiceBinder")
             ?.instanceMethods { it.name == "setCodecConfigPreference" }.orEmpty()
@@ -130,8 +141,14 @@ internal class A2dpSymbols(private val loader: ClassLoader) {
                 }
                 callers.toList()
             }
-            A2dpTarget.PRIORITIES, A2dpTarget.OFFLOAD ->
-                runCatching { (host ?: load(target.className))?.declaredConstructors?.toList() }.getOrNull().orEmpty()
+            A2dpTarget.PRIORITIES, A2dpTarget.OFFLOAD -> {
+                val config = host ?: load(target.className) ?: return emptyList()
+                val constructors = runCatching { config.declaredConstructors.toList() }.getOrNull().orEmpty()
+                if (target == A2dpTarget.OFFLOAD) return constructors
+                val names = setOf("enableOptionalCodecs", "disableOptionalCodecs", "setEnableLdacMode",
+                    "setEnableScalableUhqMode")
+                constructors + config.instanceMethods { it.name in names }
+            }
             else -> emptyList()
         }
     }

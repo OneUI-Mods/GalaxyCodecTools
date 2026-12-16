@@ -1,5 +1,7 @@
 package net.ryuya_dev.galaxycodectools
 
+import android.bluetooth.BluetoothCodecConfig
+import android.bluetooth.BluetoothDevice
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
@@ -15,6 +17,8 @@ class A2dpSymbolsTest {
 
     private abstract class Service() : Source<List<String>> {
         constructor(enabled: Boolean) : this() { if (enabled) start() }
+        fun isPeerSupportedCodec(device: BluetoothDevice, type: Int) = type == device.hashCode()
+        fun setCodecConfigPreference(device: BluetoothDevice, config: BluetoothCodecConfig) = Unit
         fun start() = true
         abstract fun start(reason: Int)
         override fun getSupportedCodecTypes() = emptyList<String>()
@@ -83,7 +87,22 @@ class A2dpSymbolsTest {
         }
     }
 
+    @Test fun resolvesOptionalPeerCheckAndCaller() {
+        val service = Service::class.java
+        assertEquals(service.getDeclaredMethod("isPeerSupportedCodec", BluetoothDevice::class.java, Integer.TYPE),
+            symbols.peerSupportedCodec())
+        assertEquals(listOf(service.getDeclaredMethod("setCodecConfigPreference",
+            BluetoothDevice::class.java, BluetoothCodecConfig::class.java)), symbols.peerSupportedCodecCallers())
+        val missing = A2dpSymbols(javaClass.classLoader!!)
+        assertEquals(null, missing.peerSupportedCodec())
+        assertTrue(missing.peerSupportedCodecCallers().isEmpty())
+    }
+
     private class CodecConfig() {
+        fun enableOptionalCodecs() = Unit
+        fun disableOptionalCodecs() = Unit
+        fun setEnableLdacMode() = Unit
+        fun setEnableScalableUhqMode() = Unit
         constructor(index: Int) : this() { require(index >= 0) }
     }
 
@@ -164,7 +183,8 @@ class A2dpSymbolsTest {
         assertEquals(symbols.inlineCallers(A2dpTarget.AUTO_OFF),
             missing.inlineCallers(A2dpTarget.AUTO_OFF, SinkHelper::class.java))
         for (target in listOf(A2dpTarget.PRIORITIES, A2dpTarget.OFFLOAD)) {
-            val expected = CodecConfig::class.java.declaredConstructors.toSet()
+            val expected = CodecConfig::class.java.declaredConstructors.toMutableSet<Executable>()
+            if (target == A2dpTarget.PRIORITIES) expected += CodecConfig::class.java.declaredMethods
             assertEquals(expected, symbols.inlineCallers(target).toSet())
             assertEquals(expected, missing.inlineCallers(target, CodecConfig::class.java).toSet())
         }

@@ -107,6 +107,7 @@ constexpr uint64_t vendorCodec(uint32_t vendor, uint16_t codec) {
 struct MediaCodecId {
   uint64_t id{unknownCodec};
   uint8_t losc{};
+  bool isCap{};
 
   bool adaptive() const { return id == vendorCodec(0xd7, 0xad); }
   auto name() const {
@@ -142,7 +143,7 @@ MediaCodecId identifyCodec(Info p, size_t len, bool compact) {
     if (size > len - 2) return {};
     if (p[0] == 7) {
       if (found.losc || size < 2 || (p[2] >> 4)) return {};
-      found = {p[3], p[1]};
+      found = {p[3], p[1], compact && isCapabilityTlv(p, size + 2)};
       if (p[3] == 0xff) {
         if (size < 8) return {};
         for (unsigned i = 0; i < 6; ++i) found.id |= uint64_t(p[4 + i]) << (8 * (i + 1));
@@ -186,13 +187,13 @@ void avdtMsgBldCfgHook(uint8_t **p, const void *cfg) {
   original(p, cfg);
   if (!enabled()) return;
   const auto codec = start && *p && *p >= start ? identifyCodec(start, *p - start, true) : MediaCodecId{};
-  lastTxCodec = codec.id;
   if (!codec.losc) return;
+  if (!codec.isCap) lastTxCodec = codec.id;
   // 他形式の TLV は参照だけにとどめ、展開失敗にも数えない。
   if (codec.adaptive() && adaptiveEnabled()) {
     expandAptxAdaptiveAvdtTlv(start, p, 512, adaptiveR22Enabled());
   } else {
-    recordEvent("AVDT_BLD", "codec=%s losc=%u expanded=0", codec.name().data(), unsigned(codec.losc));
+    recordEvent("AVDT_BLD", "codec=%s losc=%u expanded=0 cap=%d", codec.name().data(), unsigned(codec.losc), codec.isCap);
   }
 }
 
@@ -745,6 +746,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure(
   if (!master) {
     masterEnabled = false;
     lastTxCodec = unknownCodec;
+    resetAptxAdaptiveNegotiation("disabled");
   }
   unlockAptxHd = hd;
   unlockLhdcv5 = lhdc;
@@ -767,7 +769,16 @@ extern "C" JNIEXPORT void JNICALL
 Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxAdaptive(
     JNIEnv *, jclass, jboolean enable) {
   unlockAptxAdaptive = enable;
+  if (!enable) resetAptxAdaptiveNegotiation("disabled");
   if (enable && !adaptiveExamined) requestInstall();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_resetAptxAdaptiveNegotiation(
+    JNIEnv *env, jclass, jstring reason) {
+  const char *text = reason ? env->GetStringUTFChars(reason, nullptr) : nullptr;
+  resetAptxAdaptiveNegotiation(text && *text ? text : "reset");
+  if (text) env->ReleaseStringUTFChars(reason, text);
 }
 
 extern "C" JNIEXPORT jstring JNICALL

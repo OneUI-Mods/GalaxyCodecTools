@@ -1,6 +1,16 @@
 package net.ryuya_dev.galaxycodectools
 
+import android.bluetooth.BluetoothCodecConfig
 import android.os.SystemClock
+
+internal fun shouldRelaxSampleRateForRetry(sampleRate: Int, compatLevel: Int): Boolean = when {
+    compatLevel >= 2 -> sampleRate != BluetoothCodecConfig.SAMPLE_RATE_NONE
+    compatLevel == 1 -> sampleRate == BluetoothCodecConfig.SAMPLE_RATE_44100
+    else -> false
+}
+
+internal fun peerSupportsCodecIndex(selectableIndices: Collection<Int>, requestedType: Int) =
+    requestedType in selectableIndices
 
 internal class AdaptiveRetryController(
     private val cooldownMs: Long = 10_000L,
