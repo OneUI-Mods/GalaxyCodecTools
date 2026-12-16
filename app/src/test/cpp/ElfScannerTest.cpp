@@ -217,6 +217,37 @@ void checkAidl16() {
   }
 }
 
+void checkPlaybackDiagnostics() {
+  Fixture f;
+  auto function = [&](std::initializer_list<const char *> labels) {
+    const auto address = f.next();
+    f.emit(paciasp);
+    for (const auto label : labels) f.reference(label);
+    f.emit(0xd65f03c0);
+    return address;
+  };
+  const auto response = function({"VS_HCI_START_A2DP_MEDIA successful", "Offload failed for subopcode= {}"});
+  const auto started = function({"## ON A2DP STARTED ## peer {} p_av_start:{}"});
+  const auto pending = "unable to start stream: already pending";
+  const auto busy = "unable to start stream: busy with pending command {}";
+  function({pending, busy});
+  const auto request = function({pending, busy, "bluetooth-a2dp-aidl"});
+  const auto update = function({"provider_->UpdateAudioConfig SessionType={}", "transport_->UpdateAudioConfig SessionType={}"});
+  const auto session = function({"default_audio_config={}", ": Unsupported CodecSpecific="});
+  function({"default_audio_config={}"});
+  function({": Unsupported CodecSpecific="});
+  for (bool delayed : {false, true}) {
+    const auto t = resolveAptxAdaptive(f.image(), {}, delayed);
+    assert(t.btaAvOffloadRsp == response && t.btifA2dpOnStarted == started);
+    assert(t.a2dpTransportStartRequest == request && t.halClientUpdateAudioConfig == update);
+    assert(t.halClientStartSession == session && !t.aptxAdConflictMask && !t.aptxAdFoundMask);
+  }
+  function({"## ON A2DP STARTED ## peer {} p_av_start:{}"});
+  const auto ambiguous = resolveAptxAdaptive(f.image(), {.avdtSetconfigRej = response}, true);
+  assert(!ambiguous.btifA2dpOnStarted && !ambiguous.btaAvOffloadRsp && !ambiguous.aptxAdConflictMask);
+  assert(ambiguous.halClientStartSession == session);
+}
+
 void checkScheduledHal() {
   Fixture f;
   const auto getter = f.next();
@@ -957,6 +988,7 @@ int main() {
   checkInlineLegacy();
   checkAidl16();
   checkScheduledHal();
+  checkPlaybackDiagnostics();
   checkSinkCtor();
   checkSinkCtor(11);
   for (auto first : {0xd503245fu, 0xd50324dfu, 0xf800865eu, paciasp, 0xd10103ffu, 0xa9bf7bfdu}) {

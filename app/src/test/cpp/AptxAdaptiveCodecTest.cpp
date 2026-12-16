@@ -101,7 +101,7 @@ void checkWire() {
   auto diag = adaptiveDiagSnapshot();
   assert(diag.peerRawSigId == 12 && diag.peerRawLen == 43 && diag.peerRawLosc == 42);
   assert(!std::memcmp(diag.peerRawBytes.data(), peer, 43));
-  assert(load<uint32_t>(buildAptxAdaptiveWireOta(selected.data(), false, true).data() + 19) == 0x563412b5);
+  assert(load<uint32_t>(buildAptxAdaptiveWireOta(selected.data(), false, true).data() + 19) == 0x563412a5);
   assert(load<uint32_t>(buildAptxAdaptiveWireOta(selected.data(), false, false).data() + 19) == 0x563412a1);
   assert(load<uint32_t>(buildAptxAdaptiveWireOta(selected.data(), true, true).data() + 19) == 0x0f000017);
   diag = adaptiveDiagSnapshot();
@@ -117,7 +117,7 @@ void checkWire() {
   // 短い設定通知では能力を維持し、能力の再取得時は古い交渉結果を消す。
   peer[0] = 10;
   assert(captureAptxAdaptivePeerTlv(rx.data(), 14, 3));
-  assert(buildAptxAdaptiveWireOta(selected.data(), false, true)[19] == 0xb5);
+  assert(buildAptxAdaptiveWireOta(selected.data(), false, true)[19] == 0xa5);
   assert(captureAptxAdaptivePeerTlv(rx.data(), 14, 2));
   assert(!adaptiveDiagSnapshot().peerHasExt && !adaptiveDiagSnapshot().negotiatedFeatures);
   assert(buildAptxAdaptiveWireOta(selected.data(), false, false) == expected);
@@ -287,24 +287,29 @@ void checkCompatibility(uint8_t *obj) {
     assert(result[9] == rate && result[10] == mode);
     return buildAptxAdaptiveWireOta(result.data(), false, true);
   };
-  auto checkHalExtension = [](uint8_t version, uint32_t features) {
+  auto checkHalExtension = [](uint8_t version, uint32_t features, int rate = 1, int channel = 0) {
     std::array<uint8_t, 96> config{}, hal{};
     config[0x20] = 5;
-    config[0x28] = 1;
+    config[0x28] = rate;
     assert(buildAptxAdaptiveHalConfig(config.data(), hal.data(), allocate));
     auto data = load<uint8_t *>(hal.data() + 0x40);
-    assert(data[2] == version && load<uint32_t>(data + 3) == features);
+    assert(!data[0] && !data[1] && data[2] == version && load<uint32_t>(data + 3) == features);
+    assert(load<int>(hal.data() + 0x1c) == channel);
+    const auto diag = adaptiveDiagSnapshot();
+    assert(diag.halChannelMode == channel && diag.halFeatures == features && diag.halCapExtVer == version);
+    assert(load<uint32_t>(data + 7) == (version ? 0x03030302u : 0u));
     ::operator delete(data);
   };
   tlv[20] = 0x17;
   capture(12);
   assert(!adaptiveDiagSnapshot().peerR22Cap);
+  checkHalExtension(1, 0x0f000003, 8);
   assert(peer(obj, info.data()) && load<int>(obj + verified.selectableOff + 8) == 10);
-  auto wire = select(1, 0x10, 0x20);
+  auto wire = select(1, 0x10, 0x08);
   assert(load<uint32_t>(wire.data() + 19) == 0x0f000003);
   assert(!(load<int>(obj + verified.selectableOff + 8) & 1));
   info[9] = 0x40;
-  select(1, 0x40, 0x20);
+  select(1, 0x40, 0x08);
   checkHalExtension(1, 0x0f000003);
   info[9] = 0xf0;
   tlv[20] = 0x87;
@@ -314,7 +319,27 @@ void checkCompatibility(uint8_t *obj) {
   tlv[19] = 1;
   capture(2);
   assert(adaptiveDiagSnapshot().peerR22Cap);
-  assert(select(1, 0x40, 0x20)[19] == 0x97);
+  // Cleer ARC 3 の能力で、構成要求の前後とレート切替時に同じ拡張を使う。
+  info[10] = tlv[11] = 0x0a;
+  capture(12);
+  assert(!adaptiveDiagSnapshot().negotiatedFeatures);
+  checkHalExtension(1, 0x0f000087, 2);
+  checkHalExtension(1, 0x0f000097);
+  assert(select(2, 0x10, 0x08)[19] == 0x87);
+  checkHalExtension(1, 0x0f000087, 2);
+  assert(std::strstr(nativeEvents.read().data(), "AD_HAL_CFG hz=48000 ch=0 tag=0 ver=1 features=0f000087"));
+  assert(select(8, 0x20, 0x08)[19] == 0x87);
+  checkHalExtension(1, 0x0f000087, 8);
+  info[10] = 0x02;
+  select(2, 0x10, 0x02);
+  checkHalExtension(1, 0x0f000087, 2, 4);
+  info[10] = 0x22;
+  select(2, 0x10, 0x20);
+  checkHalExtension(1, 0x0f000087, 2);
+  info[10] = 0x2e;
+  assert(select(1, 0x40, 0x08)[19] == 0x97);
+  checkHalExtension(1, 0x0f000097);
+  checkHalExtension(1, 0x0f000087, 8);
   assert(noteAptxAdaptiveAvdtResult(true, 0xc1, 7) == 1);
   capture(12);
   assert(adaptiveDiagSnapshot().compatLevel == 1);
@@ -333,8 +358,15 @@ void checkCompatibility(uint8_t *obj) {
   info[9] = 0x40;
   select(0, 0x40, 0x08);
   checkHalExtension(0, 0);
+  checkHalExtension(0, 0, 2);
+  checkHalExtension(0, 0, 8);
   info[9] = 0xf0;
   assert(buildAptxAdaptiveWireOta(info.data(), true, true) == caps);
+  tlv[19] = 0;
+  capture(2);
+  assert(!adaptiveDiagSnapshot().compatLevel);
+  checkHalExtension(0, 0, 2);
+  tlv[19] = 1;
   tlv[20] = 0x07;
   capture(2);
   assert(!adaptiveDiagSnapshot().compatLevel);
@@ -378,7 +410,7 @@ void checkNegotiation(uint8_t *obj, const uintptr_t *original, uint8_t success, 
   assert(std::string_view(diag.peerFailure.reason) == "null" && std::string_view(diag.configFailure.reason) == "null");
   assert(diag.setPeerOk == baseline.setPeerOk + 1 && diag.setPeerFail == baseline.setPeerFail + 1);
   assert(diag.setConfigOk == baseline.setConfigOk + 1 && diag.setConfigFail == baseline.setConfigFail + 2);
-  assert(result[0] == 18 && result[9] == 0x10 && result[10] == 2);
+  assert(result[0] == 18 && result[9] == 0x10 && result[10] == 8);
   assert(adaptiveSampleRate(result.data()) == 48000);
   assert(load<AdaptiveInfo>(obj + 0x1a0) == result && load<AdaptiveInfo>(obj + 0x1b4) == info);
   assert(load<int>(obj + 0x60) == 5 && load<int>(obj + 0x64) == 4201);
@@ -398,8 +430,8 @@ void checkNegotiation(uint8_t *obj, const uintptr_t *original, uint8_t success, 
   info[10] = 0x2e;
   select(0xf0, 8, 0x20, 8, 96000);
   select(0xa0, 0, 0x20, 8, 96000);
-  assert(result[10] == 0x20);
-  assert(adaptiveDiagSnapshot().negotiatedRateHz == 96000 && adaptiveDiagSnapshot().negotiatedMode == 0x20);
+  assert(result[10] == 0x08);
+  assert(adaptiveDiagSnapshot().negotiatedRateHz == 96000 && adaptiveDiagSnapshot().negotiatedMode == 0x08);
   select(0x80, 0, 0x80, 8, 96000);
   select(0xf0, 0, 0x10, 2, 48000);
   info[10] = 0x0e;
@@ -459,7 +491,7 @@ void checkVtables() {
   ::operator delete(legacy);
 }
 
-void checkHal(Ttp ttp) {
+void checkHal(Ttp ttp, int expectedChannel) {
   std::array<uint8_t, 96> config{}, hal{};
   assert(!buildAptxAdaptiveHalConfig(config.data(), hal.data(), allocate));
   config[0x20] = 5;
@@ -471,9 +503,7 @@ void checkHal(Ttp ttp) {
   hal.fill(0);
   assert(!buildAptxAdaptiveHalConfig(config.data(), hal.data(), [](size_t) -> void * { return nullptr; }));
   assert(std::string_view(adaptiveDiagSnapshot().halCfgReason) == "alloc_fail" && adaptiveDiagSnapshot().halCfgFail >= 3);
-  constexpr std::array<uint8_t, 11> emptyCaps{};
-  constexpr std::array<uint8_t, 11> r22Caps{
-      0x00, 0x00, 0x01, 0x17, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x00};
+  constexpr std::array<uint8_t, 11> r22Caps{0, 0, 1, 0x17, 0, 0, 0x0f, 2, 3, 3, 3};
   struct Case { int flag, depth, bitrate, hz, expectedBitrate; };
   for (auto [flag, depth, bitrate, hz, expectedBitrate] : {
       Case{0, 0, 0, 48000, 420000},
@@ -496,13 +526,14 @@ void checkHal(Ttp ttp) {
     assert(load<int>(p) == 8 && load<int>(p + 4) == expectedBitrate);
     assert(load<int>(p + 8) == (flag ? 99 : 660) && !p[12]);
     assert(load<int>(p + 0x18) == hz);
-    assert(!load<int>(p + 0x1c) && p[0x20] == 24 && load<int>(p + 0x24) == 0x1000);
+    assert(load<int>(p + 0x1c) == expectedChannel && p[0x20] == 24 && load<int>(p + 0x24) == 0x1000);
     assert((load<Ttp>(p + 0x28) == Ttp{20, 50, 20, 50, 20, 50}));
     assert(load<Ttp>(p + 0x2e) == ttp && !load<int>(p + 0x34) && load<int>(p + 0x38) == 255);
     assert(load<int>(p + 0x58) == 4);
     auto data = load<uint8_t *>(p + 0x40);
     assert(load<uint8_t *>(p + 0x48) == data + 11 && load<uint8_t *>(p + 0x50) == data + 11);
-    const auto &expected = hz == 44100 ? r22Caps : emptyCaps;
+    auto expected = r22Caps;
+    if (hz != 44100) expected[3] = 0x07;
     assert(!std::memcmp(expected.data(), data, expected.size()));
     ::operator delete(data);
   }
@@ -516,7 +547,7 @@ int main() {
   checkSourceCapsAndEquals();
   checkWire();
   resetPeer();
-  checkHal(defaultTtp);
+  checkHal(defaultTtp, 0);
   checkVtables();
-  checkHal({10, 20, 30, 40, 50, 60});
+  checkHal({10, 20, 30, 40, 50, 60}, 2);
 }

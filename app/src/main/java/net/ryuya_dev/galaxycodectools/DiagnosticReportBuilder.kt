@@ -30,8 +30,30 @@ internal object DiagnosticReportBuilder {
             add("native_adaptive_not_ready(fail=${status["ad_fail_step"] ?: "none"})")
         if (enabled && status["aptx_ad_ready"] == "1" && 5 !in CodecEvidence.from(snapshot).supported)
             add("bt_toggle_required")
-        if (hits("aptx_ad_hal_hits") > 0 && hits("aptx_ad_offload_hits") == 0L)
-            add("offload_never_started(hal=${status["aptx_ad_hal_hits"]},rate=${status["aptx_ad_rate"] ?: "0"})")
+        if (hits("hal_start_ses_fail") > 0)
+            add("hal_start_session_failed(fail=${hits("hal_start_ses_fail")},rc=${status["hal_start_ses_last_rc"] ?: "?"})")
+        if (hits("hal_upd_cfg_fail") > 0)
+            add("hal_update_config_failed(fail=${hits("hal_upd_cfg_fail")})")
+        if (hits("offload_rsp_fail") > 0)
+            add("offload_vsc_rejected(fail=${hits("offload_rsp_fail")},st=${status["offload_rsp_last_status"] ?: "?"}," +
+                "sub=${status["offload_rsp_last_subop"] ?: "?"})")
+        if (hits("a2dp_started_fail") > 0)
+            add("avdtp_start_failed(fail=${hits("a2dp_started_fail")},st=${status["a2dp_started_last_status"] ?: "?"})")
+        if (hits("aptx_ad_hal_hits") > 0 && hits("aptx_ad_offload_hits") == 0L) {
+            // 後段の実測を優先し、未登録の入口や旧版の欠落項目を未到達とみなさない。
+            fun observed(name: String) = (status["rva_$name"]?.removePrefix("0x")?.toLongOrNull(16) ?: 0L) > 0
+            val stage = when {
+                !observed("hal_start_req") && !observed("a2dp_started") -> null
+                hits("offload_req_hits") > 0 -> "skipped_in_offload_req"
+                hits("a2dp_started_hits") > 0 && status["offload_req_hits"] == "0" -> "no_offload_req"
+                observed("hal_start_req") && status["hal_start_req_hits"] == "0" && hits("a2dp_started_hits") == 0L ->
+                    "no_hal_start_req"
+                observed("a2dp_started") && status["a2dp_started_hits"] == "0" -> "no_a2dp_started"
+                else -> null
+            }
+            val detail = stage?.let { ",stage=$it" }.orEmpty()
+            add("offload_never_started(hal=${status["aptx_ad_hal_hits"]},rate=${status["aptx_ad_rate"] ?: "0"}$detail)")
+        }
         if (hits("aptx_ad_avdt_rej_hits") > 0)
             add("avdt_rejected(hits=${status["aptx_ad_avdt_rej_hits"]},err=${status["aptx_ad_last_rej_err"] ?: "0x0"}," +
                 "param=${status["aptx_ad_last_rej_param"] ?: "0x0"},compat=${status["aptx_ad_compat_level"] ?: "0"})")

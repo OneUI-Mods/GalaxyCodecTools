@@ -88,8 +88,9 @@ internal fun nativeStatusParts(status: String): List<String> = buildList {
 }
 
 internal fun nativeInitLines(status: String): List<String> {
-    val parts = nativeStatusParts(status)
-    if (parts.size <= 1) return listOf(status)
+    val persistent = status.persistentStatus()
+    val parts = nativeStatusParts(persistent)
+    if (parts.size <= 1) return listOf(persistent)
     return parts.mapIndexed { index, part -> "part=${index + 1}/${parts.size} $part" }
 }
 
@@ -138,14 +139,14 @@ internal class CodecStatusChanges {
 
     // スナップショットには全項目を残し、永続ログには初回以降の変更項目だけを追記する。
     @Synchronized fun nativeChanges(status: String): String {
-        val fields = status.split(';').toSet()
+        val fields = status.persistentStatus().split(';').toSet()
         val delta = fields.filter { it.startsWith("state=") || it !in loggedFields }
         loggedFields = fields
         return delta.joinToString(";").ifEmpty { "unchanged" }
     }
 
     @Synchronized fun recentEvents(events: String): List<String> {
-        val lines = events.lineSequence().mapNotNull { line ->
+        val lines = events.persistentEvents().lineSequence().mapNotNull { line ->
             line.substringBefore(' ').toLongOrNull()?.let { it to line }
         }.toList()
         val latest = lines.lastOrNull()?.first ?: return emptyList()
@@ -160,7 +161,7 @@ internal class CodecStatusChanges {
     ): String? {
         val summary = "raw=$raw normalized=$normalized current=[${current?.current() ?: "-"}] " +
             "selectable=[${selectable.joinToString(",") { it.selectable() }}]"
-        val next = nativeStatus.split(';').mapNotNull {
+        val next = nativeStatus.persistentStatus().split(';').mapNotNull {
             val key = it.substringBefore('=')
             if (key.endsWith("_fail") || key == "avdt_rej_hits" || key == "aptx_ad_avdt_rej_hits" ||
                 key == "sink_aac_input_timeout" || key == "null_orig_hits") {

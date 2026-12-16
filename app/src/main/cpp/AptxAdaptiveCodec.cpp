@@ -72,6 +72,20 @@ bool limitToR21(const AdaptiveDiagSnapshot &state) {
   return state.compatLevel > 0 || (state.peerHasExt && !state.peerR22Cap);
 }
 
+constexpr std::array<uint8_t, 4> setupPreference{2, 3, 3, 3};
+
+uint32_t localFeatures(bool r22) {
+  return r22 ? 0x0f000017u : 0x0f000003u;
+}
+
+uint32_t mergedFeatures(const AdaptiveDiagSnapshot &state, bool r22) {
+  const auto local = localFeatures(r22 && !limitToR21(state));
+  if (!state.peerHasExt) return local;
+  // 先頭バイトは上位 4 ビットの和集合と下位 4 ビットの積集合を使い、残りは相手の値を維持する。
+  const auto sink = state.peerSupFeatures;
+  return (sink & 0xffffff00u) | ((sink | local) & 0xf0u) | ((sink & local) & 0x0fu);
+}
+
 uint8_t effectivePeerRates(uint8_t rawRates, const AdaptiveDiagSnapshot &state) {
   // 単一レートの相手では接続を優先する。
   if (limitToR21(state) && rawRates != 0x40) rawRates &= ~0x40;
@@ -195,7 +209,7 @@ uint8_t setConfig(void *self, const uint8_t *info, bool isCapability, uint8_t *r
     negotiationFailure(true, info, "no_match");
     return invalid;
   }
-  constexpr std::array<uint8_t, 4> normalModes{0x20, 0x02, 0x08, 0x04};
+  constexpr std::array<uint8_t, 4> normalModes{0x08, 0x20, 0x02, 0x04};
   constexpr std::array<uint8_t, 4> compatModes{0x08, 0x02, 0x04, 0x20};
   for (auto mode : compat ? compatModes : normalModes) {
     if (!(peer.modes & mode)) continue;
@@ -363,7 +377,7 @@ AdaptiveWireInfo buildAptxAdaptiveWireOta(const uint8_t *compactInfo, bool isCap
   if (!parseAptxAdaptiveOta(compactInfo, ota)) return {};
   AdaptiveWireInfo wire{avdtAdaptiveCodecLen, 0, 0xff, 0xd7, 0, 0, 0, 0xad, 0, ota.rates, ota.modes};
   std::copy(ota.ttp.begin(), ota.ttp.end(), wire.begin() + 11);
-  uint32_t features = r22Enabled ? 0x0f000017u : 0x0f000003u;
+  uint32_t features = localFeatures(r22Enabled);
   if (!isCapability) {
     std::lock_guard lock(diagMutex);
     diag.negotiatedFeatures = 0;
@@ -372,21 +386,14 @@ AdaptiveWireInfo buildAptxAdaptiveWireOta(const uint8_t *compactInfo, bool isCap
       wire[19] = 0xaa;
       return wire;
     }
-    const bool useR21 = limitToR21(diag);
-    if (useR21) features = 0x0f000003u;
-    if (diag.peerHasExt) {
-      // 機能の先頭バイトは上位 4 ビットの和集合と下位 4 ビットの積集合を使う。
-      const auto sink = diag.peerSupFeatures;
-      features = (sink & 0xffffff00u) | ((sink | features) & 0xf0u) | ((sink & features) & 0x0fu);
-      // 相手が送信側のビットも立てていた場合は R2.2 を再度有効にしない。
-      if (useR21) features &= ~0x10u;
-    }
+    features = mergedFeatures(diag, r22Enabled);
+    // 能力広告と異なり、構成要求で Lossless を選べるのは 44.1 kHz の R2.2 だけ。
+    if (!(ota.rates & 0x40u) || !r22Enabled || limitToR21(diag)) features &= ~0x10u;
     diag.negotiatedFeatures = features;
   }
   wire[18] = 1;
   write(wire.data(), 19, features);
-  wire[23] = 2;
-  wire[24] = wire[25] = wire[26] = 3;
+  write(wire.data(), 23, setupPreference);
   wire[28] = 0xaa;
   return wire;
 }
@@ -488,16 +495,18 @@ bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAll
     if (entry.flag == read<int>(config, 0x28)) rate = entry;
   auto mtu = read<uint16_t>(config, 0);
   auto bitrate = read<uint32_t>(config, 8);
-  // HAL が aptxMode に OR する先頭 2 バイトはゼロのまま、44.1 kHz のみ交渉済みの拡張を渡す。
+  // HAL が aptxMode に OR する先頭 2 バイトは常にゼロにする。
   std::array<uint8_t, 11> sinkCaps{};
-  if (rate.hz == 44100) {
-    std::lock_guard lock(diagMutex);
-    // 44.1 kHz 専用機でも、互換交渉で外した拡張を HAL に渡さない。
-    if (!useLegacyExtension(diag)) {
-      sinkCaps[2] = 1;
-      const auto fallback = limitToR21(diag) ? 0x0f000003u : 0x0f000017u;
-      write(sinkCaps.data(), 3, diag.negotiatedFeatures ? diag.negotiatedFeatures : fallback);
-    }
+  const auto state = adaptiveDiagSnapshot();
+  const int channelMode = state.negotiatedMode == 0x02 ? 4 : state.negotiatedMode == 0x04 ? 2 : 0;
+  uint32_t halFeatures = 0;
+  if (!useLegacyExtension(state)) {
+    sinkCaps[2] = 1;
+    halFeatures = state.negotiatedFeatures ? state.negotiatedFeatures : mergedFeatures(state, true);
+    // HAL の再構成が先行した場合も、前のレートの Lossless 設定を渡さない。
+    if (rate.hz != 44100 || limitToR21(state)) halFeatures &= ~0x10u;
+    write(sinkCaps.data(), 3, halFeatures);
+    write(sinkCaps.data(), 7, setupPreference);
   }
   uint8_t *data;
   try { data = static_cast<uint8_t *>(allocate(sinkCaps.size())); }
@@ -510,6 +519,7 @@ bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAll
   write(hal, 4, bitrate ? bitrate : (rate.hz == 44100 ? 1200000u : 420000u));
   write(hal, 8, mtu ? int(mtu) : 660);
   write(hal, 0x18, rate.hz);
+  write(hal, 0x1c, channelMode);
   hal[0x20] = adaptivePcmBits;
   write(hal, 0x24, 0x1000);
   write(hal, 0x28, Ttp{20, 50, 20, 50, 20, 50});
@@ -520,7 +530,12 @@ bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAll
   write(hal, 0x48, data + sinkCaps.size());
   write(hal, 0x50, data + sinkCaps.size());
   write(hal, 0x58, 4);
-  recordEvent("AD_HAL_CFG", "hz=%d tag=%d features=%08x", rate.hz, tag, read<uint32_t>(sinkCaps.data(), 3));
+  std::lock_guard lock(diagMutex);
+  diag.halChannelMode = channelMode;
+  diag.halFeatures = halFeatures;
+  diag.halCapExtVer = sinkCaps[2];
+  recordEvent("AD_HAL_CFG", "hz=%d ch=%d tag=%d ver=%u features=%08x",
+              rate.hz, channelMode, tag, unsigned(sinkCaps[2]), halFeatures);
   return true;
 }
 }

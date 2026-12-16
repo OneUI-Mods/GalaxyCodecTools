@@ -3,8 +3,20 @@ package net.ryuya_dev.galaxycodectools
 import android.content.Context
 import android.os.Bundle
 import android.os.Process
+import androidx.lifecycle.MutableLiveData
 
 internal const val RESET_EPOCH = "guard_reset_epoch"
+
+// 再生診断はネイティブ状態の末尾にまとめ、通常の保存とログ追記から除外する。
+private const val NATIVE_STATUS_LIMIT = 8192
+internal fun String.persistentStatus() = substringBefore(";rva_offload_rsp=")
+
+private val playbackEvents = setOf("OFFLOAD_REQ", "OFFLOAD_RSP", "A2DP_STARTED", "HAL_START_REQ",
+    "HAL_UPD_CFG", "HAL_START_SES")
+
+internal fun String.persistentEvents() = lineSequence().filterNot {
+    it.substringAfter("ms ", "").substringBefore(' ') in playbackEvents
+}.joinToString("\n")
 
 internal data class Snapshot(
     val nativeStatus: String = "",
@@ -27,8 +39,17 @@ internal data class Snapshot(
 ) {
     fun needsWrite(previous: Snapshot) = previous.updatedAt == 0L || copy(updatedAt = previous.updatedAt) != previous
 
+    fun forStorage(previous: Snapshot): Snapshot {
+        val events = nativeEvents.persistentEvents()
+        // 再生イベントで古い行がリングから押し出されただけなら書き込まない。
+        val unchanged = pid == previous.pid && events != nativeEvents &&
+            (events.isEmpty() || previous.nativeEvents.endsWith(events))
+        return copy(nativeStatus = nativeStatus.persistentStatus(),
+            nativeEvents = if (unchanged) previous.nativeEvents else events)
+    }
+
     fun bundle() = Bundle().apply {
-        putString("nativeStatus", DiagnosticText.clean(nativeStatus).take(6144))
+        putString("nativeStatus", DiagnosticText.clean(nativeStatus).take(NATIVE_STATUS_LIMIT))
         putString("profileDiag", DiagnosticText.clean(profileDiag).take(2048))
         putString("nativeEvents", DiagnosticText.clean(nativeEvents).take(4096))
         putString("supportedCodecTypes", DiagnosticText.clean(supportedCodecTypes))
@@ -53,7 +74,7 @@ internal data class Snapshot(
         fun from(data: Bundle): Snapshot {
             fun field(key: String, limit: Int = 4096) = DiagnosticText.clean(data.getString(key).orEmpty()).take(limit)
             return Snapshot(
-                field("nativeStatus", 6144), field("supportedCodecTypes"),
+                field("nativeStatus", NATIVE_STATUS_LIMIT), field("supportedCodecTypes"),
                 field("prioritiesSummary"), field("offloadingSummary"),
                 data.getBoolean("hookReady"), data.getBoolean("snapdragonSupported"),
                 data.getInt("pid"), data.getLong("updatedAt"), field("properties"), field("hooks"),
@@ -135,22 +156,42 @@ internal class ConfigStore(context: Context) {
         }
     }
 
-    fun snapshot() = Snapshot.from(bundleOfValues(reports.all))
+    // プロバイダーと画面は同一プロセス。直近の再生診断はメモリからだけ画面と手動出力に渡す。
+    companion object {
+        private var liveReport: Snapshot? = null
+        val playbackUpdates = MutableLiveData<Unit>()
+    }
+
+    private fun storedSnapshot() = Snapshot.from(bundleOfValues(reports.all))
+
+    fun snapshot() = synchronized(reports) {
+        val stored = storedSnapshot()
+        val live = liveReport?.takeIf { it.pid == stored.pid } ?: return@synchronized stored
+        stored.copy(nativeStatus = live.nativeStatus, nativeEvents = live.nativeEvents, updatedAt = live.updatedAt)
+    }
 
     fun reportSettings(state: String) = synchronized(reports) {
         if (reports.getString("settingsState", "") != state) reports.edit().putString("settingsState", state).apply()
     }
 
     fun report(report: Snapshot) = synchronized(reports) {
-        val previous = snapshot()
+        val previous = storedSnapshot()
         // Bluetooth 側から省略される設定アプリの状態は保存済みの値を維持する。
-        val s = report.copy(
-            nativeStatus = DiagnosticText.clean(report.nativeStatus).take(6144),
+        val current = report.copy(
+            nativeStatus = DiagnosticText.clean(report.nativeStatus).take(NATIVE_STATUS_LIMIT),
             profileDiag = DiagnosticText.clean(report.profileDiag).take(2048),
             nativeEvents = DiagnosticText.clean(report.nativeEvents).take(4096),
             settingsState = DiagnosticText.clean(report.settingsState).take(64).ifEmpty { previous.settingsState },
         )
-        if (!s.needsWrite(previous)) return@synchronized
+        val last = liveReport ?: previous
+        liveReport = current
+        val s = current.forStorage(previous)
+        if (!s.needsWrite(previous)) {
+            // 保存を伴わない手動更新でも、応答が届いた時点で診断画面を更新する。
+            if (current.nativeStatus != last.nativeStatus || current.nativeEvents != last.nativeEvents)
+                playbackUpdates.postValue(Unit)
+            return@synchronized
+        }
         reports.edit()
             .putString("profileDiag", s.profileDiag)
             .putString("nativeEvents", s.nativeEvents)

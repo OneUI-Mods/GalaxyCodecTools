@@ -455,7 +455,8 @@ void checkAvdtDelegation(const AdaptiveInfo &info) {
   assert(status.find("aptx_ad_avdt_rej_hits=2;aptx_ad_last_rej_err=0xc1;aptx_ad_last_rej_param=0x7;"
                      "aptx_ad_avdt_rsp_hits=1;aptx_ad_peer_losc=42;aptx_ad_peer_raw=2a00ffd7000000ad00f02e") != status.npos);
   assert(status.find(";aptx_ad_tx_raw=2a00ffd7000000ad001002") != status.npos);
-  assert(status.size() - status.rfind('=') - 1 == 86);
+  const auto raw = status.find("aptx_ad_tx_raw=") + std::strlen("aptx_ad_tx_raw=");
+  assert(status.find(';', raw) - raw == 86);
   assert(status.find("avdt_rej_hits=3;avdt_rsp_hits=2;avdt_last_rej_err=0xc1;avdt_last_rej_param=0x7;"
                      "avdt_last_rej_label=3;avdt_last_rej_seid=4;avdt_last_rej_sig=5;") != status.npos);
   originalAvdtBld = [](uint8_t **p, const void *cfg) {
@@ -537,6 +538,65 @@ void checkCoreDiagnostics() {
   assert(ready && calls == 5 && originalAvdtPrs && originalAvdtBld && originalAvdtRej && originalAvdtRsp);
 }
 
+void checkPlaybackHooks() {
+  static int responses{};
+  originalOffloadRsp = [](Info) { ++responses; };
+  originalA2dpStarted = [](const void *peer, Info data, bool local, bool pending) {
+    assert(peer == nullptr && local);
+    return data && pending;
+  };
+  originalStartRequest = [](void *, bool lowLatency) -> uint8_t { return lowLatency ? 0xfe : 1; };
+  originalUpdateConfig = [](void *, const void *config) { return config != nullptr; };
+  originalStartSession = [](void *self) { return self ? -22 : 0; };
+  originalOffload = [](void *, void *) {};
+  btaAvVendorOffloadStartHook(nullptr, nullptr);
+  uint8_t param[16]{0x34, 0x12};
+  btaAvOffloadRspHook(nullptr);
+  btaAvOffloadRspHook(param);
+  param[2] = 1;
+  btaAvOffloadRspHook(param);
+  assert(responses == 3 && !offloadResponse.hits);
+  const uint8_t success[]{0}, rejected[]{0x12, 3};
+  Info buffer = success;
+  std::memcpy(param + 8, &buffer, sizeof(buffer));
+  btaAvOffloadRspHook(param);
+  assert(offloadResponse.hits == 1 && !offloadResponse.failures && offloadResponse.last == 0x12340000);
+  buffer = rejected;
+  std::memcpy(param + 8, &buffer, sizeof(buffer));
+  param[2] = 2;
+  btaAvOffloadRspHook(param);
+  assert(responses == 5);
+  assert(!btifA2dpOnStartedHook(nullptr, nullptr, true, false));
+  const uint8_t start[]{0, 0, 7, 1, 1};
+  assert(btifA2dpOnStartedHook(nullptr, start, true, true));
+  assert(halClientUpdateAudioConfigHook(nullptr, start));
+  assert(!halClientStartSessionHook(nullptr));
+  for (int i = 0; i < 40; ++i) {
+    assert(a2dpTransportStartRequestHook(nullptr, true) == 0xfe);
+    assert(!halClientUpdateAudioConfigHook(nullptr, nullptr));
+    assert(halClientStartSessionHook(param) == -22);
+  }
+  readStatus();
+  assert(status.find("rva_offload_rsp=0x15;rva_a2dp_started=0x16;rva_hal_start_req=0x17;"
+                     "rva_hal_upd_cfg=0x18;rva_hal_start_ses=0x19;") != status.npos);
+  assert(status.find("offload_req_hits=3;offload_rsp_hits=2;offload_rsp_fail=1;"
+                     "offload_rsp_last_status=0x12;offload_rsp_last_subop=3;") != status.npos);
+  assert(status.find("a2dp_started_hits=2;a2dp_started_fail=1;a2dp_started_last_status=7;"
+                     "a2dp_started_last_suspending=1;") != status.npos);
+  assert(status.find("hal_start_req_hits=40;hal_start_req_last_ack=254;hal_upd_cfg_hits=41;hal_upd_cfg_fail=40;"
+                     "hal_start_ses_hits=41;hal_start_ses_fail=40;hal_start_ses_last_rc=-22;"
+                     "hal_start_req_low_latency=1;hal_upd_cfg_last_ok=0;") != status.npos);
+  const auto events = nativeEvents.read();
+  for (const auto line : {"OFFLOAD_REQ ad=1", "OFFLOAD_REQ ad=0", "OFFLOAD_RSP op=1234 sub=3 st=12",
+                          "A2DP_STARTED st=7 susp=1 pend=1 ok=1", "HAL_START_REQ ack=254 ll=1",
+                          "HAL_UPD_CFG ok=0", "HAL_START_SES rc=-22"})
+    assert(std::strstr(events.data(), line));
+  unlockAptxAdaptive = false;
+  assert(a2dpTransportStartRequestHook(nullptr, false) == 1 && halStartRequest.hits == 40);
+  assert(halClientStartSessionHook(param) == -22 && halStartSession.hits == 41);
+  unlockAptxAdaptive = true;
+}
+
 void checkAdaptiveHooks() {
   const auto info = buildAptxAdaptiveOta({0x10, 2});
   originalSupport = stockSupport;
@@ -545,6 +605,16 @@ void checkAdaptiveHooks() {
   static int optionalCalls{};
   installHook = [](void *entry, void *replacement, void **backup) {
     const auto address = reinterpret_cast<Address>(entry);
+    if (address >= 22 && address <= 26) {
+      const std::array hooks{reinterpret_cast<void *>(btaAvOffloadRspHook),
+          reinterpret_cast<void *>(btifA2dpOnStartedHook), reinterpret_cast<void *>(a2dpTransportStartRequestHook),
+          reinterpret_cast<void *>(halClientUpdateAudioConfigHook), reinterpret_cast<void *>(halClientStartSessionHook)};
+      assert(replacement == hooks[address - 22]);
+      ++optionalCalls;
+      if (failure == int(address)) return -1;
+      *backup = reinterpret_cast<void *>(stockSupport);
+      return 0;
+    }
     if (address == 20 || address == 21) {
       ++optionalCalls;
       assert(replacement == reinterpret_cast<void *>(address == 20 ? avdtSetconfigRejHook : avdtSetconfigRspHook));
@@ -638,6 +708,28 @@ void checkAdaptiveHooks() {
   aptxAdReady = false;
   installAdaptiveHooks(t);
   assert(count == 17 && !optionalCalls && aptxAdReady);
+  t.btaAvOffloadRsp = 22;
+  t.btifA2dpOnStarted = 23;
+  t.a2dpTransportStartRequest = 24;
+  t.halClientUpdateAudioConfig = 25;
+  t.halClientStartSession = 26;
+  for (auto fail : {22, 23, 24, 25, 26, 0}) {
+    count = optionalCalls = 0;
+    failure = fail;
+    aptxAdReady = false;
+    originalOffloadRsp = nullptr;
+    originalA2dpStarted = nullptr;
+    originalStartRequest = nullptr;
+    originalUpdateConfig = nullptr;
+    originalStartSession = nullptr;
+    installAdaptiveHooks(t);
+    assert(count == 17 && optionalCalls == 5 && aptxAdReady && !adFailRc);
+    assert(bool(originalOffloadRsp.load()) == (fail != 22));
+    assert(bool(originalA2dpStarted.load()) == (fail != 23));
+    assert(bool(originalStartRequest.load()) == (fail != 24));
+    assert(bool(originalUpdateConfig.load()) == (fail != 25));
+    assert(bool(originalStartSession.load()) == (fail != 26));
+  }
   checkAdaptiveDelegation(info);
   originalIndex = [](Info) { return 77; };
   originalHalConfig = [](Info, uint8_t *) { return false; };
@@ -683,7 +775,9 @@ void checkAdaptiveHooks() {
   assert(status.find("aptx_ad_hits=1;aptx_ad_hal_hits=1;aptx_ad_offload_hits=2;") != status.npos);
   assert(status.find(";aptx_ad_lossless_hits=0;aptx_ad_rate=48000;") != status.npos);
   assert(status.find("rva_avdt_prs=0x11;rva_avdt_bld=0x12;rva_avdt_rej=0x13;rva_avdt_rsp=0x14;") != status.npos);
-  assert(status.ends_with("aptx_ad_peer_losc=0;aptx_ad_peer_raw=;aptx_ad_tx_raw="));
+  assert(status.find("aptx_ad_peer_losc=0;aptx_ad_peer_raw=;aptx_ad_tx_raw=;rva_offload_rsp=") != status.npos);
+  assert(status.ends_with("aptx_ad_hal_ch_mode=0;aptx_ad_hal_features=0xf000007"));
+  checkPlaybackHooks();
   checkAvdtDelegation(info);
   for (int flag : {1, 8}) {
     std::memset(hal, 0, sizeof(hal));

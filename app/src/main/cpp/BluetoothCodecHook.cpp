@@ -11,6 +11,7 @@
 #include <sys/system_properties.h>
 #endif
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <jni.h>
@@ -69,6 +70,29 @@ std::atomic<bool (*)(uint8_t *)> originalAdjust{};
 std::atomic<const char *(*)(Info)> originalName{};
 std::atomic<bool (*)(Info, uint8_t *)> originalHalConfig{};
 std::atomic<void (*)(void *, void *)> originalOffload{};
+std::atomic<void (*)(Info)> originalOffloadRsp{};
+std::atomic<bool (*)(const void *, Info, bool, bool)> originalA2dpStarted{};
+std::atomic<uint8_t (*)(void *, bool)> originalStartRequest{};
+std::atomic<bool (*)(void *, const void *)> originalUpdateConfig{};
+std::atomic<int (*)(void *)> originalStartSession{};
+
+// 同じ通知の各バイトをまとめて公開する。別の通知を挟む連続リトライも集約する。
+struct PlaybackProbe {
+  std::atomic<uint64_t> hits{}, failures{};
+  std::atomic<uint32_t> last{};
+  std::atomic<int64_t> lastEventMs{-1};
+
+  bool update(uint32_t value, bool failed = false, bool changesOnly = false) {
+    if (failed) ++failures;
+    const bool changed = last.exchange(value) != value;
+    using namespace std::chrono;
+    const auto now = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+    auto previous = lastEventMs.load();
+    if (!changed && previous >= 0 && (changesOnly || now - previous < 2000)) return false;
+    return lastEventMs.compare_exchange_strong(previous, now) || changed;
+  }
+};
+PlaybackProbe offloadRequest, offloadResponse, a2dpStarted, halStartRequest, halUpdateConfig, halStartSession;
 std::atomic<uint8_t (*)(void *, Info, uint16_t, uint8_t *, uint8_t)> originalAvdtPrs{};
 std::atomic<void (*)(uint8_t **, const void *)> originalAvdtBld{};
 using SetconfigHandler = void (*)(void *, Info);
@@ -238,13 +262,80 @@ void avdtSetconfigRspHook(void *scb, Info data) {
   if (auto original = loadOriginal(originalAvdtRsp)) original(scb, data);
 }
 
+void btaAvOffloadRspHook(Info param) {
+  if (adaptiveEnabled() && param) {
+    uint16_t opcode, length;
+    std::memcpy(&opcode, param, sizeof(opcode));
+    std::memcpy(&length, param + 2, sizeof(length));
+    if (length) {
+      Info buffer;
+      std::memcpy(&buffer, param + 8, sizeof(buffer));
+      if (buffer) {
+        const unsigned status = buffer[0], subOp = length >= 2 ? buffer[1] : 0;
+        ++offloadResponse.hits;
+        if (offloadResponse.update((uint32_t(opcode) << 16) | (subOp << 8) | status, status != 0))
+          recordEvent("OFFLOAD_RSP", "op=%04x sub=%u st=%02x", unsigned(opcode), subOp, status);
+      }
+    }
+  }
+  if (auto original = loadOriginal(originalOffloadRsp)) original(param);
+}
+
+bool btifA2dpOnStartedHook(const void *peer, Info start, bool local, bool pendingStart) {
+  if (!adaptiveEnabled()) return delegate(originalA2dpStarted, peer, start, local, pendingStart);
+  ++a2dpStarted.hits;
+  // 元関数が通知を解放する可能性があるため、引数は委譲前に読み取る。
+  const unsigned status = start ? start[2] : 0, initiator = start ? start[3] : 0;
+  const unsigned suspending = start ? start[4] : 0;
+  const bool ok = delegate(originalA2dpStarted, peer, start, local, pendingStart);
+  const auto value = status | (suspending << 8) | (initiator << 16) |
+                     (unsigned(pendingStart) << 24) | (unsigned(ok) << 25);
+  if (a2dpStarted.update(value, status != 0))
+    recordEvent("A2DP_STARTED", "st=%u susp=%u pend=%d ok=%d init=%u",
+                status, suspending, pendingStart, ok, initiator);
+  return ok;
+}
+
+uint8_t a2dpTransportStartRequestHook(void *self, bool lowLatency) {
+  const auto ack = delegate(originalStartRequest, self, lowLatency);
+  if (adaptiveEnabled()) {
+    ++halStartRequest.hits;
+    if (halStartRequest.update(ack | (unsigned(lowLatency) << 8)))
+      recordEvent("HAL_START_REQ", "ack=%u ll=%d", unsigned(ack), lowLatency);
+  }
+  return ack;
+}
+
+bool halClientUpdateAudioConfigHook(void *self, const void *config) {
+  const bool ok = delegate(originalUpdateConfig, self, config);
+  if (adaptiveEnabled()) {
+    ++halUpdateConfig.hits;
+    if (halUpdateConfig.update(ok, !ok, ok)) recordEvent("HAL_UPD_CFG", "ok=%d", ok);
+  }
+  return ok;
+}
+
+int halClientStartSessionHook(void *self) {
+  const int rc = delegate(originalStartSession, self);
+  if (adaptiveEnabled()) {
+    ++halStartSession.hits;
+    if (halStartSession.update(uint32_t(rc), rc != 0, rc == 0)) recordEvent("HAL_START_SES", "rc=%d", rc);
+  }
+  return rc;
+}
+
 void btaAvVendorOffloadStartHook(void *control, void *data) {
+  const bool observe = adaptiveEnabled();
+  if (observe) ++offloadRequest.hits;
+  const auto before = aptxAdOffloadHits.load();
   struct Scope {
     bool saved = g_inOffloadStart;
     Scope() { g_inOffloadStart = true; }
     ~Scope() { g_inOffloadStart = saved; }
   } scope;
   if (auto original = loadOriginal(originalOffload)) original(control, data);
+  const bool ad = aptxAdOffloadHits.load() > before;
+  if (observe && offloadRequest.update(ad)) recordEvent("OFFLOAD_REQ", "ad=%d", ad);
 }
 
 int vendorSourceCodecIndexHook(Info info) {
@@ -584,6 +675,14 @@ void installAdaptiveHooks(const AptxAdaptiveTargets &t) noexcept {
         installDiagnostic("avdtSetconfigRej", t.avdtSetconfigRej, avdtSetconfigRejHook, originalAvdtRej, tx);
         installDiagnostic("avdtSetconfigRsp", t.avdtSetconfigRsp, avdtSetconfigRspHook, originalAvdtRsp, tx);
       }
+      installDiagnostic("btaAvOffloadRsp", t.btaAvOffloadRsp, btaAvOffloadRspHook, originalOffloadRsp, tx);
+      installDiagnostic("btifA2dpOnStarted", t.btifA2dpOnStarted, btifA2dpOnStartedHook, originalA2dpStarted, tx);
+      installDiagnostic("a2dpTransportStartRequest", t.a2dpTransportStartRequest,
+                        a2dpTransportStartRequestHook, originalStartRequest, tx);
+      installDiagnostic("halClientUpdateAudioConfig", t.halClientUpdateAudioConfig,
+                        halClientUpdateAudioConfigHook, originalUpdateConfig, tx);
+      installDiagnostic("halClientStartSession", t.halClientStartSession,
+                        halClientStartSessionHook, originalStartSession, tx);
       return;
     }
   } catch (...) {
@@ -783,7 +882,9 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_resetAptxAdapti
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JNIEnv *env, jclass) {
-  char buffer[6144];
+  char buffer[8192];
+  const auto response = offloadResponse.last.load(), started = a2dpStarted.last.load();
+  const auto request = halStartRequest.last.load();
   const auto aac = aacSinkDiagSnapshot();
   const auto adRejection = adLastRejection.load();
   const auto diag = adaptiveDiagSnapshot();
@@ -831,7 +932,18 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "aptx_ad_negotiated_mode=0x%x;aptx_ad_peer_sig=%u;"
       "aptx_ad_compat_level=%u;aptx_ad_r22_peer_cap=%d;"
       "aptx_ad_avdt_rej_hits=%llu;aptx_ad_last_rej_err=0x%x;aptx_ad_last_rej_param=0x%x;aptx_ad_avdt_rsp_hits=%llu;"
-      "aptx_ad_peer_losc=%u;aptx_ad_peer_raw=%s;aptx_ad_tx_raw=%s",
+      "aptx_ad_peer_losc=%u;aptx_ad_peer_raw=%s;aptx_ad_tx_raw=%s;"
+      "rva_offload_rsp=0x%llx;rva_a2dp_started=0x%llx;rva_hal_start_req=0x%llx;"
+      "rva_hal_upd_cfg=0x%llx;rva_hal_start_ses=0x%llx;"
+      "offload_req_hits=%" PRIu64 ";offload_rsp_hits=%" PRIu64 ";offload_rsp_fail=%" PRIu64 ";"
+      "offload_rsp_last_status=0x%x;offload_rsp_last_subop=%u;"
+      "a2dp_started_hits=%" PRIu64 ";a2dp_started_fail=%" PRIu64 ";"
+      "a2dp_started_last_status=%u;a2dp_started_last_suspending=%u;"
+      "hal_start_req_hits=%" PRIu64 ";hal_start_req_last_ack=%u;"
+      "hal_upd_cfg_hits=%" PRIu64 ";hal_upd_cfg_fail=%" PRIu64 ";"
+      "hal_start_ses_hits=%" PRIu64 ";hal_start_ses_fail=%" PRIu64 ";hal_start_ses_last_rc=%d;"
+      "hal_start_req_low_latency=%u;hal_upd_cfg_last_ok=%u;aptx_ad_hal_cap_ext_ver=%u;"
+      "aptx_ad_hal_ch_mode=%d;aptx_ad_hal_features=0x%x",
       masterEnabled ? state.load() : "disabled", scanned ? image.buildId : "",
       active && ((scan.supported && originalSupport.load()) || (scan.inlineGates() && originalCreate.load())),
       active && scan.inlineGates(), active && originalCreate.load(),
@@ -876,7 +988,17 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       unsigned(diag.peerCapExtVer), diag.peerSupFeatures, diag.negotiatedFeatures, diag.negotiatedRateHz,
       unsigned(diag.negotiatedMode), unsigned(diag.peerRawSigId), unsigned(diag.compatLevel), diag.peerR22Cap,
       static_cast<unsigned long long>(adRejHits.load()), unsigned(adRejection & 255), unsigned((adRejection >> 8) & 255),
-      static_cast<unsigned long long>(adRspHits.load()), unsigned(diag.peerRawLosc), peer.data(), tx.data());
+      static_cast<unsigned long long>(adRspHits.load()), unsigned(diag.peerRawLosc), peer.data(), tx.data(),
+      // 登録失敗を未到達と誤診しないよう、実際に観測できる入口だけを公開する。
+      rva(originalOffloadRsp ? ad.btaAvOffloadRsp : 0), rva(originalA2dpStarted ? ad.btifA2dpOnStarted : 0),
+      rva(originalStartRequest ? ad.a2dpTransportStartRequest : 0),
+      rva(originalUpdateConfig ? ad.halClientUpdateAudioConfig : 0), rva(originalStartSession ? ad.halClientStartSession : 0),
+      offloadRequest.hits.load(), offloadResponse.hits.load(), offloadResponse.failures.load(),
+      response & 255, (response >> 8) & 255, a2dpStarted.hits.load(), a2dpStarted.failures.load(),
+      started & 255, (started >> 8) & 255, halStartRequest.hits.load(), request & 255,
+      halUpdateConfig.hits.load(), halUpdateConfig.failures.load(), halStartSession.hits.load(),
+      halStartSession.failures.load(), int32_t(halStartSession.last.load()), request >> 8,
+      halUpdateConfig.last.load(), unsigned(diag.halCapExtVer), diag.halChannelMode, diag.halFeatures);
   if (length < 0 || size_t(length) >= sizeof(buffer)) return env->NewStringUTF("state=status_overflow");
   return env->NewStringUTF(buffer);
 }

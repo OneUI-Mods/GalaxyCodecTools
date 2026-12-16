@@ -20,7 +20,9 @@ struct AdaptiveDiagSnapshot {
   AdaptiveFailure peerFailure{}, configFailure{};
   uint64_t bldFail{}, halCfgFail{};
   const char *bldReason{"none"}, *halCfgReason{"none"};
-  int halTag{};
+  int halTag{}, halChannelMode{};
+  uint32_t halFeatures{};
+  uint8_t halCapExtVer{};
   bool peerHasExt{}, peerR22Cap{};
   uint8_t compatLevel{};
   uint8_t peerCapExtVer{}, negotiatedMode{};

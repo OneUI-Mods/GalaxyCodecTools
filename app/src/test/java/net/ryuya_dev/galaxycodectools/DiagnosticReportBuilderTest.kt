@@ -61,6 +61,48 @@ class DiagnosticReportBuilderTest {
             assertTrue(field, field in report.lines())
     }
 
+    @Test fun playbackHintsUseOnlyObservedStagesAndRetainOldReports() {
+        val base = "aptx_ad_hal_hits=16;aptx_ad_rate=48000;aptx_ad_offload_hits=0"
+        fun hints(extra: String) = DiagnosticReportBuilder.diagnosisHints(CodecSettings(),
+            Snapshot(pid = 1, nativeStatus = "$base;$extra"))
+        val old = "offload_never_started(hal=16,rate=48000)"
+        assertEquals(listOf(old), hints(""))
+        assertEquals(listOf(old), hints("rva_hal_start_req=0x0;hal_start_req_hits=0;rva_a2dp_started=0x0"))
+        assertEquals(listOf(old), hints("rva_hal_start_req=0x100;hal_start_req_hits=1;rva_a2dp_started=0x0;a2dp_started_hits=0"))
+        fun stage(request: Int, started: Int, offload: Int, expected: String) {
+            val fields = "rva_hal_start_req=0x80c724;rva_a2dp_started=0x67c770;hal_start_req_hits=$request;" +
+                "a2dp_started_hits=$started;offload_req_hits=$offload"
+            assertEquals(listOf("offload_never_started(hal=16,rate=48000,stage=$expected)"), hints(fields))
+        }
+        stage(0, 0, 0, "no_hal_start_req")
+        stage(1, 0, 0, "no_a2dp_started")
+        stage(1, 1, 0, "no_offload_req")
+        stage(1, 1, 1, "skipped_in_offload_req")
+        stage(0, 1, 1, "skipped_in_offload_req")
+        val failures = hints("hal_start_ses_fail=2;hal_start_ses_last_rc=-22;hal_upd_cfg_fail=1;" +
+            "offload_rsp_fail=3;offload_rsp_last_status=0x12;offload_rsp_last_subop=1;" +
+            "a2dp_started_fail=4;a2dp_started_last_status=5;aptx_ad_offload_hits=1")
+        assertEquals(listOf("hal_start_session_failed(fail=2,rc=-22)", "hal_update_config_failed(fail=1)",
+            "offload_vsc_rejected(fail=3,st=0x12,sub=1)", "avdtp_start_failed(fail=4,st=5)"), failures)
+    }
+
+    @Test fun playbackDiagnosticsStayOutOfAutomaticWrites() {
+        val previous = Snapshot(pid = 1, updatedAt = 1, nativeStatus = "state=installed",
+            nativeEvents = "1 0ms HOOK\n2 1ms AD_CFG")
+        val playback = previous.copy(updatedAt = 2,
+            nativeStatus = "state=installed;rva_offload_rsp=0x123;offload_rsp_fail=2;hal_start_ses_fail=1",
+            nativeEvents = "2 1ms AD_CFG\n3 2ms HAL_START_SES rc=-1\n4 3ms OFFLOAD_RSP op=0001")
+        assertFalse(playback.forStorage(previous).needsWrite(previous))
+        assertFalse(playback.copy(nativeEvents = "5 4ms HAL_UPD_CFG ok=0").forStorage(previous).needsWrite(previous))
+        assertTrue(playback.copy(nativeEvents = playback.nativeEvents + "\n5 5ms AVDT_REJ").forStorage(previous).needsWrite(previous))
+        assertEquals(listOf("state=installed"), nativeInitLines(playback.nativeStatus))
+        val changes = CodecStatusChanges()
+        assertEquals("state=installed", changes.nativeChanges(playback.nativeStatus))
+        assertEquals(listOf("2 1ms AD_CFG"), changes.recentEvents(playback.nativeEvents))
+        changes.changed(null, emptyList(), 0, 0, previous.nativeStatus)
+        assertEquals(null, changes.changed(null, emptyList(), 0, 0, playback.nativeStatus))
+    }
+
     @Test fun snapshotTimestampAloneDoesNotRequireSaving() {
         val previous = Snapshot(pid = 1, updatedAt = 10, nativeEvents = "1 0ms HOOK")
         assertFalse(previous.copy(updatedAt = 20).needsWrite(previous))

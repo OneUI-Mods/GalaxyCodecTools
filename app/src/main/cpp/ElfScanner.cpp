@@ -698,10 +698,12 @@ enum AdaptiveBit : size_t {
   SourceIndex, SourceValid, PeerValid, UsesRtp, Equals, BuildHeader, Encoder, Adjust,
   BigData, Name, SampleRate, Depth, Channels, HalConfig, Offload,
   VendorInit, CodecEquals, Factory, AvdtPrs, AvdtBld, Count,
-  AvdtRej = Count, AvdtRsp, MatchCount,
+  AvdtRej = Count, AvdtRsp, OffloadRsp, A2dpStarted, StartRequest, UpdateConfig, StartSession, MatchCount,
   // 以下は関数内の照合専用で、診断用のマスクには含めない。
-  AidlTag, HalAccess, ReturnsName, PacketTimestamp
+  AidlTag, HalAccess, ReturnsName, PacketTimestamp,
+  OffloadFailure, StartBusy, TransportUpdate, UnsupportedCodec
 };
+static_assert(UnsupportedCodec < 64);
 static_assert(Factory == 17 && Count == AptxAdaptiveTargets::hookCount + 1);
 constexpr std::array<Address AptxAdaptiveTargets::*, Count> fields{
     &AptxAdaptiveTargets::vendorSourceCodecIndex, &AptxAdaptiveTargets::vendorIsSourceCodecValid,
@@ -715,7 +717,14 @@ constexpr std::array<Address AptxAdaptiveTargets::*, Count> fields{
     &AptxAdaptiveTargets::a2dpCodecEquals, nullptr, // 生成経路は adaptiveFactory で判定する。
     &AptxAdaptiveTargets::avdtMsgPrsCfg, &AptxAdaptiveTargets::avdtMsgBldCfg};
 static_assert(!fields[Factory] && fields[AvdtPrs] && fields[AvdtBld]);
-constexpr std::array<std::pair<std::string_view, AdaptiveBit>, 21> markers{{
+constexpr std::array<std::pair<std::string_view, AdaptiveBit>, 30> markers{{
+    {"VS_HCI_START_A2DP_MEDIA successful", OffloadRsp}, {"Offload failed for subopcode= {}", OffloadFailure},
+    {"## ON A2DP STARTED ## peer {} p_av_start:{}", A2dpStarted},
+    {"unable to start stream: already pending", StartRequest},
+    {"unable to start stream: busy with pending command {}", StartBusy},
+    {"provider_->UpdateAudioConfig SessionType={}", UpdateConfig},
+    {"transport_->UpdateAudioConfig SessionType={}", TransportUpdate},
+    {"default_audio_config={}", StartSession}, {": Unsupported CodecSpecific=", UnsupportedCodec},
     {"avdt_msg_prs_cfg", AvdtPrs}, {"avdt_scb_hdl_setconfig_rej", AvdtRej},
     {"avdt_scb_hdl_setconfig_rsp", AvdtRsp},
     {"A2DP_SourceCodecIndex", SourceIndex}, {"getCodecSpecificConfig", SourceValid},
@@ -977,27 +986,36 @@ struct AdaptiveScan {
     previousFrame = frame;
   }
 
-  void inspect(Range fn, uint32_t mask, bool hd) {
+  void inspect(Range fn, uint64_t mask, bool hd) {
     if (!fn.start || fn.end - fn.start > 0x4000) return;
-    if (mask & (1u << CodecEquals)) {
+    if (mask & (1ULL << CodecEquals)) {
       // 比較関数にも aptX HD の識別子があるが、トラック情報の取得関数ではない。
       if (readsBothCodecTypes(fn)) matches[CodecEquals].record(fn.start);
-    } else if (mask & (1u << Name)) {
-      if ((mask & (1u << ReturnsName)) && fn.end - fn.start <= 0x240 &&
+    } else if (mask & (1ULL << Name)) {
+      if ((mask & (1ULL << ReturnsName)) && fn.end - fn.start <= 0x240 &&
           (hd || vendorDispatcher(image, fn).valid)) matches[Name].record(fn.start);
-    } else if (hd && !(mask & (1u << PacketTimestamp))) {
+    } else if (hd && !(mask & (1ULL << PacketTimestamp))) {
       // 隣接するパケット時刻の取得関数も aptX HD の識別子を持つため除外する。
       tracks(fn);
     }
     if (!mask) return;
-    for (auto index : {AvdtPrs, AvdtRej, AvdtRsp})
-      if (mask & (1u << index)) matches[index].record(fn.start);
-    constexpr auto halMask = (1u << HalConfig) | (1u << AidlTag) | (1u << HalAccess);
+    for (auto index : {AvdtPrs, AvdtRej, AvdtRsp, A2dpStarted})
+      if (mask & (1ULL << index)) matches[index].record(fn.start);
+    // 同一関数内に対になるログがそろった場合だけ診断候補にする。
+    const auto pair = [&](AdaptiveBit first, AdaptiveBit second) {
+      if ((mask & (1ULL << first)) && (mask & (1ULL << second))) matches[first].record(fn.start);
+    };
+    pair(OffloadRsp, OffloadFailure);
+    // 他のトランスポートも同じ二つのログを参照するため A2DP のタグを必須にする。
+    if (mask & (1ULL << AidlTag)) pair(StartRequest, StartBusy);
+    pair(UpdateConfig, TransportUpdate);
+    pair(StartSession, UnsupportedCodec);
+    constexpr auto halMask = (1ULL << HalConfig) | (1ULL << AidlTag) | (1ULL << HalAccess);
     if ((mask & halMask) == halMask) matches[HalConfig].record(fn.start);
-    if ((mask & (1u << Offload)) && startCount < starts.size()) starts[startCount++] = fn.start;
-    else if (mask & (1u << Offload)) matches[Offload].conflict = true;
-    const auto callers = mask & ((1u << Name) - 1);
-    const bool init = mask & (1u << VendorInit);
+    if ((mask & (1ULL << Offload)) && startCount < starts.size()) starts[startCount++] = fn.start;
+    else if (mask & (1ULL << Offload)) matches[Offload].conflict = true;
+    const auto callers = mask & ((1ULL << Name) - 1);
+    const bool init = mask & (1ULL << VendorInit);
     if (!callers && !init) return;
     for (auto pc = fn.start; pc < fn.end; pc += 4) {
       auto target = directTarget(pc);
@@ -1010,7 +1028,7 @@ struct AdaptiveScan {
       const auto dispatcher = vendorDispatcher(image, callee);
       if (!dispatcher.valid) continue;
       for (unsigned i = 0; i < Name; ++i) {
-        if (!(callers & (1u << i))) continue;
+        if (!(callers & (1ULL << i))) continue;
         // 同じ呼び出し元がインデックス取得とエンコーダー取得の両方を行う。
         // 隣接するプロローグなしの RTP 判定は第 2 引数からベンダー ID を読む。
         if (i == PeerValid && dispatcher.secondArgVendor) continue;
@@ -1019,14 +1037,14 @@ struct AdaptiveScan {
         if (i == UsesRtp && !dispatcher.rtp) continue;
         matches[i].record(target);
         // オフロードの照合には、別の入口にも同じログがある場合を含めない。
-        if (callers == (1u << SourceIndex)) sourceCaller.record(fn.start);
+        if (callers == (1ULL << SourceIndex)) sourceCaller.record(fn.start);
       }
     }
   }
 
   void scan(Range segment) {
     Address start = 0;
-    uint32_t mask = 0;
+    uint64_t mask = 0;
     bool hd = false;
     for (auto pc = segment.start; segment.contains(pc, 4); pc += 4) {
       if (isPrologue(segment, pc)) {
@@ -1039,7 +1057,7 @@ struct AdaptiveScan {
       auto op = word(pc);
       const auto access = op & 0xffffffe0;
       if (access == 0xb9402000 || access == 0xb9405820 || access == 0xb9005820)
-        mask |= 1u << HalAccess;
+        mask |= 1ULL << HalAccess;
       if ((op & 0xffffffe0) == (0x52800000 | (0xd7ff << 5))) {
         for (auto p = pc + 4; p <= pc + 16 && segment.contains(p, 4); p += 4) {
           auto next = word(p);
@@ -1055,9 +1073,9 @@ struct AdaptiveScan {
         if (!inside(image.constants, data, label.size() + 1) ||
             std::memcmp(reinterpret_cast<const void *>(data), label.data(), label.size() + 1))
           continue;
-        mask |= 1u << index;
+        mask |= 1ULL << index;
         // 比較処理が別関数に分かれている版では、従来通り呼び出し先も調べる。
-        if (index == CodecEquals) mask |= 1u << Equals;
+        if (index == CodecEquals) mask |= 1ULL << Equals;
         // インライン展開された名前の参照と、x0 で名前を返す関数を区別する。
         if (index == Name && (word(add) & 31) == 0) {
           // Android 16 は保存レジスタを復帰する共通の出口に分岐する。
@@ -1067,12 +1085,12 @@ struct AdaptiveScan {
                 word(exit) == 0xf9400bf3 && word(exit + 4) == 0xa8c27bfd) {
               auto restore = exit + (word(exit + 8) == 0xd50323bf ? 12 : 8);
               if (segment.contains(restore, 8) && word(restore) == 0xf85f8e5e &&
-                  word(restore + 4) == 0xd65f03c0) mask |= 1u << ReturnsName;
+                  word(restore + 4) == 0xd65f03c0) mask |= 1ULL << ReturnsName;
             }
           }
           for (auto p = add + 4; p <= add + 8 && segment.contains(p, 4); p += 4) {
             if (isPrologue(segment, p)) break;
-            if (word(p) == 0xd65f03c0) mask |= 1u << ReturnsName;
+            if (word(p) == 0xd65f03c0) mask |= 1ULL << ReturnsName;
           }
         }
         break;
@@ -1213,6 +1231,19 @@ AptxAdaptiveTargets resolveAptxAdaptive(const Image &image, const Targets &core,
     out.avdtSetconfigRej = rej;
     out.avdtSetconfigRsp = rsp;
   }
+  const auto playback = [&](AdaptiveBit index) -> Address {
+    const auto target = optional(index);
+    if (!target || target == core.avdtMsgPrsCfg || target == core.avdtMsgBldCfg ||
+        target == core.avdtSetconfigRej || target == core.avdtSetconfigRsp) return 0;
+    for (size_t i = AvdtRej; i < MatchCount; ++i)
+      if (i != index && scan.matches[i].unique() == target) return 0;
+    return target;
+  };
+  out.btaAvOffloadRsp = playback(OffloadRsp);
+  out.btifA2dpOnStarted = playback(A2dpStarted);
+  out.a2dpTransportStartRequest = playback(StartRequest);
+  out.halClientUpdateAudioConfig = playback(UpdateConfig);
+  out.halClientStartSession = playback(StartSession);
   return out;
 }
 }

@@ -134,6 +134,9 @@ class MainActivity : AppCompatActivity() {
             isAppearanceLightStatusBars = light
             isAppearanceLightNavigationBars = light
         }
+        ConfigStore.playbackUpdates.observe(this) {
+            if (navigation.selectedItemId == R.id.nav_diagnostics) update(store.snapshot())
+        }
         CompanionSession.operation.observe(this) {
             update(store.snapshot())
             if (!isFinishing && !isDestroyed) showCompanionResult()
@@ -149,6 +152,9 @@ class MainActivity : AppCompatActivity() {
         store.reports.registerOnSharedPreferenceChangeListener(listener)
         contentResolver.registerContentObserver(ConfigProvider.LOGS, false, logObserver)
         refreshLog()
+        if (navigation.selectedItemId == R.id.nav_diagnostics) {
+            runCatching { contentResolver.notifyChange(ConfigProvider.REFRESH, null, 0) }
+        }
         update(store.snapshot())
     }
 
@@ -790,6 +796,8 @@ class MainActivity : AppCompatActivity() {
             update(store.snapshot())
             refreshLog()
         }
+        // 診断タブを開いた時点で、ファイル保存を伴わない最新の再生診断をメモリへ同期する。
+        runCatching { contentResolver.notifyChange(ConfigProvider.REFRESH, null, 0) }
         diagnosticLogCard()
         update = { report ->
             val data = report.status
