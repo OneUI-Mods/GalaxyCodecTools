@@ -86,33 +86,49 @@ internal data class NormalizedAdaptivePreference(
     val changed: Boolean,
 )
 
+private fun selectableValue(value: Int, mask: Int): Int {
+    if (value <= 0 || (value and (value - 1)) != 0) return 0
+    return if (mask == 0 || (mask and value) != 0) value else 0
+}
+
+internal fun normalizeSelectablePreference(
+    sampleRate: Int, bitsPerSample: Int, channelMode: Int, priority: Int,
+    selectableSampleRates: Int, selectableBitsPerSample: Int, selectableChannelModes: Int,
+): NormalizedAdaptivePreference {
+    val rate = selectableValue(sampleRate, selectableSampleRates)
+    val bits = selectableValue(bitsPerSample, selectableBitsPerSample)
+    val channel = selectableValue(channelMode, selectableChannelModes)
+    val nextPriority = priority.coerceAtLeast(BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST)
+    return NormalizedAdaptivePreference(rate, bits, channel, nextPriority,
+        rate != sampleRate || bits != bitsPerSample || channel != channelMode || nextPriority != priority)
+}
+
 internal fun normalizeAdaptivePreference(
     sampleRate: Int, bitsPerSample: Int, channelMode: Int, priority: Int,
     selectableSampleRates: Int, compatLevel: Int, extendedCodecIdMatches: Boolean,
 ): NormalizedAdaptivePreference {
-    val nextBits = when (bitsPerSample) {
-        BluetoothCodecConfig.BITS_PER_SAMPLE_NONE, BluetoothCodecConfig.BITS_PER_SAMPLE_24 -> bitsPerSample
-        else -> BluetoothCodecConfig.BITS_PER_SAMPLE_NONE
-    }
-    val nextChannel = when (channelMode) {
-        BluetoothCodecConfig.CHANNEL_MODE_NONE, BluetoothCodecConfig.CHANNEL_MODE_STEREO -> channelMode
-        else -> BluetoothCodecConfig.CHANNEL_MODE_NONE
-    }
-    val unsupportedRate = sampleRate != BluetoothCodecConfig.SAMPLE_RATE_NONE &&
-        selectableSampleRates != 0 && (selectableSampleRates and sampleRate) == 0
-    val nextRate = if (unsupportedRate || shouldRelaxSampleRateForRetry(sampleRate, compatLevel))
-        BluetoothCodecConfig.SAMPLE_RATE_NONE else sampleRate
-    val nextPriority = priority.coerceAtLeast(BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST)
-    return NormalizedAdaptivePreference(nextRate, nextBits, nextChannel, nextPriority,
-        nextRate != sampleRate || nextBits != bitsPerSample || nextChannel != channelMode ||
-            nextPriority != priority || !extendedCodecIdMatches)
+    val next = normalizeSelectablePreference(sampleRate, bitsPerSample, channelMode, priority,
+        selectableSampleRates, BluetoothCodecConfig.BITS_PER_SAMPLE_24, BluetoothCodecConfig.CHANNEL_MODE_STEREO)
+    val relax = shouldRelaxSampleRateForRetry(next.sampleRate, compatLevel)
+    if (!relax && extendedCodecIdMatches) return next
+    return next.copy(sampleRate = if (relax) BluetoothCodecConfig.SAMPLE_RATE_NONE else next.sampleRate, changed = true)
 }
+
+internal fun shouldOverrideCurrentPeerCodec(sameFeedingParameters: Boolean, sameCodecSpecific: Boolean) =
+    !sameFeedingParameters || !sameCodecSpecific
+
+internal fun sameAdaptiveCodecSpecific(currentCs4: Long, requestedCs4: Long) =
+    requestedCs4 == 0L || currentCs4 == requestedCs4
 
 internal fun detectPreferenceBlockReason(
     hasDevice: Boolean, dualPlay: Boolean, hasCodecStatus: Boolean, hasMandatoryCodec: Boolean, selectable: Boolean,
+    ldacDisabled: Boolean = false, uhqDisabled: Boolean = false, invalidLegacyCodecType: Boolean = false,
 ): String? = when {
     !hasDevice -> "no_device"
     dualPlay -> "dual_play"
+    ldacDisabled -> "ldac_disabled"
+    uhqDisabled -> "uhq_disabled"
+    invalidLegacyCodecType -> "invalid_legacy_codec_type"
     !hasCodecStatus -> "no_codec_status"
     !hasMandatoryCodec -> "no_mandatory_codec"
     !selectable -> "not_selectable"

@@ -6,6 +6,7 @@ import android.bluetooth.BluetoothCodecStatus
 import android.content.Context
 import android.content.DialogInterface
 import android.database.DataSetObserver
+import android.os.Build
 import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
@@ -25,6 +26,7 @@ internal class SettingsCodecDialogHooks(
 ) {
     val ids = java.util.concurrent.CopyOnWriteArraySet<String>()
     @Volatile private var retired = false
+    @Volatile private var adaptiveTypeEnabled = false
     private val cache = DexFeatureCache(context, DexFeatureCache.SETTINGS) {
         if (!retired) context.reportSettings("startup_error")
     }
@@ -81,6 +83,15 @@ internal class SettingsCodecDialogHooks(
             val pref = symbols.list.get(host) ?: return@after
             if (symbols.isCodecPreference(pref)) updateState(host, pref)
         }
+        if (Build.VERSION.SDK_INT >= 35) {
+            val resolver = A2dpSymbols(loader)
+            val installed = CodecApi35.installAdaptiveFactories(module, resolver, "codec.Settings", ids,
+                { id, error -> context.hookError(id, error) }) { !retired && adaptiveTypeEnabled }
+            if (installed) resolver.codecTypeCallers().forEach { caller ->
+                runCatching { module.deoptimize(caller) }
+                    .onFailure { context.hookError("deopt.Settings.Builder.setCodecType", it) }
+            }
+        }
         context.diagnostic("settings_hooks", "count=${ids.size} ${ids.joinToString()}")
         onReady()
     }
@@ -100,9 +111,11 @@ internal class SettingsCodecDialogHooks(
     private fun updateState(controller: Any, pref: Any) {
         // 純正表示に戻った場合や取得失敗時に、直前の選択可否を流用しない。
         synchronized(flags) { flags.remove(pref) }
+        adaptiveTypeEnabled = false
         val settings = context.exchange("read") ?: return skip("updateState", "no_settings")
         if (!settings.getBoolean("masterEnabled")) return resumed("updateState")
         val adaptive = settings.getBoolean("unlockAptxAdaptive") && settings.getBoolean("adaptiveReady")
+        adaptiveTypeEnabled = adaptive
         val a2dp = symbols.a2dp.get(controller) as? BluetoothA2dp ?: return skip("updateState", "no_a2dp")
         val status = symbols.status.invoke(controller) as BluetoothCodecStatus?
         val local = status?.codecsLocalCapabilities.orEmpty().mapNotNull { CodecCompat.option(it, adaptive) }

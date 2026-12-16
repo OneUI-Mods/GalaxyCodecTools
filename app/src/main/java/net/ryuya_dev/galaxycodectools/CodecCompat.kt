@@ -26,7 +26,8 @@ internal object CodecCompat {
         builder: BluetoothCodecConfig.Builder, index: Int, source: BluetoothCodecConfig?,
         lhdcv5Supported: Boolean,
     ) {
-        if (Build.VERSION.SDK_INT >= 35 && source != null && CodecApi35.extendedIndex(source, lhdcv5Supported) == index) {
+        if (Build.VERSION.SDK_INT >= 35 && source != null &&
+            CodecApi35.matchesSource(source, index, lhdcv5Supported)) {
             CodecApi35.copyExtended(builder, source)
         } else if (Build.VERSION.SDK_INT >= 35 && index == 5) {
             CodecApi35.setAdaptiveType(builder)
@@ -45,6 +46,32 @@ internal object CodecCompat {
 internal object CodecApi35 {
     private const val LHDC_ID = 327307049727L
     private val adaptiveType by lazy { createAdaptiveType() }
+
+    fun adaptiveCodecType(): BluetoothCodecType? = adaptiveType
+
+    // 設定プロセスでも共用するため、呼び出し時はキャッシュ済みのフラグだけを参照する。
+    fun installAdaptiveFactories(
+        module: HookEntry, resolver: A2dpSymbols, prefix: String, ids: MutableSet<String>,
+        onError: (String, Throwable) -> Unit, enabled: () -> Boolean,
+    ): Boolean {
+        var installed = false
+        fun register(method: java.lang.reflect.Method?, expected: Any) {
+            if (method == null) return
+            val id = "$prefix.BluetoothCodecType.${method.name}"
+            runCatching {
+                module.hook(method).setId(id).intercept { chain ->
+                    val original = chain.proceed()
+                    if (original != null || chain.args[0] != expected || !enabled()) original
+                    else runCatching { adaptiveCodecType() }.getOrNull()
+                }
+                ids.add(id)
+                installed = true
+            }.onFailure { onError(id, it) }
+        }
+        register(resolver.codecTypeCreateFromType(), 5)
+        register(resolver.codecTypeCreateFromId(), SettingsCodecListPolicy.CODEC_ID_APTX_ADAPTIVE)
+        return installed
+    }
 
     // Android 15 以降では setCodecType(5) から aptX Adaptive の拡張型を復元できない。
     // 優先度・オフロード設定でコピー元がない場合は、実機の公開コンストラクタで生成する。
@@ -73,6 +100,13 @@ internal object CodecApi35 {
         val index = SettingsCodecListPolicy.codecIndex(type.codecId, type.codecName)
         if (index != 8 && index != 9) return null
         return if (lhdcv5Supported) index else index - 1
+    }
+
+    fun matchesSource(config: BluetoothCodecConfig, index: Int, lhdcv5Supported: Boolean): Boolean {
+        // aptX HD と Opus は独自の拡張 ID 変換を経由しないため、通常の番号でも照合する。
+        if (config.extendedCodecType == null) return false
+        if (index == 3 || index == 6) return CodecCompat.index(config, lhdcv5Supported) == index
+        return extendedIndex(config, lhdcv5Supported) == index
     }
 
     fun copyExtended(builder: BluetoothCodecConfig.Builder, config: BluetoothCodecConfig) {

@@ -60,6 +60,39 @@ internal class A2dpSymbols(private val loader: ClassLoader) {
         }
     }.getOrNull()
 
+    private fun optionalMethod(
+        owner: String, name: String, result: Class<*>?, vararg args: Class<*>, static: Boolean = false,
+    ): Method? = runCatching {
+        val host = loader.loadClass(owner)
+        host.getDeclaredMethod(name, *args).takeIf {
+            it.returnType == (result ?: host) && Modifier.isStatic(it.modifiers) == static &&
+                !Modifier.isAbstract(it.modifiers) && !it.isBridge
+        }?.apply { isAccessible = true }
+    }.getOrNull()
+
+    fun currentPeerCodec() = optionalMethod(A2dpTarget.STATUS.className, "isCurrentPeerCodec",
+        java.lang.Boolean.TYPE, BluetoothDevice::class.java, Integer.TYPE, BluetoothCodecConfig::class.java)
+
+    fun currentPeerCodecCallers(): List<Executable> = listOfNotNull(codecPreference())
+
+    fun supportCodec() = optionalMethod(A2dpTarget.STATUS.className, "getSupportCodec",
+        Integer.TYPE, BluetoothDevice::class.java, Integer.TYPE)
+
+    fun sameCodecSpecificParameters() = optionalMethod("android.bluetooth.BluetoothCodecConfig",
+        "sameCodecSpecificParameters", java.lang.Boolean.TYPE, BluetoothCodecConfig::class.java)
+
+    fun similarCodecFeedingParameters() = optionalMethod("android.bluetooth.BluetoothCodecConfig",
+        "similarCodecFeedingParameters", java.lang.Boolean.TYPE, BluetoothCodecConfig::class.java)
+
+    fun codecTypeCreateFromType() = optionalMethod("android.bluetooth.BluetoothCodecType",
+        "createFromType", null, Integer.TYPE, static = true)
+
+    fun codecTypeCreateFromId() = optionalMethod("android.bluetooth.BluetoothCodecType",
+        "createFromId", null, java.lang.Long.TYPE, static = true)
+
+    fun codecTypeCallers(): List<Executable> = listOfNotNull(optionalMethod(
+        "android.bluetooth.BluetoothCodecConfig\$Builder", "setCodecType", null, Integer.TYPE))
+
     fun peerSupportedCodecCallers(): List<Executable> = listOfNotNull(codecPreference())
 
     fun codecPreferenceCallers(): List<Executable> =

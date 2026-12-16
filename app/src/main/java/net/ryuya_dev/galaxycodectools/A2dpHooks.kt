@@ -279,6 +279,7 @@ internal class A2dpHooks(
     @Volatile private var pending: CodecRequest? = null
     private var preferenceGeneration = 0L
     private val pendingActivate = AtomicReference<CodecRequest>()
+    private val lastCurrentOverride = AtomicReference<Int>()
     private val lastPeerOverride = AtomicReference<Int>()
     private val lastNativeState = AtomicReference<String>()
     private val attemptedDeopt = mutableSetOf<Executable>()
@@ -572,6 +573,47 @@ internal class A2dpHooks(
         if (running) handler.postDelayed(reportSink, 400L)
     }
 
+    private fun installPreferenceChecks(resolver: A2dpSymbols) {
+        if (Build.VERSION.SDK_INT >= 35) {
+            val installed = CodecApi35.installAdaptiveFactories(module, resolver, "codec", ids,
+                { id, error -> context.hookError(id, error) }) {
+                val s = settings
+                !retired && s.masterEnabled && s.unlockAptxAdaptive
+            }
+            if (installed) deoptimizeCallers("deopt.Builder.setCodecType", resolver.codecTypeCallers())
+        }
+        val specific = resolver.sameCodecSpecificParameters()
+        if (specific != null) {
+            register("codec.BluetoothCodecConfig.sameCodecSpecificParameters", specific) { chain, result ->
+                val s = settings
+                if (result != true || !s.masterEnabled || !s.unlockAptxAdaptive) return@register result
+                val current = chain.thisObject as? Config ?: return@register result
+                val requested = chain.args[0] as? Config ?: return@register result
+                if (index(current) != 5 || index(requested) != 5) return@register result
+                sameAdaptiveCodecSpecific(current.codecSpecific4, requested.codecSpecific4)
+            }
+        }
+        val method = resolver.currentPeerCodec() ?: return
+        val feeding = resolver.similarCodecFeedingParameters() ?: return
+        if (specific == null) return
+        val installed = register("codec.A2dpService.isCurrentPeerCodec", method) { chain, result ->
+            if (result != true || !settings.masterEnabled) return@register result
+            // 接続状態の通知では要求がなく、現行コーデックの照会も行わない。
+            val requested = chain.args[2] as? Config ?: return@register result
+            val device = chain.args[0] as? BluetoothDevice ?: return@register result
+            val type = chain.args[1] as? Int ?: return@register result
+            val status = bindings[A2dpTarget.STATUS]?.method?.invoke(chain.thisObject, device) as? BluetoothCodecStatus
+            val current = status?.codecConfig ?: return@register result
+            if (index(current) != type || !shouldOverrideCurrentPeerCodec(
+                    feeding.invoke(current, requested) as Boolean, specific.invoke(current, requested) as Boolean,
+                )) return@register result
+            if (lastCurrentOverride.getAndSet(type) != type)
+                context.diagnostic("current_codec_override", "codec=$type")
+            false
+        }
+        if (installed) deoptimizeCallers("deopt.A2dpService.isCurrentPeerCodec", resolver.currentPeerCodecCallers())
+    }
+
     @Synchronized fun install(initial: CodecSettings?, onReady: () -> Unit, onFinished: () -> Unit = {}) {
         if (retired) return onFinished()
         runCatching { refresh(initial) }.onFailure { context.hookError("refresh", it) }
@@ -580,6 +622,8 @@ internal class A2dpHooks(
             resolver.lookup(target)?.let { target to it }
         }.toMap()
         attach(resolver, direct)
+        installPreferenceChecks(resolver)
+        val supportCodec = resolver.supportCodec()
         resolver.peerSupportedCodec()?.let { method ->
             val id = "codec.A2dpService.isPeerSupportedCodec"
             val registered = register(id, method) { chain, result ->
@@ -600,7 +644,7 @@ internal class A2dpHooks(
             val id = "codec.A2dpService.setCodecConfigPreference"
             val registered = registerAround(id, method) { chain ->
                 if (retired) return@registerAround chain.proceed()
-                val replacement = runCatching { recordPreference(chain, method) }
+                val replacement = runCatching { recordPreference(chain, method, supportCodec) }
                     .onFailure { context.hookError(id, it) }.getOrNull()
                 if (replacement == null) chain.proceed() else chain.proceed(arrayOf(chain.args[0], replacement))
             }
@@ -789,16 +833,22 @@ internal class A2dpHooks(
             CodecApi35.option(config)?.first == SettingsCodecListPolicy.CODEC_ID_APTX_ADAPTIVE
         val next = normalizeAdaptivePreference(config.sampleRate, config.bitsPerSample, config.channelMode,
             config.codecPriority, rates, level, matches)
+        return rebuildPreference(config, 5, null, next, settings)
+    }
+
+    private fun rebuildPreference(
+        config: Config, type: Int, source: Config?, next: NormalizedAdaptivePreference, settings: CodecSettings,
+    ): Config? {
         if (!next.changed) return null
         val builder = BluetoothCodecConfig.Builder()
-        CodecCompat.setType(builder, 5, null, settings.lhdcv5Supported)
+        CodecCompat.setType(builder, type, source, settings.lhdcv5Supported)
         return builder.setSampleRate(next.sampleRate).setBitsPerSample(next.bitsPerSample)
             .setChannelMode(next.channelMode).setCodecPriority(next.priority)
             .setCodecSpecific1(config.codecSpecific1).setCodecSpecific2(config.codecSpecific2)
             .setCodecSpecific3(config.codecSpecific3).setCodecSpecific4(config.codecSpecific4).build()
     }
 
-    private fun recordPreference(chain: Chain, method: Method): Config? {
+    private fun recordPreference(chain: Chain, method: Method, supportCodec: Method?): Config? {
         if (retry.inRetry) return null
         // 接続状態を問い合わせている間に届いた新しい要求や切断を優先する。
         val generation = synchronized(retry) {
@@ -827,6 +877,16 @@ internal class A2dpHooks(
                 if (index(codec) == 5) mask or codec.sampleRate else mask
             }
             normalizedAdaptiveConfig(config, rates, counters?.second ?: 0, s)
+        } else if (CodecPolicy.unlock(s, type)) {
+            val matching = capabilities.filter { index(it) == type }
+            matching.firstOrNull()?.let { source ->
+                val next = normalizeSelectablePreference(config.sampleRate, config.bitsPerSample,
+                    config.channelMode, config.codecPriority,
+                    matching.fold(0) { mask, codec -> mask or codec.sampleRate },
+                    matching.fold(0) { mask, codec -> mask or codec.bitsPerSample },
+                    matching.fold(0) { mask, codec -> mask or codec.channelMode })
+                rebuildPreference(config, type, source, next, s)
+            }
         } else null
         val effectiveConfig = replacement ?: config
         val request = device?.let { CodecRequest(service, it, effectiveConfig, method, type) }
@@ -851,11 +911,21 @@ internal class A2dpHooks(
         } else lastNormalization.set(null)
         // 診断に失敗しても補正済みの要求はそのまま純正処理に渡す。
         runCatching {
+            fun disabledByUser(index: Int) = device != null && runCatching {
+                supportCodec?.invoke(service, device, index) == 1 &&
+                    bindings[A2dpTarget.ENABLED]?.method?.invoke(service, device, index) == 0
+            }.getOrDefault(false)
+            @Suppress("DEPRECATION")
+            val invalidLegacy = effectiveConfig.codecType == BluetoothCodecConfig.SOURCE_CODEC_TYPE_INVALID &&
+                (Build.VERSION.SDK_INT < 35 || CodecApi35.option(effectiveConfig) == null)
             val reason = detectPreferenceBlockReason(device != null, service.profileCall("isDualPlayEnabled") == true,
                 status != null, capabilities.any { it.isMandatoryCodec },
-                status?.isCodecConfigSelectable(effectiveConfig) == true)
+                !invalidLegacy && status?.isCodecConfigSelectable(effectiveConfig) == true,
+                ldacDisabled = type == 4 && disabledByUser(4),
+                uhqDisabled = type == s.sscIndex + 1 && disabledByUser(s.sscIndex),
+                invalidLegacyCodecType = invalidLegacy)
             val block = reason?.let {
-                if (it == "not_selectable") {
+                if (it == "not_selectable" || it == "invalid_legacy_codec_type") {
                     val selectable = capabilities.joinToString(",") { codec -> describe(codec).selectable() }
                     "reason=$it requested=[${describe(effectiveConfig).preference()}] selectable=[$selectable]"
                 } else "reason=$it codec=$type"

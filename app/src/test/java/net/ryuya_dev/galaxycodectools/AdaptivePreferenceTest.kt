@@ -30,7 +30,51 @@ class AdaptivePreferenceTest {
         assertFalse(normalize(rate = 0, bits = 0, channel = 0, priority = 1_000_001).changed)
     }
 
+    @Test fun rejectsCompositeAndNegativeValuesEvenWithoutCapabilities() {
+        for (invalid in listOf(3, 0xA, 0xB, -1, Int.MIN_VALUE)) {
+            for (mask in listOf(0, 0xB, -1)) {
+                assertEquals(normalize().copy(sampleRate = 0, changed = true), normalize(rate = invalid, rates = mask))
+                assertEquals(NormalizedAdaptivePreference(0, 0, 0, 1_000_000, true),
+                    normalizeSelectablePreference(invalid, invalid, invalid, 1_000_000, mask, mask, mask))
+            }
+        }
+        assertEquals(normalize().copy(bitsPerSample = 0, channelMode = 0, changed = true),
+            normalize(bits = 3, channel = 3))
+    }
+
+    @Test fun normalizesOnlyUnsupportedFieldsAndLowPriority() {
+        val highest = 1_000_000
+        assertEquals(NormalizedAdaptivePreference(1, 0, 2, highest, true),
+            normalizeSelectablePreference(1, 1, 2, 0, 3, 2, 2))
+        assertEquals(NormalizedAdaptivePreference(0, 0, 0, highest, true),
+            normalizeSelectablePreference(8, 4, 1, -1, 2, 3, 2))
+        assertEquals(NormalizedAdaptivePreference(8, 4, 2, highest + 1, false),
+            normalizeSelectablePreference(8, 4, 2, highest + 1, 10, 6, 3))
+        assertFalse(normalizeSelectablePreference(0, 0, 0, highest, 2, 2, 2).changed)
+        assertFalse(normalizeSelectablePreference(1, 1, 1, highest, 0, 0, 0).changed)
+        assertTrue(normalizeSelectablePreference(2, 2, 2, 0, 2, 2, 2).changed)
+    }
+
+    @Test fun distinguishesParameterChangesAndUnspecifiedAdaptiveMode() {
+        assertFalse(shouldOverrideCurrentPeerCodec(true, true))
+        assertTrue(shouldOverrideCurrentPeerCodec(false, true))
+        assertTrue(shouldOverrideCurrentPeerCodec(true, false))
+        assertTrue(shouldOverrideCurrentPeerCodec(false, false))
+        assertTrue(sameAdaptiveCodecSpecific(0, 0))
+        assertTrue(sameAdaptiveCodecSpecific(0x1000, 0))
+        assertTrue(sameAdaptiveCodecSpecific(0x1000, 0x1000))
+        assertFalse(sameAdaptiveCodecSpecific(0, 0x1000))
+        assertFalse(sameAdaptiveCodecSpecific(0x1000, 0x2000))
+    }
+
     @Test fun reportsFirstBlockOnly() {
+        fun reason(device: Boolean, dual: Boolean, ldac: Boolean, uhq: Boolean) =
+            detectPreferenceBlockReason(device, dual, false, false, false, ldac, uhq, true)
+        assertEquals("no_device", reason(false, true, true, true))
+        assertEquals("dual_play", reason(true, true, true, true))
+        assertEquals("ldac_disabled", reason(true, false, true, true))
+        assertEquals("uhq_disabled", reason(true, false, false, true))
+        assertEquals("invalid_legacy_codec_type", reason(true, false, false, false))
         assertEquals("no_device", detectPreferenceBlockReason(false, true, false, false, false))
         assertEquals("dual_play", detectPreferenceBlockReason(true, true, false, false, false))
         assertEquals("no_codec_status", detectPreferenceBlockReason(true, false, false, false, false))

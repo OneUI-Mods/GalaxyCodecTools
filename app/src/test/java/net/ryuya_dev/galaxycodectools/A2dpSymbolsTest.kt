@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.lang.reflect.Executable
@@ -17,6 +18,8 @@ class A2dpSymbolsTest {
 
     private abstract class Service() : Source<List<String>> {
         constructor(enabled: Boolean) : this() { if (enabled) start() }
+        fun isCurrentPeerCodec(device: BluetoothDevice, type: Int, config: BluetoothCodecConfig?) = config != null
+        fun getSupportCodec(device: BluetoothDevice, type: Int) = type
         fun isPeerSupportedCodec(device: BluetoothDevice, type: Int) = type == device.hashCode()
         fun setCodecConfigPreference(device: BluetoothDevice, config: BluetoothCodecConfig) = Unit
         fun start() = true
@@ -96,6 +99,65 @@ class A2dpSymbolsTest {
         val missing = A2dpSymbols(javaClass.classLoader!!)
         assertEquals(null, missing.peerSupportedCodec())
         assertTrue(missing.peerSupportedCodecCallers().isEmpty())
+    }
+
+    private class CodecType {
+        companion object {
+            @JvmStatic fun createFromType(type: Int): CodecType? = null
+            @JvmStatic fun createFromId(id: Long): CodecType? = null
+        }
+    }
+
+    private class FrameworkConfig {
+        fun similarCodecFeedingParameters(other: BluetoothCodecConfig) = true
+        fun sameCodecSpecificParameters(other: BluetoothCodecConfig) = true
+        fun setCodecType(type: Int) = this
+    }
+
+    @Test fun resolvesOptionalFrameworkAndServiceMethods() {
+        val service = Service::class.java
+        val config = BluetoothCodecConfig::class.java
+        val device = BluetoothDevice::class.java
+        assertEquals(service.getDeclaredMethod("isCurrentPeerCodec", device, Integer.TYPE, config),
+            symbols.currentPeerCodec())
+        assertEquals(listOf(service.getDeclaredMethod("setCodecConfigPreference", device, config)),
+            symbols.currentPeerCodecCallers())
+        assertEquals(service.getDeclaredMethod("getSupportCodec", device, Integer.TYPE), symbols.supportCodec())
+        val factory = CodecType::class.java
+        val host = FrameworkConfig::class.java
+        val framework = A2dpSymbols(object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String): Class<*> = when (name) {
+                "android.bluetooth.BluetoothCodecType" -> factory
+                "android.bluetooth.BluetoothCodecConfig", "android.bluetooth.BluetoothCodecConfig\$Builder" -> host
+                else -> super.loadClass(name)
+            }
+        })
+        assertEquals(factory.getDeclaredMethod("createFromType", Integer.TYPE), framework.codecTypeCreateFromType())
+        assertEquals(factory.getDeclaredMethod("createFromId", java.lang.Long.TYPE), framework.codecTypeCreateFromId())
+        assertEquals(listOf(host.getDeclaredMethod("setCodecType", Integer.TYPE)), framework.codecTypeCallers())
+        assertEquals(host.getDeclaredMethod("sameCodecSpecificParameters", config), framework.sameCodecSpecificParameters())
+        assertEquals(host.getDeclaredMethod("similarCodecFeedingParameters", config), framework.similarCodecFeedingParameters())
+    }
+
+    @Test fun missingOptionalSymbolsDoNotAffectRequiredHooks() {
+        val missing = A2dpSymbols(object : ClassLoader(null) {
+            override fun loadClass(name: String): Class<*> = throw NoClassDefFoundError(name)
+        })
+        assertEquals(null, missing.currentPeerCodec())
+        assertTrue(missing.currentPeerCodecCallers().isEmpty())
+        assertEquals(null, missing.supportCodec())
+        assertEquals(null, missing.codecTypeCreateFromType())
+        assertEquals(null, missing.codecTypeCreateFromId())
+        assertTrue(missing.codecTypeCallers().isEmpty())
+        assertEquals(null, missing.sameCodecSpecificParameters())
+        assertEquals(null, missing.similarCodecFeedingParameters())
+        val required = setOf("codec.A2dpNativeInterface.init", "codec.A2dpCodecConfig.assignCodecConfigPriorities",
+            "codec.A2dpCodecConfig.assignOffloadCodecConfigPriorities")
+        val optional = setOf("codec.A2dpService.isCurrentPeerCodec", "codec.BluetoothCodecType.createFromType",
+            "codec.BluetoothCodecType.createFromId", "codec.BluetoothCodecConfig.sameCodecSpecificParameters")
+        assertTrue(hooksReady(required))
+        assertTrue(hooksReady(required + optional))
+        for (id in required) assertFalse(hooksReady(required - id + optional))
     }
 
     private class CodecConfig() {
