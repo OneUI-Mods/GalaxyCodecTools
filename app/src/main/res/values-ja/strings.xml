@@ -88,7 +88,9 @@
     <string name="offload_aac">AAC をオフロード対象に追加します。</string>
     <string name="offload_ldac">SM8850 実機で確認済み。純正 HAL は HIGH のみ、Companion の LDAC 修正後は HIGH / MID / LOW / ABR に対応します。純正 HAL が拒否した場合は HIGH で自動再試行します。音切れや無音が続く場合は OFF を推奨します。</string>
     <string name="low_latency_mode">低遅延モード（実験的）</string>
-    <string name="low_latency_hint">aptX Adaptive の 48 kHz 接続時は Low Latency（LL）を優先し、失敗時は自動で HQ に戻ります。Bluetooth スタックの低遅延パス（LOW_LATENCY）も許可します。音切れやノイズが増える場合はオフにしてください。</string>
+    <string name="low_latency_hint">Bluetooth の低遅延パスを許可し、aptX Adaptive は 48 kHz で LL、LHDC v5 は対応機器で 10 ms 周期を要求します。標準オフロードでは最大遅延 60 ms を試し、拒否時は元の値に戻します。音切れやノイズが増える場合はオフにしてください。</string>
+    <string name="ultra_low_latency_mode">aptX Adaptive ULL を試す（超低遅延・実験的）</string>
+    <string name="ultra_low_latency_hint">48 kHz で ULL を優先します。失敗すると LL、さらに失敗すると HQ に戻ります。</string>
     <string name="low_latency_saved">低遅延モードの設定を保存しました。aptX Adaptive のモードは次の再生開始・再構成時に反映されます。</string>
     <string name="low_latency_preset">低遅延優先（aptX Adaptive ＞ LHDC v5 ＞ aptX ＞ SBC）</string>
     <string name="preset">優先度プリセット</string>

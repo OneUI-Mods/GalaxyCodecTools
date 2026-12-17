@@ -16,6 +16,7 @@ object NativeBindings {
 
     @JvmStatic external fun configureAptxAdaptive(enableAptxAdaptive: Boolean)
 
+    @JvmStatic external fun configureUltraLowLatency(enabled: Boolean)
     @JvmStatic external fun configureLowLatency(enabled: Boolean)
 
     @JvmStatic external fun resetAptxAdaptiveNegotiation(reason: String)

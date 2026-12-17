@@ -105,6 +105,13 @@ class DiagnosticReportBuilderTest {
             hints("$base;aptx_ad_hal_proc=verified"))
     }
 
+    @Test fun ultraLatencyHintTracksTheLastFallback() {
+        fun hints(ll: Int) = DiagnosticReportBuilder.diagnosisHints(CodecSettings(),
+            Snapshot(pid = 1, nativeStatus = "aptx_ad_ull_fb=1;aptx_ad_ll_fb=$ll"))
+        assertTrue("adaptive_ull_fallback_to_ll" in hints(0))
+        assertFalse("adaptive_ull_fallback_to_ll" in hints(1))
+    }
+
     @Test fun lowLatencyFallbackAppearsInExportAndHints() {
         val settings = CodecSettings(lowLatencyMode = true)
         val snapshot = Snapshot(pid = 1, nativeStatus = "aptx_ad_ll_fb=1")
@@ -124,10 +131,12 @@ class DiagnosticReportBuilderTest {
                 "rva_btm_vsc=0x9ea488;qti_offload_start_hits=1;qti_offload_start_fail=0;" +
                 "qti_offload_stop_hits=1;qti_offload_last_status=0x0;" +
                 "aptx_ad_ll_req=1;aptx_ad_ll_active=0;aptx_ad_ll_fb=1;aptx_ad_ll_fb_hits=1;qti_mode_last_status=0xc;" +
+                "aptx_ad_ull_fb=1;std_offload_ll_hits=1;std_offload_ll_fb=1;std_offload_ll_fb_hits=1;" +
                 "hal_upd_cfg_atag=1;hal_start_ses_ctype=8;hal_start_ses_hz=48000;ldac_hal_fb_hits=1",
             nativeEvents = "2 1ms AD_CFG\n3 2ms HAL_START_SES rc=-1\n4 3ms OFFLOAD_RSP op=0001" +
                 "\n5 4ms QTI_START rate=1 mtu=1012\n6 5ms QTI_START_RSP st=00\n7 6ms QTI_STOP_RSP st=00\n8 7ms LDAC_HAL_FB q=3->0" +
-                "\n9 8ms QTI_MODE_RSP st=0c\n10 9ms AD_LL_FB reason=vsc_mode st=0c")
+                "\n9 8ms QTI_MODE_RSP st=0c\n10 9ms AD_LL_FB reason=vsc_mode st=0c" +
+                "\n11 10ms AD_ULL_FB reason=vsc_mode st=0c\n12 11ms STD_LL_OK max_lat=60\n13 12ms STD_LL_FB st=12")
         val report = DiagnosticReportBuilder.build("0.3.14", 26, emptyMap(), CodecSettings(), playback,
             emptyList(), time, Locale.JAPAN)
         assertTrue(report.lines().contains("rva_btm_vsc=0x9ea488"))

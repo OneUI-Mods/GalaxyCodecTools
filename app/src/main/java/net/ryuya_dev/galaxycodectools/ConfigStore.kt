@@ -13,7 +13,7 @@ internal fun String.persistentStatus() = substringBefore(";rva_offload_rsp=")
 
 private val playbackEvents = setOf("OFFLOAD_REQ", "OFFLOAD_RSP", "A2DP_STARTED", "HAL_START_REQ",
     "HAL_UPD_CFG", "HAL_START_SES", "LDAC_HAL_FB", "QTI_START", "QTI_START_RSP", "QTI_STOP_RSP",
-    "QTI_MODE_RSP", "AD_LL_FB")
+    "QTI_MODE_RSP", "AD_LL_FB", "AD_ULL_FB", "STD_LL_OK", "STD_LL_FB")
 
 internal fun String.persistentEvents() = lineSequence().filterNot {
     it.substringAfter("ms ", "").substringBefore(' ') in playbackEvents
@@ -94,6 +94,7 @@ internal fun settingsFrom(data: Bundle) = readCodecSettings(data::getBoolean, da
 internal fun readCodecSettings(
     getBoolean: (String, Boolean) -> Boolean, presetName: String?, getInt: (String, Int) -> Int,
 ) = CodecSettings(
+    ultraLowLatencyMode = getBoolean("ultraLowLatencyMode", false),
     lowLatencyMode = getBoolean("lowLatencyMode", false),
     masterEnabled = getBoolean("masterEnabled", true),
     unlockAptxAdaptive = getBoolean("unlockAptxAdaptive", false),
@@ -116,6 +117,7 @@ internal fun readCodecSettings(
 internal fun CodecSettings.writeSettings(
     putBoolean: (String, Boolean) -> Unit, putString: (String, String) -> Unit, putInt: (String, Int) -> Unit,
 ) {
+    putBoolean("ultraLowLatencyMode", ultraLowLatencyMode)
     putBoolean("lowLatencyMode", lowLatencyMode)
     putBoolean("masterEnabled", masterEnabled)
     putBoolean("unlockAptxHd", unlockAptxHd)

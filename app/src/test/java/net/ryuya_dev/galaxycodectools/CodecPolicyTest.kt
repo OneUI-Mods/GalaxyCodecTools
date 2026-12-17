@@ -7,6 +7,28 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CodecPolicyTest {
+    @Test fun lhdcLatencyPreservesUnrelatedBitsAndLimitsAttempts() {
+        val original = 0x12345678AA123456L
+        val on = CodecPolicy.lhdcV5LowLatencySpecific2(original, true)
+        assertEquals(0x123456785C123457L, on)
+        assertFalse(CodecPolicy.hasLhdcV5LlTag(original))
+        assertTrue(CodecPolicy.hasLhdcV5LlTag(on))
+        val off = CodecPolicy.lhdcV5LowLatencySpecific2(on, false)
+        assertEquals(on - 1, off)
+        assertTrue(CodecPolicy.hasLhdcV5LlTag(off))
+        val attempts = LhdcLatencyAttempts<Int>()
+        assertNull(attempts.request(1, on, true))
+        assertEquals(on, attempts.request(1, original, true))
+        assertNull(attempts.request(1, original, true))
+        assertEquals(on, attempts.request(2, original, true))
+        assertEquals(off, attempts.request(1, on, false))
+        attempts.reset(2)
+        assertEquals(on, attempts.request(2, original, true))
+        assertNull(attempts.request(1, on, false))
+        attempts.reset()
+        assertEquals(off, attempts.request(1, on, false))
+    }
+
     private val policy = CodecPolicy
     private val defaults = CodecSettings()
     private val all = defaults.copy(unlockOpus = true, offloadAac = true, offloadLdac = true)

@@ -518,7 +518,7 @@ void checkLowLatency(uint8_t *obj) {
   const auto set = reinterpret_cast<uint8_t (*)(void *, const uint8_t *, bool, uint8_t *)>(table[5]);
   const Ttp peer{11, 12, 13, 14, 15, 16};
   const auto info = buildAptxAdaptiveOta({0xf0, 8, peer});
-  auto check = [&](int flag, bool ll) {
+  auto check = [&](int flag, bool ll, bool ull = false) {
     AdaptiveInfo result{};
     obj[verified.userOff + 8] = flag;
     assert(!set(obj, info.data(), true, result.data()));
@@ -528,13 +528,14 @@ void checkLowLatency(uint8_t *obj) {
     assert(buildAptxAdaptiveHalConfig(config.data(), hal.data(), allocate));
     assert(shouldUseAptxAdaptiveLowLatency(load<int>(hal.data() + 0x18)) == ll);
     assert(adaptiveDiagSnapshot().llActive == ll);
-    assert(load<int>(hal.data() + 0x24) == (ll ? 0x2000 : 0x1000));
-    assert(load<Ttp>(hal.data() + 0x28) == (ll ? Ttp{20, 40, 20, 50, 20, 50} : Ttp{20, 50, 20, 50, 20, 50}));
+    assert(adaptiveDiagSnapshot().ullActive == ull);
+    assert(load<int>(hal.data() + 0x24) == (ull ? 0x4000 : ll ? 0x2000 : 0x1000));
+    assert(load<Ttp>(hal.data() + 0x28) == (ull ? Ttp{10, 20, 20, 50, 20, 50} : ll ? Ttp{10, 25, 20, 50, 20, 50} : Ttp{20, 50, 20, 50, 20, 50}));
     for (size_t i = 0; i < peer.size(); ++i) assert(hal[0x2e + i] == (peer[i] ^ 0x80));
     ::operator delete(load<uint8_t *>(hal.data() + 0x40));
     uint8_t cmd[57]{1}, out[66]{};
     assert(buildQtiAptxAdaptiveOffloadStart(cmd, sizeof(cmd), out, sizeof(out), true) == sizeof(out));
-    assert(out[9] == flag && out[20] == (ll ? 80 : 150));
+    assert(out[9] == flag && out[20] == (ull ? 40 : ll ? 50 : 150));
   };
   check(2, false);
   setAptxAdaptiveLowLatency(true);
@@ -559,6 +560,21 @@ void checkLowLatency(uint8_t *obj) {
   resetAptxAdaptiveNegotiation();
   check(2, true);
   assert(adaptiveDiagSnapshot().llFallbackHits == hits + 2);
+  setAptxAdaptiveUltraLowLatency(true);
+  check(2, true, true);
+  check(8, false);
+  check(1, false);
+  check(2, true, true);
+  const auto previous = adaptiveDiagSnapshot();
+  assert(triggerAptxAdaptiveLlFallback("hal_start", 1, previous.llEpoch));
+  assert(adaptiveDiagSnapshot().ullFallbackHits == previous.ullFallbackHits + 1);
+  assert(!triggerAptxAdaptiveLlFallback("vsc_start", 1, previous.llEpoch));
+  check(2, true);
+  assert(triggerAptxAdaptiveLlFallback("vsc_start", 1, adaptiveDiagSnapshot().llEpoch));
+  check(2, false);
+  resetAptxAdaptiveNegotiation();
+  check(2, true, true);
+  setAptxAdaptiveUltraLowLatency(false);
   setAptxAdaptiveLowLatency(false);
 }
 

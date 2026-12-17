@@ -88,7 +88,9 @@
     <string name="offload_aac">Add AAC to the offload list.</string>
     <string name="offload_ldac">Tested on SM8850. The stock HAL accepts only HIGH. The Companion LDAC patch enables HIGH / MID / LOW / ABR. Without it, Bluetooth retries with HIGH if the HAL rejects the selection. Turn this off if audio skips or goes silent.</string>
     <string name="low_latency_mode">Low latency mode (experimental)</string>
-    <string name="low_latency_hint">At 48 kHz, aptX Adaptive prefers Low Latency (LL) and automatically falls back to HQ on failure. This also allows the Bluetooth stack to use the LOW_LATENCY path. Turn this off if you hear more dropouts or noise.</string>
+    <string name="low_latency_hint">Allows the Bluetooth low latency path and requests LL for aptX Adaptive at 48 kHz and a 10 ms interval for supported LHDC v5 devices. Standard offload tries a maximum latency of 60 ms and restores the original value if rejected. Turn this off if dropouts or noise increase.</string>
+    <string name="ultra_low_latency_mode">Try aptX Adaptive ULL (ultra low latency, experimental)</string>
+    <string name="ultra_low_latency_hint">Prefers ULL at 48 kHz. Falls back to LL on failure, then to HQ if LL also fails.</string>
     <string name="low_latency_saved">Low latency setting saved. The aptX Adaptive mode applies the next time playback starts or the codec is reconfigured.</string>
     <string name="low_latency_preset">Prefer low latency (aptX Adaptive > LHDC v5 > aptX > SBC)</string>
     <string name="preset">Codec priority</string>

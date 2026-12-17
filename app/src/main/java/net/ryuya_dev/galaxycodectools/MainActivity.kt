@@ -249,8 +249,12 @@ class MainActivity : AppCompatActivity() {
             save(settings.copy(masterEnabled = it))
         }
         val latency = card()
-        latency.toggle(getString(R.string.low_latency_mode), R.string.low_latency_hint, settings.lowLatencyMode) {
+        val lowLatency = latency.toggle(getString(R.string.low_latency_mode), R.string.low_latency_hint, settings.lowLatencyMode) {
             save(settings.copy(lowLatencyMode = it))
+        }
+        val ultraLowLatency = latency.toggle(getString(R.string.ultra_low_latency_mode),
+            R.string.ultra_low_latency_hint, settings.ultraLowLatencyMode) {
+            save(settings.copy(ultraLowLatencyMode = it))
         }
         val sink = card(R.string.sink_title)
         val sinkMode = sink.toggle(getString(R.string.sink_mode), R.string.sink_mode_hint, settings.a2dpSinkMode) {
@@ -375,6 +379,7 @@ class MainActivity : AppCompatActivity() {
             }
             // 一括設定の後で、主スイッチに依存しない追加モジュールの操作可否を反映する。
             updateCompanion(props, supported)
+            ultraLowLatency.isEnabled = supported && master.isChecked && lowLatency.isChecked
             val sinkEnabled = supported && master.isChecked && sinkMode.isChecked
             sinkAac.isEnabled = sinkEnabled
             sinkOpus.isEnabled = sinkEnabled
@@ -446,7 +451,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun save(next: CodecSettings, showMessage: Boolean = true) {
         if (next == settings) return
-        val latencyChanged = settings.lowLatencyMode != next.lowLatencyMode
+        val latencyChanged = settings.lowLatencyMode != next.lowLatencyMode ||
+            settings.ultraLowLatencyMode != next.ultraLowLatencyMode
         val sinkChanged = settings.a2dpSinkMode != next.a2dpSinkMode ||
             settings.sinkCodecs != next.sinkCodecs
         val previous = DiagnosticReportBuilder.settingsFields(settings)

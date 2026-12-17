@@ -62,6 +62,7 @@ void resetNegotiationLocked(const char *reason, bool keepSelection = false) {
   diag.compatLevel = 0;
   ++diag.llEpoch;
   diag.llFallback = diag.llActive = false;
+  diag.ullFallback = diag.ullActive = false;
   if (!keepSelection) {
     diag.negotiatedFeatures = 0;
     diag.negotiatedRateHz = 0;
@@ -339,14 +340,24 @@ void setAptxAdaptiveLowLatency(bool enabled) {
   std::lock_guard lock(diagMutex);
   if (enabled == diag.llRequested) return;
   ++diag.llEpoch;
+  ++diag.standardEpoch;
+  diag.ullFallback = diag.ullActive = false;
   if (enabled) diag.llFallback = false;
   else diag.llActive = false;
   diag.llRequested = enabled;
 }
 
+void setAptxAdaptiveUltraLowLatency(bool enabled) {
+  std::lock_guard lock(diagMutex);
+  if (enabled == diag.ullRequested) return;
+  ++diag.llEpoch;
+  diag.ullRequested = enabled;
+  diag.ullFallback = diag.ullActive = false;
+}
+
 bool shouldUseAptxAdaptiveLowLatency(int rateHz, uint64_t *epoch) {
   std::lock_guard lock(diagMutex);
-  const bool ll = diag.useLl(rateHz);
+  const bool ll = diag.latencyTier(rateHz) != AdaptiveLatencyTier::Hq;
   if (epoch) *epoch = ll ? diag.llEpoch : 0;
   return ll;
 }
@@ -355,6 +366,14 @@ bool shouldUseAptxAdaptiveLowLatency(int rateHz, uint64_t *epoch) {
 bool triggerAptxAdaptiveLlFallback(const char *reason, uint8_t status, uint64_t epoch) {
   std::lock_guard lock(diagMutex);
   if ((epoch && epoch != diag.llEpoch) || !diag.llRequested) return false;
+  if (diag.latencyTier(48000) == AdaptiveLatencyTier::Ull) {
+    diag.ullFallback = true;
+    diag.ullActive = diag.llActive = false;
+    ++diag.ullFallbackHits;
+    ++diag.llEpoch;
+    recordEvent("AD_ULL_FB", "reason=%s st=%02x", reason, unsigned(status));
+    return true;
+  }
   if (diag.llFallback) return true;
   diag.llFallback = true;
   diag.llActive = false;
@@ -365,11 +384,16 @@ bool triggerAptxAdaptiveLlFallback(const char *reason, uint8_t status, uint64_t 
 
 void noteAptxAdaptiveLlMode(uint64_t epoch) {
   std::lock_guard lock(diagMutex);
-  if (epoch == diag.llEpoch) diag.llActive = diag.useLl(48000);
+  if (epoch != diag.llEpoch) return;
+  const auto tier = diag.latencyTier(48000);
+  diag.llActive = tier != AdaptiveLatencyTier::Hq;
+  diag.ullActive = tier == AdaptiveLatencyTier::Ull;
 }
 
 void resetAptxAdaptiveNegotiation(const char *reason) {
   std::lock_guard lock(diagMutex);
+  // Adaptive だけの無効化は標準オフロードの接続状態に影響させない。
+  if (!reason || std::strcmp(reason, "disabled") != 0) ++diag.standardEpoch;
   resetNegotiationLocked(reason);
 }
 
@@ -381,7 +405,8 @@ uint8_t noteAptxAdaptiveAvdtResult(bool rejected, uint8_t errCode, uint8_t errPa
   if (rejected) lastRejectMs = nowMs ? nowMs : monotonicNowMs();
   if (rejected && diag.compatLevel < 2) {
     ++diag.compatLevel;
-    diag.llActive = false;
+    ++diag.llEpoch;
+    diag.ullActive = diag.llActive = false;
     recordEvent("AD_COMPAT", "level=%u rej=%02x/%02x", unsigned(diag.compatLevel),
                 unsigned(errCode), unsigned(errParam));
   } else if (!rejected && diag.compatLevel > 0) {
@@ -497,8 +522,9 @@ size_t buildQtiAptxAdaptiveOffloadStart(const uint8_t *stdCmd, size_t stdLen, ui
   std::memcpy(cmd + 11, stdCmd + 19, 4);
   write(cmd, 15, static_cast<uint16_t>(mtu + 12));
   cmd[17] = 1;
-  const bool useLl = rate == 0x10 && diag.useLl(48000);
-  cmd[20] = useLl ? 80 : 150;
+  const auto tier = diag.latencyTier(rate == 0x10 ? 48000 : 0);
+  const bool useLl = tier != AdaptiveLatencyTier::Hq;
+  cmd[20] = tier == AdaptiveLatencyTier::Ull ? 40 : useLl ? 50 : 150;
   if (llEpoch) *llEpoch = useLl ? diag.llEpoch : 0;
   std::copy(wire.begin(), wire.end(), cmd + 22);
   std::memcpy(outCmd, cmd, sizeof(cmd));
@@ -640,10 +666,13 @@ bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAll
   write(hal, 0x1c, channelMode);
   hal[0x20] = adaptivePcmBits;
   std::lock_guard lock(diagMutex);
-  const bool useLl = diag.useLl(rate.hz);
-  const auto mode = useLl ? 0x2000u : 0x1000u;
+  const auto tier = diag.latencyTier(rate.hz);
+  const bool useLl = tier != AdaptiveLatencyTier::Hq;
+  const bool ull = tier == AdaptiveLatencyTier::Ull;
+  const auto mode = ull ? 0x4000u : useLl ? 0x2000u : 0x1000u;
   write(hal, 0x24, mode);
-  write(hal, 0x28, useLl ? Ttp{20, 40, 20, 50, 20, 50} : Ttp{20, 50, 20, 50, 20, 50});
+  write(hal, 0x28, ull ? Ttp{10, 20, 20, 50, 20, 50} :
+        useLl ? Ttp{10, 25, 20, 50, 20, 50} : Ttp{20, 50, 20, 50, 20, 50});
   // オフロード側が最上位ビットを反転して復元するのは TTP だけ。
   const auto packed = negotiatedTtp.load();
   Ttp ttp{};
@@ -655,6 +684,7 @@ bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAll
   write(hal, 0x50, data + sinkCaps.size());
   write(hal, 0x58, 4);
   diag.llActive = useLl;
+  diag.ullActive = ull;
   diag.halChannelMode = channelMode;
   diag.halFeatures = halFeatures;
   diag.halCapExtVer = sinkCaps[0];

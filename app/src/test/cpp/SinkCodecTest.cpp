@@ -887,8 +887,13 @@ void checkAdaptiveHooks() {
   assert(!adaptiveExamined && !aptxAdReady);
   configureLdac(false);
   configureLdac(true);
+  // Adaptive が無効でも標準オフロードの入口を単独で登録し、後で再利用する。
+  originalVsc = nullptr;
+  Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureLowLatency(nullptr, nullptr, true);
+  assert(!count && optionalCalls == 2 && originalVsc.load() && !adaptiveExamined);
+  Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureLowLatency(nullptr, nullptr, false);
   Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxAdaptive(nullptr, nullptr, true);
-  assert(count == 17 && optionalCalls == 1 && aptxAdReady);
+  assert(count == 17 && optionalCalls == 2 && aptxAdReady);
   configureLdac(false);
   checkAdaptiveDelegation(info);
   originalIndex = [](Info) { return 77; };
@@ -980,7 +985,13 @@ void checkQtiCommands() {
     opcode = op;
     subop = buf[0];
     completion = cb;
-    if (op != 0xfc0a) return;
+    if (op != 0xfc0a) {
+      if (len == 57) {
+        buffer = buf[5];
+        assert(!buf[6] && !std::memcmp(buf, start, 5) && !std::memcmp(buf + 7, start + 7, 50));
+      }
+      return;
+    }
     if (subop == 10) {
       assert(len == 66 && buf[1] == 10 && buf[9] == 2 && buf[22] == 42 && cb);
       buffer = buf[20];
@@ -988,7 +999,7 @@ void checkQtiCommands() {
       const uint8_t prefix[]{0x13, 1, 5, 2, 0};
       assert(len == 6 && !std::memcmp(buf, prefix, sizeof(prefix)));
       modeByte = buf[5];
-      assert((modeByte == 0x10 && !cb) || (modeByte == 0x20 && cb == qtiModeResponseCb));
+      assert((modeByte == 0x10 && !cb) || ((modeByte == 0x20 || modeByte == 0x40) && cb == qtiModeResponseCb));
     } else {
       assert(len == 2 && subop == 5 && !buf[1] && cb);
     }
@@ -1084,8 +1095,63 @@ void checkQtiCommands() {
     Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureLowLatency(nullptr, nullptr, on);
   };
   enable(true);
+  start[5] = 7;
+  native();
+  assert(completion == reply && buffer == 7);
+  start[5] = 0;
+  native();
+  assert(buffer == 60 && !start[5] && nativeStartPending);
+  finish(0);
+  assert(stdOffloadLlHits == 1 && !nativeStartPending);
+  const auto priorReplies = replies;
+  native();
+  finish(12);
+  assert(!buffer && replies == priorReplies && nativeStartPending && !nativeStartPatchedLatency);
+  halt();
+  assert(qtiStopQueued);
+  finish(0);
+  assert(replies == priorReplies + 1 && subop == 2 && opcode == standardOpcode);
+  finish(0);
+  assert(!qtiStopPending && replies == priorReplies + 2);
+  native();
+  assert(!buffer && completion == reply);
+  readStatus();
+  assert(status.find("std_offload_ll_hits=1;std_offload_ll_fb=1;std_offload_ll_fb_hits=1;") != status.npos);
+  enable(false);
+  enable(true);
+  native();
+  assert(buffer == 60);
+  finish(12);
+  finish(12);
+  assert(!nativeStartPending && replyStatus == 12);
+  setAptxAdaptiveUltraLowLatency(true);
   begin();
-  assert(buffer == 80);
+  assert(buffer == 40);
+  finish(0);
+  assert(modeByte == 0x40);
+  finish(0);
+  assert(adaptiveDiagSnapshot().ullActive);
+  begin();
+  finish(0);
+  setAptxAdaptiveUltraLowLatency(false);
+  setAptxAdaptiveUltraLowLatency(true);
+  before = calls;
+  finish(12);
+  assert(calls == before && !adaptiveDiagSnapshot().ullFallback);
+  begin();
+  finish(0);
+  assert(modeByte == 0x40);
+  finish(12);
+  assert(modeByte == 0x20 && adaptiveDiagSnapshot().ullFallback);
+  finish(12);
+  assert(modeByte == 0x10 && adaptiveDiagSnapshot().llFallback && !completion);
+  halt();
+  finish(0);
+  setAptxAdaptiveUltraLowLatency(false);
+  enable(false);
+  enable(true);
+  begin();
+  assert(buffer == 50);
   finish(0);
   assert(modeByte == 0x20);
   before = calls;
@@ -1123,7 +1189,7 @@ void checkQtiCommands() {
   enable(false);
   enable(true);
   begin();
-  assert(buffer == 80);
+  assert(buffer == 50);
   finish(0x12);
   assert(adaptiveDiagSnapshot().llFallback && !qtiOwned);
   assert(std::strstr(nativeEvents.read().data(), "AD_LL_FB reason=vsc_start st=12"));
@@ -1149,6 +1215,29 @@ void checkQtiCommands() {
   resetAptxAdaptiveNegotiation("disconnected");
   finish(0x12);
   assert(!adaptiveDiagSnapshot().llFallback && !qtiOwned);
+  native();
+  assert(buffer == 60);
+  finish(12);
+  finish(0);
+  native();
+  assert(!buffer && completion == reply);
+  resetAptxAdaptiveNegotiation("bt_off");
+  native();
+  assert(buffer == 60);
+  halt();
+  finish(12);
+  assert(subop == 2 && !nativeStartPending && replyStatus == 12);
+  finish(0);
+  native();
+  assert(buffer == 60);
+  enable(false);
+  enable(true);
+  finish(12);
+  assert(!buffer && nativeStartPending);
+  finish(0);
+  native();
+  assert(buffer == 60);
+  finish(0);
   enable(false);
 }
 }

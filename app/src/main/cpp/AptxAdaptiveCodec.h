@@ -16,6 +16,8 @@ struct AdaptiveFailure {
   uint8_t losc{}, rates{}, modes{};
 };
 
+enum class AdaptiveLatencyTier : uint8_t { Hq = 0, Ll = 1, Ull = 2 };
+
 struct AdaptiveDiagSnapshot {
   AdaptiveFailure peerFailure{}, configFailure{};
   uint64_t bldFail{}, halCfgFail{};
@@ -25,6 +27,8 @@ struct AdaptiveDiagSnapshot {
   uint8_t halCapExtVer{};
   bool peerHasExt{}, peerR22Cap{};
   uint8_t compatLevel{};
+  bool ullRequested{}, ullFallback{}, ullActive{};
+  uint64_t ullFallbackHits{}, standardEpoch{1};
   bool llRequested{}, llFallback{}, llActive{};
   uint64_t llFallbackHits{}, llEpoch{1};
 
@@ -37,12 +41,14 @@ struct AdaptiveDiagSnapshot {
   size_t peerRawLen{}, txRawLen{};
   AdaptiveWireInfo peerRawBytes{}, txRawBytes{};
 
-  bool useLl(int rateHz) const {
-    return llRequested && !llFallback && compatLevel == 0 && rateHz == 48000;
+  AdaptiveLatencyTier latencyTier(int rateHz) const {
+    if (!llRequested || llFallback || compatLevel || rateHz != 48000) return AdaptiveLatencyTier::Hq;
+    return ullRequested && !ullFallback ? AdaptiveLatencyTier::Ull : AdaptiveLatencyTier::Ll;
   }
 };
 
 AdaptiveDiagSnapshot adaptiveDiagSnapshot();
+void setAptxAdaptiveUltraLowLatency(bool enabled);
 void setAptxAdaptiveLowLatency(bool enabled);
 bool shouldUseAptxAdaptiveLowLatency(int rateHz, uint64_t *epoch = nullptr);
 bool triggerAptxAdaptiveLlFallback(const char *reason, uint8_t status, uint64_t epoch = 0);

@@ -17,15 +17,40 @@ internal data class CodecSettings(
     val unlockSinkOpus: Boolean = false,
     val unlockSinkAac: Boolean = true,
     val lowLatencyMode: Boolean = false,
+    val ultraLowLatencyMode: Boolean = false,
     // ネイティブの探索結果。ユーザー設定としては保存しない。
     val lhdcv5Supported: Boolean = true,
 ) {
     val sscIndex get() = if (lhdcv5Supported) 8 else 7
     val lowLatencyEnabled get() = masterEnabled && lowLatencyMode
+    val ultraLowLatencyEnabled get() = lowLatencyEnabled && ultraLowLatencyMode
     val sinkEnabled get() = masterEnabled && a2dpSinkMode
 }
 
+internal class LhdcLatencyAttempts<D : Any> {
+    private val targets = mutableMapOf<D, Boolean>()
+
+    @Synchronized fun reset(device: D? = null) {
+        if (device == null) targets.clear() else targets.remove(device)
+    }
+
+    @Synchronized fun request(device: D, current: Long, enable: Boolean): Long? {
+        if ((current and 1L != 0L) == enable || targets[device] == enable) return null
+        // 非対応の相手から同じ構成が返っても、同じ目標を繰り返し要求しない。
+        targets[device] = enable
+        return CodecPolicy.lhdcV5LowLatencySpecific2(current, enable)
+    }
+}
+
 internal object CodecPolicy {
+    const val LHDCV5_LL_TAG = 0x5C000000L
+    const val LHDCV5_LL_MASK = 0xFF000001L
+
+    fun lhdcV5LowLatencySpecific2(current: Long, enable: Boolean): Long =
+        (current and LHDCV5_LL_MASK.inv()) or LHDCV5_LL_TAG or if (enable) 1L else 0L
+
+    fun hasLhdcV5LlTag(specific2: Long) = (specific2 and 0xFF000000L) == LHDCV5_LL_TAG
+
     // 実機の配列では番号 5 が省略されることがある。SSC UHQ の末尾は予約枠。
     val order = listOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
     val stock = order.zip(listOf(1001, 2001, 3001, -1, 5001, -1, -1, 5002, 8001, 0)).toMap()

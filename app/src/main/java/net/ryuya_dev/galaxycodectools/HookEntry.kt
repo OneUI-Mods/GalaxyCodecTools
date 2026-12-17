@@ -104,6 +104,9 @@ internal class NativeBridge(val loader: ClassLoader) {
     private val configureAdaptive = runCatching {
         bindings.getMethod("configureAptxAdaptive", Boolean::class.javaPrimitiveType)
     }.getOrNull()
+    private val configureUltraLowLatency = runCatching {
+        bindings.getMethod("configureUltraLowLatency", Boolean::class.javaPrimitiveType)
+    }.getOrNull()
     private val configureLowLatency = runCatching {
         bindings.getMethod("configureLowLatency", Boolean::class.javaPrimitiveType)
     }.getOrNull()
@@ -138,6 +141,8 @@ internal class NativeBridge(val loader: ClassLoader) {
             .onFailure { hookWarning("configureAptxAdaptive", it) }
         runCatching { configureLowLatency?.invoke(null, s.lowLatencyEnabled) }
             .onFailure { hookWarning("configureLowLatency", it) }
+        runCatching { configureUltraLowLatency?.invoke(null, s.ultraLowLatencyEnabled) }
+            .onFailure { hookWarning("configureUltraLowLatency", it) }
         configureSink.invoke(null, CodecPolicy.shouldUnlockSinkOpus(s), CodecPolicy.shouldUnlockSinkAac(s))
     }
     fun status() = runCatching { status.invoke(null) as String }.getOrDefault("state=jni_error")

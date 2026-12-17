@@ -86,7 +86,8 @@ ADSP への入力は全レートで **24 ビット PCM 固定**です。ADSP は
 - **aptX Lossless（真のロスレス伝送、`STATE_ENCLEVEL_5_LOSSLESS`、最大約 1.2 Mbps）は非対応です。** R2.2 HAL が有効なら、対応イヤホンで開発者向けオプションから **44.1 kHz** を選んで再生できます。aptX Adaptive（R2.2/R3）は通常の BR/EDR 上で高ビットレートの非可逆伝送を行い、ロスレス段階には到達しません。「診断」の 44.1 kHz カウンターは、この周波数で HAL を設定した回数だけを示します。
 - **QHS（Qualcomm High Speed Link）は非対応です。** 検証した Galaxy の Bluetooth コントローラ（WCN7881）では、署名済みファームウェアと SoftSKU ライセンスによる制限で `QCM_HCI` / `QLE_HCI` が無効です。ホストからの HCI VSC（`0xFC51`）送信や未署名の NVM の変更でも有効化できません。
 - **aptX Adaptive のその他の制限**
-  - 通常は HQ 固定で、ABR（適応ビットレート）に対応します。設定の「低遅延モード（実験的）」（既定はオフ）をオンにすると、Bluetooth スタックの `LOW_LATENCY` パスを許可し、48 kHz で LL（Low Latency）を優先します。44.1 / 96 kHz と互換モードでは HQ を使います。モード変更が拒否されると直ちに HQ を再要求し、開始に失敗した場合は次の再試行・再構成から自動で HQ に戻ります。音切れやノイズが増える場合はオフにしてください。
+  - 通常は HQ 固定で、ABR（適応ビットレート）に対応します。「低遅延モード（実験的）」（既定はオフ）では Bluetooth の `LOW_LATENCY` パスを許可し、48 kHz で LL（受信バッファ 10～50 ms）を優先します。「aptX Adaptive ULL を試す（超低遅延・実験的）」（既定はオフ）もオンにすると ULL（10～40 ms）を優先します。44.1 / 96 kHz と互換モードでは HQ を使います。モード拒否時は ULL → LL → HQ の順に切り替え、開始失敗時は次の再試行・再構成から一段戻します。
+  - 低遅延モードでは、対応する LHDC v5 機器に 20 ms から 10 ms へのエンコーダ周期の変更を要求します。標準 A2DP オフロードでは最大遅延が 0 の場合に 60 ms を試し、拒否時は 0 で一度だけ再送します。これらは設定値で、実際の再生遅延は機器によって異なります。音切れやノイズが増える場合はオフにしてください。
   - TWS+（旧 Qualcomm TrueWireless Stereo Plus、左右独立の 2 リンク）とモノラル専用機器は非対応です。単一リンクの Joint Stereo / TWS Stereo / Stereo / Dual Mono のみ対応します。
   - SW エンコード、A2DP Sink（受信側）での aptX Adaptive、aptX Voice（通話時の SWB）は非対応です。
 
