@@ -840,6 +840,10 @@ class MainActivity : AppCompatActivity() {
                 appendLine("Opus priority  ${data["priority_hits"] ?: "—"}   HAL  ${data["hal_hits"] ?: "—"}")
                 fun counter(key: String) = data[key]?.ifBlank { "—" } ?: "—"
                 appendLine("aptX AD compat  ${counter("aptx_ad_compat_level")}   R2.2 peer  ${counter("aptx_ad_r22_peer_cap")}")
+                if ("rva_btm_vsc" in data) {
+                    appendLine("BTM VSC  ${counter("rva_btm_vsc")}   QTI START / STOP  " +
+                        "${counter("qti_offload_start_hits")} / ${counter("qti_offload_stop_hits")}")
+                }
                 appendLine("AVDTP reject / AD / response  ${counter("avdt_rej_hits")} / " +
                     "${counter("aptx_ad_avdt_rej_hits")} / ${counter("avdt_rsp_hits")}")
                 append("AD failures peer / config / HAL  ${counter("aptx_ad_setpeer_fail")} / " +

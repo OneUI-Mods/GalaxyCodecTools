@@ -144,7 +144,7 @@ std::atomic<int> coreFailRc{}, adFailRc{};
 constexpr uint64_t unknownCodec = UINT64_MAX;
 std::atomic<uint64_t> lastTxCodec{unknownCodec};
 thread_local uint64_t processingCodec = unknownCodec;
-thread_local bool g_inOffloadStart{};
+thread_local bool g_inOffloadStart{}, g_adaptiveOffloadMatched{};
 
 bool adaptiveEnabled() { return enabled() && unlockAptxAdaptive && aptxAdReady; }
 bool adaptiveInfo(Info info) { return adaptiveEnabled() && isAptxAdaptiveCodecInfo(info); }
@@ -381,17 +381,173 @@ int halClientStartSessionHook(void *self) {
   return rc;
 }
 
+struct VscComplete {
+  uint16_t opcode, paramLen;
+  uint8_t *paramBuf;
+};
+using VscCb = void (*)(VscComplete *);
+using VendorCommand = void (*)(uint16_t, uint8_t, uint8_t *, VscCb);
+std::atomic<VendorCommand> originalVsc{};
+constexpr uint16_t standardOpcode = 0xfd5d, qtiOpcode = 0xfc0a;
+std::atomic<uint64_t> qtiStartHits{}, qtiStartFail{}, qtiStopHits{};
+std::atomic<unsigned> qtiLastStatus{};
+
+// 応答は別スレッドや送信中の再入でも届く。状態の更新だけをロック内で行う。
+std::mutex qtiMutex;
+bool qtiOwned{}, qtiStartPending{}, qtiStopPending{}, qtiStopQueued{}, qtiPriorOwned{}, nativeStartPending{};
+VscCb startCb{}, stopCb{};
+
+uint8_t vscStatus(const VscComplete *p) {
+  return p && p->paramLen && p->paramBuf ? p->paramBuf[0] : 0x1f;
+}
+
+void replyStandard(VscCb cb, uint8_t status, uint8_t subop) {
+  if (!cb) return;
+  uint8_t params[]{status, subop};
+  // STOP 失敗を純正側が START 失敗として扱わないようにする。
+  VscComplete response{(status && subop == 2) ? uint16_t{2} : standardOpcode, 2, params};
+  cb(&response);
+}
+
+void qtiStopResponseCb(VscComplete *p) {
+  const auto status = vscStatus(p);
+  VscCb cb;
+  {
+    std::lock_guard lock(qtiMutex);
+    if (!status) qtiOwned = false;
+    qtiStopPending = false;
+    cb = stopCb;
+    stopCb = nullptr;
+  }
+  qtiLastStatus = status;
+  recordEvent("QTI_STOP_RSP", "st=%02x", unsigned(status));
+  replyStandard(cb, status, 2);
+}
+
+void sendQtiStop() {
+  uint8_t cmd[]{0x05, 0};
+  ++qtiStopHits;
+  delegate(originalVsc, qtiOpcode, sizeof(cmd), cmd, qtiStopResponseCb);
+}
+
+void qtiStartResponseCb(VscComplete *p) {
+  const auto status = vscStatus(p);
+  bool stopping;
+  VscCb cb;
+  {
+    std::lock_guard lock(qtiMutex);
+    stopping = qtiStopQueued;
+    qtiStartPending = qtiStopQueued = false;
+    qtiOwned = !status || qtiPriorOwned;
+    cb = startCb;
+    startCb = nullptr;
+  }
+  qtiLastStatus = status;
+  if (status) ++qtiStartFail;
+  recordEvent("QTI_START_RSP", "st=%02x", unsigned(status));
+  if (!status && !stopping) {
+    uint8_t mode[]{0x13, 1, 5, 2, 0, 0x10};
+    delegate(originalVsc, qtiOpcode, sizeof(mode), mode, nullptr);
+  }
+  replyStandard(cb, status, 1);
+  if (stopping) sendQtiStop();
+}
+
+void nativeStopResponseCb(VscComplete *p) {
+  VscCb cb;
+  {
+    std::lock_guard lock(qtiMutex);
+    qtiStopPending = false;
+    cb = stopCb;
+    stopCb = nullptr;
+  }
+  if (cb) cb(p);
+}
+
+void nativeStartResponseCb(VscComplete *p) {
+  const auto status = vscStatus(p);
+  bool stopping, useQti;
+  VscCb cb;
+  {
+    std::lock_guard lock(qtiMutex);
+    stopping = qtiStopQueued;
+    nativeStartPending = qtiStopQueued = false;
+    if (!status) qtiOwned = false;
+    useQti = qtiOwned;
+    cb = startCb;
+    startCb = nullptr;
+  }
+  if (cb) cb(p);
+  if (!stopping) return;
+  if (useQti) return sendQtiStop();
+  uint8_t stop[]{2};
+  delegate(originalVsc, standardOpcode, sizeof(stop), stop, nativeStopResponseCb);
+}
+
+void btmVendorSpecificCommandHook(uint16_t opcode, uint8_t len, uint8_t *buf, VscCb cb) {
+  const auto send = loadOriginal(originalVsc);
+  if (!send) return;
+  if (opcode != standardOpcode || !buf || !len) return send(opcode, len, buf, cb);
+  if (buf[0] == 2) {
+    bool busy, owned;
+    {
+      std::lock_guard lock(qtiMutex);
+      busy = qtiStopPending;
+      owned = qtiOwned;
+      if (!busy && (owned || qtiStartPending || nativeStartPending)) {
+        stopCb = cb;
+        qtiStopPending = true;
+        if (qtiStartPending || nativeStartPending) {
+          qtiStopQueued = true;
+          return;
+        }
+      }
+    }
+    if (busy) return replyStandard(cb, 0x0c, 2);
+    if (owned) return sendQtiStop();
+    return send(opcode, len, buf, cb);
+  }
+  if (len != 57 || buf[0] != 1) return send(opcode, len, buf, cb);
+  uint8_t cmd[66];
+  const bool adaptiveStart = g_adaptiveOffloadMatched && adaptiveEnabled();
+  const bool useQti = adaptiveStart &&
+      buildQtiAptxAdaptiveOffloadStart(buf, len, cmd, sizeof(cmd), adaptiveR22Enabled()) == sizeof(cmd);
+  bool busy, trackNative;
+  {
+    std::lock_guard lock(qtiMutex);
+    busy = qtiStartPending || nativeStartPending || qtiStopPending;
+    trackNative = !useQti && qtiOwned;
+    if (!busy && (useQti || trackNative)) {
+      startCb = cb;
+      if (useQti) {
+        qtiPriorOwned = qtiOwned;
+        qtiOwned = qtiStartPending = true;
+      } else {
+        nativeStartPending = true;
+      }
+    }
+  }
+  if (busy) return replyStandard(cb, 0x0c, 1);
+  if (!useQti) {
+    if (adaptiveStart) recordEvent("QTI_START", "build_fail");
+    return send(opcode, len, buf, trackNative ? nativeStartResponseCb : cb);
+  }
+  ++qtiStartHits;
+  recordEvent("QTI_START", "rate=%u mtu=%u", unsigned(cmd[9]), unsigned(cmd[15] | (cmd[16] << 8)));
+  send(qtiOpcode, sizeof(cmd), cmd, qtiStartResponseCb);
+}
+
 void btaAvVendorOffloadStartHook(void *control, void *data) {
   const bool observe = adaptiveEnabled();
   if (observe) ++offloadRequest.hits;
-  const auto before = aptxAdOffloadHits.load();
   struct Scope {
     bool saved = g_inOffloadStart;
-    Scope() { g_inOffloadStart = true; }
-    ~Scope() { g_inOffloadStart = saved; }
+    bool matched = g_adaptiveOffloadMatched;
+    Scope() { g_inOffloadStart = true; g_adaptiveOffloadMatched = false; }
+    ~Scope() { g_inOffloadStart = saved; g_adaptiveOffloadMatched = matched; }
   } scope;
   if (auto original = loadOriginal(originalOffload)) original(control, data);
-  const bool ad = aptxAdOffloadHits.load() > before;
+  const bool ad = g_adaptiveOffloadMatched;
   if (observe && offloadRequest.update(ad)) recordEvent("OFFLOAD_REQ", "ad=%d", ad);
 }
 
@@ -399,6 +555,7 @@ int vendorSourceCodecIndexHook(Info info) {
   if (!adaptiveInfo(info)) return delegate(originalIndex, info);
   if (!g_inOffloadStart) return 5;
   // コントローラに渡すフレーム形式の選択時だけ aptX HD と同じ番号を使う。
+  g_adaptiveOffloadMatched = true;
   ++aptxAdOffloadHits;
   return 3;
 }
@@ -725,6 +882,8 @@ void installAdaptiveHooks(const AptxAdaptiveTargets &t) noexcept {
         tx.share("avdtMsgPrsCfg", t.avdtMsgPrsCfg, targets.avdtMsgPrsCfg, avdtMsgPrsCfgHook, originalAvdtPrs) &&
         tx.share("avdtMsgBldCfg", t.avdtMsgBldCfg, targets.avdtMsgBldCfg, avdtMsgBldCfgHook, originalAvdtBld) &&
         tx.count + tx.reused == AptxAdaptiveTargets::hookCount) {
+      installDiagnostic("btmVendorSpecificCommand", t.btmVendorSpecificCommand,
+                        btmVendorSpecificCommandHook, originalVsc, tx);
       aptxAdReady = true;
       adFailStep = "none";
       adFailRc = 0;
@@ -994,6 +1153,8 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "aptx_ad_peer_losc=%u;aptx_ad_peer_raw=%s;aptx_ad_tx_raw=%s;"
       "rva_offload_rsp=0x%llx;rva_a2dp_started=0x%llx;rva_hal_start_req=0x%llx;"
       "rva_hal_upd_cfg=0x%llx;rva_hal_start_ses=0x%llx;"
+      "rva_btm_vsc=0x%llx;qti_offload_start_hits=%" PRIu64 ";qti_offload_start_fail=%" PRIu64 ";"
+      "qti_offload_stop_hits=%" PRIu64 ";qti_offload_last_status=0x%x;"
       "offload_req_hits=%" PRIu64 ";offload_rsp_hits=%" PRIu64 ";offload_rsp_fail=%" PRIu64 ";"
       "offload_rsp_last_status=0x%x;offload_rsp_last_subop=%u;"
       "a2dp_started_hits=%" PRIu64 ";a2dp_started_fail=%" PRIu64 ";"
@@ -1055,6 +1216,8 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       rva(originalOffloadRsp ? ad.btaAvOffloadRsp : 0), rva(originalA2dpStarted ? ad.btifA2dpOnStarted : 0),
       rva(originalStartRequest ? ad.a2dpTransportStartRequest : 0),
       rva(originalUpdateConfig ? ad.halClientUpdateAudioConfig : 0), rva(originalStartSession ? ad.halClientStartSession : 0),
+      rva(originalVsc ? ad.btmVendorSpecificCommand : 0), qtiStartHits.load(), qtiStartFail.load(),
+      qtiStopHits.load(), qtiLastStatus.load(),
       offloadRequest.hits.load(), offloadResponse.hits.load(), offloadResponse.failures.load(),
       response & 255, (response >> 8) & 255, a2dpStarted.hits.load(), a2dpStarted.failures.load(),
       started & 255, (started >> 8) & 255, halStartRequest.hits.load(), request & 255,

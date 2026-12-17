@@ -46,6 +46,9 @@ struct PeerExtension {
 std::mutex diagMutex;
 AdaptiveDiagSnapshot diag{};
 uint64_t lastRejectMs{};
+AdaptiveWireInfo selectedWire{};
+bool selectedValid{}, selectedFromPeer{};
+uint64_t selectedAtMs{};
 // 診断用の受信履歴には構成要求も入るため、能力応答だけを別に保持する。
 std::array<uint8_t, 256> lastCapability{};
 
@@ -54,12 +57,17 @@ uint64_t monotonicNowMs() {
   return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-void resetNegotiationLocked(const char *reason) {
+void resetNegotiationLocked(const char *reason, bool keepSelection = false) {
   const auto prev = diag.compatLevel;
   diag.compatLevel = 0;
-  diag.negotiatedFeatures = 0;
-  diag.negotiatedRateHz = 0;
-  diag.negotiatedMode = 0;
+  if (!keepSelection) {
+    diag.negotiatedFeatures = 0;
+    diag.negotiatedRateHz = 0;
+    diag.negotiatedMode = 0;
+    selectedValid = selectedFromPeer = false;
+    selectedWire.fill(0);
+    selectedAtMs = 0;
+  }
   lastRejectMs = 0;
   if (prev) recordEvent("AD_COMPAT", "reset=%s prev=%u", reason ? reason : "reset", unsigned(prev));
 }
@@ -216,13 +224,15 @@ uint8_t setConfig(void *self, const uint8_t *info, bool isCapability, uint8_t *r
     peer.modes = mode;
     break;
   }
-  setFormat(obj, layout.selectableOff, available);
+  // 相手から指定された単一レートで選択可能なレート一覧を狭めない。
+  if (isCapability || !read<int>(obj, layout.selectableOff + 8))
+    setFormat(obj, layout.selectableOff, available);
   std::memmove(obj + (isCapability ? layout.peerCapsOff : layout.peerConfigOff), info, avdtCodecSize);
   auto selected = buildAptxAdaptiveOta(peer);
   write(obj, layout.localOtaOff, selected);
   std::memcpy(result, selected.data(), selected.size());
-  negotiatedTtp = pack(peer.ttp);
   std::lock_guard lock(diagMutex);
+  negotiatedTtp = pack(peer.ttp);
   ++diag.setConfigOk;
   diag.negotiatedRateHz = rateHz;
   diag.negotiatedMode = peer.modes;
@@ -348,12 +358,16 @@ bool captureAptxAdaptivePeerTlv(const uint8_t *tlv, size_t len, uint8_t sigId, u
   std::lock_guard lock(diagMutex);
   ++diag.prsHits;
   const bool capability = sigId == 2 || sigId == 12;
+  const auto now = nowMs ? nowMs : monotonicNowMs();
+  // イヤホン主導の構成要求の直後に初回の能力応答が届くことがある。
+  const bool keepSelection = capability && selectedValid && selectedFromPeer &&
+      now >= selectedAtMs && now - selectedAtMs <= 5000;
   const auto rawLen = std::min<size_t>(1 + info[0], avdtAdaptiveWireSize);
   if (capability) {
     const size_t size = 1 + info[0];
     const bool changed = std::memcmp(lastCapability.data(), info, size) != 0;
-    if (changed || (diag.compatLevel && (nowMs ? nowMs : monotonicNowMs()) >= lastRejectMs + 15000ULL))
-      resetNegotiationLocked("reconnect");
+    if (changed || (diag.compatLevel && now >= lastRejectMs + 15000ULL))
+      resetNegotiationLocked("reconnect", keepSelection);
     if (changed) std::copy_n(info, size, lastCapability.begin());
   }
   diag.peerRawLosc = info[0];
@@ -364,41 +378,91 @@ bool captureAptxAdaptivePeerTlv(const uint8_t *tlv, size_t len, uint8_t sigId, u
   // 能力応答に拡張がなければ、以前の接続先の機能を引き継がない。
   if (capability || info[0] >= 18) {
     const auto ext = parseExtension(info);
-    if (!ext.hasPeerExt || diag.peerHasExt != ext.hasPeerExt || diag.peerCapExtVer != ext.peerCapExtVer ||
-        diag.peerSupFeatures != ext.peerSupFeatures)
+    if (!keepSelection && (!ext.hasPeerExt || diag.peerHasExt != ext.hasPeerExt || diag.peerCapExtVer != ext.peerCapExtVer ||
+        diag.peerSupFeatures != ext.peerSupFeatures))
       diag.negotiatedFeatures = 0;
     diag.peerHasExt = ext.hasPeerExt;
     diag.peerCapExtVer = ext.peerCapExtVer;
     diag.peerSupFeatures = ext.peerSupFeatures;
     diag.peerR22Cap = diag.peerHasExt && diag.peerCapExtVer == 1 && (diag.peerSupFeatures & 0x80u) != 0;
   }
+  if ((sigId == 3 || sigId == 7) && info[0] == avdtAdaptiveCodecLen) {
+    std::copy_n(info, selectedWire.size(), selectedWire.begin());
+    selectedValid = selectedFromPeer = true;
+    selectedAtMs = now;
+    diag.negotiatedFeatures = info[18] == 1 ? read<uint32_t>(info, 19) : 0;
+  }
   return true;
 }
 
-AdaptiveWireInfo buildAptxAdaptiveWireOta(const uint8_t *compactInfo, bool isCapability, bool r22Enabled) {
+static AdaptiveWireInfo makeWire(const uint8_t *compactInfo, bool isCapability, bool r22Enabled,
+                                 const AdaptiveDiagSnapshot &state) {
   AdaptiveOta ota;
   if (!parseAptxAdaptiveOta(compactInfo, ota)) return {};
   AdaptiveWireInfo wire{avdtAdaptiveCodecLen, 0, 0xff, 0xd7, 0, 0, 0, 0xad, 0, ota.rates, ota.modes};
   std::copy(ota.ttp.begin(), ota.ttp.end(), wire.begin() + 11);
   uint32_t features = localFeatures(r22Enabled);
   if (!isCapability) {
-    std::lock_guard lock(diagMutex);
-    diag.negotiatedFeatures = 0;
-    if (useLegacyExtension(diag)) {
+    if (useLegacyExtension(state)) {
       wire[18] = 0;
       wire[19] = 0xaa;
       return wire;
     }
-    features = mergedFeatures(diag, r22Enabled);
+    features = mergedFeatures(state, r22Enabled);
     // 能力広告と異なり、構成要求で Lossless を選べるのは 44.1 kHz の R2.2 だけ。
-    if (!(ota.rates & 0x40u) || !r22Enabled || limitToR21(diag)) features &= ~0x10u;
-    diag.negotiatedFeatures = features;
+    if (!(ota.rates & 0x40u) || !r22Enabled || limitToR21(state)) features &= ~0x10u;
   }
   wire[18] = 1;
   write(wire.data(), 19, features);
   write(wire.data(), 23, setupPreference);
   wire[28] = 0xaa;
   return wire;
+}
+
+static AdaptiveWireInfo buildWireLocked(const uint8_t *compactInfo, bool isCapability, bool r22Enabled) {
+  auto wire = makeWire(compactInfo, isCapability, r22Enabled, diag);
+  if (!isCapability && wire[0]) diag.negotiatedFeatures = wire[18] == 1 ? read<uint32_t>(wire.data(), 19) : 0;
+  return wire;
+}
+
+AdaptiveWireInfo buildAptxAdaptiveWireOta(const uint8_t *compactInfo, bool isCapability, bool r22Enabled) {
+  std::lock_guard lock(diagMutex);
+  return buildWireLocked(compactInfo, isCapability, r22Enabled);
+}
+
+static AdaptiveWireInfo offloadWire(bool r22Enabled) {
+  std::lock_guard lock(diagMutex);
+  if (selectedValid && selectedWire[0] == avdtAdaptiveCodecLen && isAptxAdaptiveCodecInfo(selectedWire.data()))
+    return selectedWire;
+  // 送受信を観測できなかった場合だけ、交渉済みの値から診断状態を変更せずに再構築する。
+  if (!diag.negotiatedMode) return {};
+  for (auto rate : rates) {
+    if (rate.hz != diag.negotiatedRateHz) continue;
+    AdaptiveOta ota{uint8_t(rate.hz == 96000 ? 0x20 : rate.mask), diag.negotiatedMode};
+    const auto packed = negotiatedTtp.load();
+    std::memcpy(ota.ttp.data(), &packed, ota.ttp.size());
+    return makeWire(buildAptxAdaptiveOta(ota).data(), false, r22Enabled, diag);
+  }
+  return {};
+}
+
+size_t buildQtiAptxAdaptiveOffloadStart(const uint8_t *stdCmd, size_t stdLen, uint8_t *outCmd,
+                                      size_t outCap, bool r22Enabled) {
+  if (!stdCmd || stdLen != 57 || stdCmd[0] != 1 || !outCmd || outCap < 66) return 0;
+  const auto mtu = read<uint16_t>(stdCmd, 23);
+  if (mtu > 65523) return 0;
+  const auto wire = offloadWire(r22Enabled);
+  if (wire[0] != avdtAdaptiveCodecLen || !isAptxAdaptiveCodecInfo(wire.data())) return 0;
+  const auto rate = wire[9] & 0xf0;
+  uint8_t cmd[66]{0x0a, 10, 0, 10, 0, 0, 0, stdCmd[7], 2};
+  cmd[9] = rate == 0x40 ? 1 : (rate == 0x20 || rate == 0x80 || rate == 0xa0) ? 8 : 2;
+  std::memcpy(cmd + 11, stdCmd + 19, 4);
+  write(cmd, 15, static_cast<uint16_t>(mtu + 12));
+  cmd[17] = 1;
+  cmd[20] = 150;
+  std::copy(wire.begin(), wire.end(), cmd + 22);
+  std::memcpy(outCmd, cmd, sizeof(cmd));
+  return sizeof(cmd);
 }
 
 bool expandAptxAdaptiveAvdtTlv(uint8_t *start, uint8_t **endPtr, size_t maxTotalBytes, bool r22Enabled) {
@@ -419,12 +483,19 @@ bool expandAptxAdaptiveAvdtTlv(uint8_t *start, uint8_t **endPtr, size_t maxTotal
   const size_t growth = avdtAdaptiveWireSize - oldSize;
   const bool isCap = isAptxAdaptiveCapabilityInfo(info);
   if (growth > maxTotalBytes - len) return fail("overflow", info[0], isCap);
-  const auto wire = buildAptxAdaptiveWireOta(info, isCap, r22Enabled);
+  // リセットと送信設定の公開が前後しないよう、機能ビットと全体を同時に更新する。
+  std::lock_guard lock(diagMutex);
+  const auto wire = buildWireLocked(info, isCap, r22Enabled);
   auto tail = info + oldSize;
   std::memmove(tail + growth, tail, *endPtr - tail);
   std::memcpy(info, wire.data(), wire.size());
   *endPtr += growth;
-  std::lock_guard lock(diagMutex);
+  if (!isCap) {
+    selectedWire = wire;
+    selectedValid = true;
+    selectedFromPeer = false;
+    selectedAtMs = monotonicNowMs();
+  }
   ++diag.bldHits;
   diag.txRawLen = wire.size();
   diag.txRawBytes = wire;

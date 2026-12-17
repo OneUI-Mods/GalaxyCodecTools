@@ -106,8 +106,14 @@ class DiagnosticReportBuilderTest {
             nativeEvents = "1 0ms HOOK\n2 1ms AD_CFG")
         val playback = previous.copy(updatedAt = 2,
             nativeStatus = "state=installed;rva_offload_rsp=0x123;offload_rsp_fail=2;hal_start_ses_fail=1;" +
+                "rva_btm_vsc=0x9ea488;qti_offload_start_hits=1;qti_offload_start_fail=0;" +
+                "qti_offload_stop_hits=1;qti_offload_last_status=0x0;" +
                 "hal_upd_cfg_atag=1;hal_start_ses_ctype=8;hal_start_ses_hz=48000",
-            nativeEvents = "2 1ms AD_CFG\n3 2ms HAL_START_SES rc=-1\n4 3ms OFFLOAD_RSP op=0001")
+            nativeEvents = "2 1ms AD_CFG\n3 2ms HAL_START_SES rc=-1\n4 3ms OFFLOAD_RSP op=0001" +
+                "\n5 4ms QTI_START rate=1 mtu=1012\n6 5ms QTI_START_RSP st=00\n7 6ms QTI_STOP_RSP st=00")
+        val report = DiagnosticReportBuilder.build("0.3.14", 26, emptyMap(), CodecSettings(), playback,
+            emptyList(), time, Locale.JAPAN)
+        assertTrue(report.lines().contains("rva_btm_vsc=0x9ea488"))
         assertFalse(playback.forStorage(previous).needsWrite(previous))
         assertFalse(playback.copy(nativeEvents = "5 4ms HAL_UPD_CFG ok=0").forStorage(previous).needsWrite(previous))
         assertTrue(playback.copy(nativeEvents = playback.nativeEvents + "\n5 5ms AVDT_REJ").forStorage(previous).needsWrite(previous))

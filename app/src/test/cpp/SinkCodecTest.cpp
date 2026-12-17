@@ -650,10 +650,11 @@ void checkAdaptiveHooks() {
   static int optionalCalls{};
   installHook = [](void *entry, void *replacement, void **backup) {
     const auto address = reinterpret_cast<Address>(entry);
-    if (address >= 22 && address <= 26) {
+    if (address >= 22 && address <= 27) {
       const std::array hooks{reinterpret_cast<void *>(btaAvOffloadRspHook),
           reinterpret_cast<void *>(btifA2dpOnStartedHook), reinterpret_cast<void *>(a2dpTransportStartRequestHook),
-          reinterpret_cast<void *>(halClientUpdateAudioConfigHook), reinterpret_cast<void *>(halClientStartSessionHook)};
+          reinterpret_cast<void *>(halClientUpdateAudioConfigHook), reinterpret_cast<void *>(halClientStartSessionHook),
+          reinterpret_cast<void *>(btmVendorSpecificCommandHook)};
       assert(replacement == hooks[address - 22]);
       ++optionalCalls;
       if (failure == int(address)) return -1;
@@ -758,17 +759,20 @@ void checkAdaptiveHooks() {
   t.a2dpTransportStartRequest = 24;
   t.halClientUpdateAudioConfig = 25;
   t.halClientStartSession = 26;
-  for (auto fail : {22, 23, 24, 25, 26, 0}) {
+  t.btmVendorSpecificCommand = 27;
+  for (auto fail : {22, 23, 24, 25, 26, 27, 0}) {
     count = optionalCalls = 0;
     failure = fail;
     aptxAdReady = false;
+    originalVsc = nullptr;
     originalOffloadRsp = nullptr;
     originalA2dpStarted = nullptr;
     originalStartRequest = nullptr;
     originalUpdateConfig = nullptr;
     originalStartSession = nullptr;
     installAdaptiveHooks(t);
-    assert(count == 17 && optionalCalls == 5 && aptxAdReady && !adFailRc);
+    assert(count == 17 && optionalCalls == 6 && aptxAdReady && !adFailRc);
+    assert(bool(originalVsc.load()) == (fail != 27));
     assert(bool(originalOffloadRsp.load()) == (fail != 22));
     assert(bool(originalA2dpStarted.load()) == (fail != 23));
     assert(bool(originalStartRequest.load()) == (fail != 24));
@@ -821,6 +825,7 @@ void checkAdaptiveHooks() {
   assert(status.find(";aptx_ad_lossless_hits=0;aptx_ad_rate=48000;") != status.npos);
   assert(status.find("rva_avdt_prs=0x11;rva_avdt_bld=0x12;rva_avdt_rej=0x13;rva_avdt_rsp=0x14;") != status.npos);
   assert(status.find("aptx_ad_peer_losc=0;aptx_ad_peer_raw=;aptx_ad_tx_raw=;rva_offload_rsp=") != status.npos);
+  assert(status.find("rva_btm_vsc=0x1a;") != status.npos);
   assert(status.ends_with("aptx_ad_hal_ch_mode=0;aptx_ad_hal_features=0xf000007"));
   checkPlaybackHooks();
   checkAvdtDelegation(info);
@@ -837,6 +842,128 @@ void checkAdaptiveHooks() {
     ::operator delete(data);
   }
   assert(aptxAdHalHits == 3);
+}
+
+void checkQtiCommands() {
+  masterEnabled = ready = unlockAptxAdaptive = aptxAdReady = true;
+  resetAptxAdaptiveNegotiation();
+  static uint8_t start[57]{1}, stop[]{2};
+  static VscCb completion{};
+  static unsigned calls{}, replies{};
+  static uint16_t opcode{}, replyOpcode{};
+  static uint8_t subop{}, replyStatus{}, replySubop{};
+  static auto reply = +[](VscComplete *p) {
+    assert(qtiMutex.try_lock());
+    qtiMutex.unlock();
+    assert(p && p->paramLen == 2);
+    ++replies;
+    replyOpcode = p->opcode;
+    replyStatus = p->paramBuf[0];
+    replySubop = p->paramBuf[1];
+  };
+  originalVsc = [](uint16_t op, uint8_t len, uint8_t *buf, VscCb cb) {
+    assert(qtiMutex.try_lock());
+    qtiMutex.unlock();
+    ++calls;
+    opcode = op;
+    subop = buf[0];
+    completion = cb;
+    if (op != 0xfc0a) return;
+    if (subop == 10) {
+      assert(len == 66 && buf[1] == 10 && buf[9] == 2 && buf[22] == 42 && cb);
+    } else if (subop == 0x13) {
+      const uint8_t mode[]{0x13, 1, 5, 2, 0, 0x10};
+      assert(!cb && len == 6 && !std::memcmp(buf, mode, 6));
+    } else {
+      assert(len == 2 && subop == 5 && !buf[1] && cb);
+    }
+  };
+  auto finish = [](uint8_t result) {
+    uint8_t params[]{result, subop};
+    VscComplete p{opcode, 2, params};
+    const auto callback = completion;
+    completion = nullptr;
+    assert(callback);
+    callback(&p);
+  };
+  auto native = [] { btmVendorSpecificCommandHook(0xfd5d, 57, start, reply); };
+  auto halt = [] { btmVendorSpecificCommandHook(0xfd5d, 1, stop, reply); };
+  originalOffload = [](void *, void *) {
+    assert(g_inOffloadStart && !g_adaptiveOffloadMatched);
+    assert(vendorSourceCodecIndexHook(aptxAdaptiveSourceCaps().data()) == 3);
+    btmVendorSpecificCommandHook(0xfd5d, 57, start, reply);
+  };
+  auto begin = [] {
+    btaAvVendorOffloadStartHook(nullptr, nullptr);
+    assert(!g_inOffloadStart && !g_adaptiveOffloadMatched);
+  };
+  native();
+  assert(opcode == 0xfd5d && completion == reply);
+  halt();
+  assert(opcode == 0xfd5d && subop == 2 && completion == reply);
+  begin();
+  assert(opcode == 0xfd5d && completion == reply && !qtiOwned);
+  assert(std::strstr(nativeEvents.read().data(), "QTI_START build_fail"));
+  std::array<uint8_t, 44> tlv{7};
+  auto wire = buildAptxAdaptiveWireOta(buildAptxAdaptiveOta({0x10, 8}).data(), false, false);
+  std::copy(wire.begin(), wire.end(), tlv.begin() + 1);
+  assert(captureAptxAdaptivePeerTlv(tlv.data(), tlv.size(), 3));
+  begin();
+  assert(opcode == 0xfc0a && subop == 10 && qtiStartPending);
+  finish(0);
+  assert(subop == 0x13 && replies == 1 && replyOpcode == 0xfd5d && !replyStatus && replySubop == 1);
+  unlockAptxAdaptive = false;
+  halt();
+  assert(opcode == 0xfc0a && subop == 5);
+  finish(0x12);
+  assert(replyOpcode == 2 && replyStatus == 0x12 && replySubop == 2 && qtiOwned);
+  halt();
+  finish(0);
+  assert(replyOpcode == 0xfd5d && !replyStatus && replySubop == 2 && !qtiOwned);
+  unlockAptxAdaptive = true;
+
+  // START 完了前の STOP は一件だけ保留し、モード変更を省略する。
+  begin();
+  auto before = calls;
+  native();
+  assert(replyStatus == 12 && replySubop == 1 && replyOpcode == 0xfd5d);
+  halt();
+  halt();
+  assert(calls == before && replyStatus == 12 && replySubop == 2 && replyOpcode == 2);
+  finish(0);
+  assert(calls == before + 1 && subop == 5 && !replyStatus && replySubop == 1);
+  finish(0);
+  assert(!qtiOwned && !qtiStopPending);
+
+  // 初回失敗では所有権を残さず、再開失敗では直前の所有権を維持する。
+  begin();
+  completion(nullptr);
+  assert(replyStatus == 0x1f && !qtiOwned);
+  begin();
+  finish(0);
+  begin();
+  finish(1);
+  assert(qtiOwned && replyStatus == 1);
+  for (uint8_t error : {1, 0}) {
+    native();
+    assert(opcode == 0xfd5d && completion != reply && nativeStartPending);
+    halt();
+    assert(qtiStopQueued);
+    finish(error);
+    assert(replyStatus == error && replySubop == 1 && replyOpcode == 0xfd5d);
+    assert(opcode == (error ? 0xfc0a : 0xfd5d) && subop == (error ? 5 : 2));
+    finish(0);
+    assert(!qtiOwned && !qtiStopPending && !replyStatus && replySubop == 2);
+    if (error) {
+      begin();
+      finish(0);
+    }
+  }
+  native();
+  assert(completion == reply);
+  readStatus();
+  assert(status.find("qti_offload_start_hits=6;qti_offload_start_fail=2;qti_offload_stop_hits=4;"
+                     "qti_offload_last_status=0x0;") != status.npos);
 }
 }
 
@@ -938,4 +1065,5 @@ int main() {
   updateHal(nullptr);
   assert(nativeEvents.read() == after);
   checkCoreDiagnostics();
+  checkQtiCommands();
 }

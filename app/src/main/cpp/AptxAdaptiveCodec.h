@@ -43,6 +43,8 @@ uint8_t noteAptxAdaptiveAvdtResult(bool rejected, uint8_t errCode, uint8_t errPa
                                    uint8_t sigId = 0, uint8_t label = 0, uint64_t nowMs = 0);
 bool captureAptxAdaptivePeerTlv(const uint8_t *tlv, size_t len, uint8_t sigId, uint64_t nowMs = 0);
 AdaptiveWireInfo buildAptxAdaptiveWireOta(const uint8_t *compactInfo, bool isCapability, bool r22Enabled);
+size_t buildQtiAptxAdaptiveOffloadStart(const uint8_t *stdCmd, size_t stdLen, uint8_t *outCmd,
+                                      size_t outCap, bool r22Enabled);
 bool expandAptxAdaptiveAvdtTlv(uint8_t *start, uint8_t **endPtr, size_t maxTotalBytes, bool r22Enabled);
 
 struct AdaptiveLayout {

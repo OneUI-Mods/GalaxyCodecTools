@@ -752,6 +752,44 @@ Range functionRange(const Image &image, Address start, size_t limit) {
   return {start, end};
 }
 
+// 標準 START の間接呼び出しと同じレジスタに読み込まれる関数だけを採用する。
+Address findVendorCommand(const Image &image, Address start) {
+  const auto fn = functionRange(image, start, 0x4000);
+  Candidate result{};
+  for (auto pc = start; fn.contains(pc, 12); pc += 4) {
+    if (word(pc) != 0x529faba0 || word(pc + 4) != 0x52800721 ||
+        (word(pc + 8) & 0xfffffc1f) != 0xd63f0000) continue;
+    const auto reg = (word(pc + 8) >> 5) & 31;
+    if (reg < 2 || reg == 31) continue;
+    const auto begin = pc - std::min<Address>(pc - start, 48);
+    for (auto load = pc; load > begin;) {
+      const auto op = word(load -= 4);
+      if ((op & 0xffc0001f) != (0xf9400000 | reg)) {
+        if (invalidatesPage(op, reg)) break;
+        continue;
+      }
+      const auto base = (op >> 5) & 31;
+      for (auto page = load; base != 31 && page > begin;) {
+        const auto adrp = word(page -= 4);
+        if ((adrp & 0x9f00001f) != (0x90000000 | base)) {
+          if (invalidatesPage(adrp, base)) break;
+          continue;
+        }
+        const Address slot = (page & ~Address{4095}) + adrOffset(adrp) * 4096 + ((op >> 10) & 4095) * 8;
+        uint64_t value{};
+        if (!image.canRead(slot, sizeof(value))) break;
+        std::memcpy(&value, reinterpret_cast<const void *>(slot), sizeof(value));
+        if (image.isCode(value)) result.record(value);
+        else if (value && value <= UINTPTR_MAX - image.baseAddress && image.isCode(image.baseAddress + value))
+          result.record(image.baseAddress + value);
+        break;
+      }
+      break;
+    }
+  }
+  return result.unique();
+}
+
 // 構築関数はログを持たないため、解析関数の近傍でコピー上限とサービス分類を照合する。
 void findAvdtBuilder(const Image &image, Address anchor, Candidate &builder) {
   if (!anchor) return;
@@ -1305,6 +1343,11 @@ AptxAdaptiveTargets resolveAptxAdaptive(const Image &image, const Targets &core,
   out.a2dpTransportStartRequest = playback(StartRequest);
   out.halClientUpdateAudioConfig = playback(UpdateConfig);
   out.halClientStartSession = playback(StartSession);
+  const auto vsc = findVendorCommand(image, out.btaAvVendorOffloadStart);
+  if (vsc && !reserved(vsc) && vsc != core.avdtMsgPrsCfg && vsc != core.avdtMsgBldCfg &&
+      vsc != core.avdtSetconfigRej && vsc != core.avdtSetconfigRsp &&
+      std::none_of(scan.matches.begin(), scan.matches.end(), [vsc](const auto &m) { return m.value == vsc; }))
+    out.btmVendorSpecificCommand = vsc;
   resolveHalOffsets(image, out);
   return out;
 }

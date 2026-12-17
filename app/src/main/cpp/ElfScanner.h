@@ -65,6 +65,7 @@ struct AptxAdaptiveTargets {
   Address vendorInitCodecConfig{}, a2dpCodecEquals{};
   Address avdtMsgPrsCfg{}, avdtMsgBldCfg{};
   Address avdtSetconfigRej{}, avdtSetconfigRsp{};
+  Address btmVendorSpecificCommand{};
   // 再生経路の診断専用。必須フックの件数とマスクには含めない。
   Address btaAvOffloadRsp{}, btifA2dpOnStarted{}, a2dpTransportStartRequest{};
   Address halClientUpdateAudioConfig{}, halClientStartSession{};

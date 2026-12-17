@@ -353,10 +353,10 @@ void checkCompatibility(uint8_t *obj) {
   assert(repeated.negotiatedFeatures == 0x0f000097 && repeated.negotiatedRateHz == 44100 &&
          repeated.negotiatedMode == 8);
   tlv[20] ^= 1;
-  capture(3);
+  assert(captureAptxAdaptivePeerTlv(tlv.data(), tlv.size(), 3, 100));
   const auto changed = adaptiveDiagSnapshot();
-  assert(!changed.negotiatedFeatures && changed.negotiatedRateHz == 44100 && changed.negotiatedMode == 8);
-  capture(12);
+  assert(changed.negotiatedFeatures == 0x0f000086 && changed.negotiatedRateHz == 44100 && changed.negotiatedMode == 8);
+  assert(captureAptxAdaptivePeerTlv(tlv.data(), tlv.size(), 12, 5101));
   assert(!adaptiveDiagSnapshot().negotiatedRateHz && !adaptiveDiagSnapshot().negotiatedMode);
   tlv[20] ^= 1;
   capture(12);
@@ -492,6 +492,80 @@ void checkNegotiation(uint8_t *obj, const uintptr_t *original, uint8_t success, 
   checkDepth();
 }
 
+void checkQtiWire(uint8_t *obj) {
+  resetAptxAdaptiveNegotiation();
+  const auto table = load<const uintptr_t *>(obj);
+  const auto set = reinterpret_cast<uint8_t (*)(void *, const uint8_t *, bool, uint8_t *)>(table[5]);
+  uint8_t cmd[57]{1};
+  cmd[7] = 1;
+  cmd[19] = 0x34;
+  cmd[20] = 0x12;
+  cmd[21] = 0x78;
+  cmd[22] = 0x56;
+  cmd[23] = 0xff;
+  cmd[24] = 3;
+  std::array<uint8_t, 66> out{};
+  auto build = [&] { return buildQtiAptxAdaptiveOffloadStart(cmd, 57, out.data(), out.size(), true); };
+  assert(!build());
+  AdaptiveInfo result{};
+  auto info = buildAptxAdaptiveOta({0xd0, 8, {11, 12, 13, 14, 15, 16}});
+  obj[verified.userOff + 8] = 2;
+  assert(!set(obj, info.data(), true, result.data()));
+  assert(load<int>(obj + verified.selectableOff + 8) == 11);
+  assert(build() == 66 && out[9] == 2 && out[22] == 42 && out[31] == 0x10 && out[32] == 8);
+  assert(!std::memcmp(out.data() + 33, info.data() + 11, 6));
+  auto wire = buildAptxAdaptiveWireOta(info.data(), true, true);
+  wire[9] = 0x41;
+  wire[19] = 0x97;
+  wire[42] = 0xbc;
+  std::array<uint8_t, 44> tlv{7};
+  auto capture = [&](uint8_t sig, uint64_t now) {
+    std::copy(wire.begin(), wire.end(), tlv.begin() + 1);
+    assert(captureAptxAdaptivePeerTlv(tlv.data(), tlv.size(), sig, now));
+  };
+  capture(3, 1000);
+  assert(!set(obj, wire.data(), false, result.data()));
+  assert(load<int>(obj + verified.selectableOff + 8) == 11);
+  const auto selected = wire;
+  wire[9] = 0xd0;
+  wire[19] = 0x87;
+  wire[42] = 0;
+  capture(12, 1328);
+  const auto state = adaptiveDiagSnapshot();
+  assert(state.negotiatedRateHz == 44100 && state.negotiatedMode == 8 && state.negotiatedFeatures == 0x0f000097);
+  std::array<uint8_t, 66> expected{10, 10, 0, 10, 0, 0, 0, 1, 2, 1, 0, 0x34, 0x12, 0x78, 0x56,
+                                   11, 4, 1, 0, 0, 150, 0};
+  std::copy(selected.begin(), selected.end(), expected.begin() + 22);
+  out.fill(0xff);
+  assert(build() == 66 && out == expected);
+  for (auto rate : {0x10, 0x20, 0x80, 0xa0}) {
+    wire[9] = rate;
+    capture(7, 1500);
+    assert(build() == 66 && out[9] == (rate == 0x10 ? 2 : 8) && out[31] == rate);
+  }
+  cmd[23] = 0xf3;
+  cmd[24] = 0xff;
+  assert(build() == 66 && out[15] == 255 && out[16] == 255);
+  assert(!buildQtiAptxAdaptiveOffloadStart(nullptr, 57, out.data(), 66, true));
+  assert(!buildQtiAptxAdaptiveOffloadStart(cmd, 56, out.data(), 66, true));
+  assert(!buildQtiAptxAdaptiveOffloadStart(cmd, 57, nullptr, 66, true));
+  assert(!buildQtiAptxAdaptiveOffloadStart(cmd, 57, out.data(), 65, true));
+  cmd[0] = 2;
+  assert(!build());
+  cmd[0] = 1;
+  ++cmd[23];
+  assert(!build());
+  cmd[24] = 0;
+  resetAptxAdaptiveNegotiation("disconnected");
+  assert(!build());
+  uint8_t tx[44]{7};
+  std::copy_n(result.begin(), result[0] + 1, tx + 1);
+  auto end = tx + 2 + result[0];
+  assert(expandAptxAdaptiveAvdtTlv(tx, &end, sizeof(tx), true));
+  assert(build() == 66 && !std::memcmp(tx + 1, out.data() + 22, 43));
+  resetAptxAdaptiveNegotiation();
+}
+
 void checkVtables() {
   uintptr_t original[11]{};
   for (int i = 0; i < 11; ++i) original[i] = i + 1;
@@ -508,6 +582,7 @@ void checkVtables() {
   for (auto obj : {status, legacy})
     for (auto offset : {8, 12, 16}) assert(!load<int>(obj + verified.selectableOff + offset));
   checkNegotiation(status, original, 0, 0xc1);
+  checkQtiWire(status);
   checkCompatibility(status);
   checkNegotiation(legacy, original, 1, 0);
   ::operator delete(status);

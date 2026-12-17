@@ -820,6 +820,18 @@ void checkAdaptive() {
   f.reference("bta_av_offload_codec_builder");
   const auto sourceCall = f.used;
   f.emit(call(f.next(), caller));
+  const auto slot = reinterpret_cast<Address>(&f.halInfo);
+  f.addressPair(slot, 9);
+  --f.used;
+  f.emit(0xd503201f);
+  f.emit(0xf9400128 | (((slot & 4095) / 8) << 10));
+  f.emit(0x529faba0);
+  f.emit(0x52800721);
+  const auto indirect = f.used;
+  f.emit(0xd63f0100);
+  f.emit(0xd65f03c0);
+  const auto vsc = f.next();
+  f.emit(paciasp);
   f.emit(0xd65f03c0);
   const auto vendorInit = emitVendorInit(f);
   f.emit(paciasp);
@@ -914,6 +926,19 @@ void checkAdaptive() {
   assert(t.getTrackSampleRate == rate && t.getTrackBitsPerSample == depth);
   assert(t.getTrackChannelCount == channels && t.a2dpCodecToHalConfig == hal);
   assert(t.btaAvVendorOffloadStart == offload);
+  f.halInfo = vsc;
+  image.readable[1] = {slot, slot + 7};
+  assert(!scan().btmVendorSpecificCommand);
+  image.readable[1].end++;
+  assert(scan().btmVendorSpecificCommand == vsc);
+  image.baseAddress = reinterpret_cast<Address>(f.code);
+  f.halInfo -= image.baseAddress;
+  assert(scan().btmVendorSpecificCommand == vsc);
+  f.code[indirect] = 0xd63f0140;
+  assert(!scan().btmVendorSpecificCommand);
+  f.code[indirect] = 0xd63f0100;
+  f.halInfo = UINTPTR_MAX;
+  assert(!scan().btmVendorSpecificCommand && scan().complete());
   for (auto at : {size, load, sourceCall, indexMove, nameRet, access, initCall, typeLoad}) {
     auto original = f.code[at];
     f.code[at] = 0xd503201f;
