@@ -273,7 +273,9 @@ struct Encoder {
 const void *adaptiveEncoder() {
   static const Encoder encoder{
       [](const void *, void *, void *, void *) {}, [] {}, [] {}, [] {},
-      []() -> uint64_t { return 20; }, [] { return 660; }, [](uint64_t) {}, [](size_t) {}};
+      []() -> uint64_t { return 20; },
+      // btif_a2dp_get_peer_mtu() が実際の peer_mtu を 660 に制限しないよう、AOSPA と同じく 0 を返す。
+      [] { return 0; }, [](uint64_t) {}, [](size_t) {}};
   return &encoder;
 }
 
@@ -568,19 +570,23 @@ bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAll
     if (entry.flag == read<int>(config, 0x28)) rate = entry;
   auto mtu = read<uint16_t>(config, 0);
   auto bitrate = read<uint32_t>(config, 8);
-  // HAL が aptxMode に OR する先頭 2 バイトは常にゼロにする。
+  const int effectiveMtu = mtu ? int(mtu) : 660;
+  // btaudio_offload_if.so の aptx_mode |= (sink_cap[0] << 8) | sink_cap[1] は Qualcomm R2.1/R2.2 の正規手順。
+  // ADSP の aptx_adaptive_enc_module.so.1 も sinkCapability[0..10] を先頭からそのまま読む。
   std::array<uint8_t, 11> sinkCaps{};
   const auto state = adaptiveDiagSnapshot();
   // QTI の HAL はデュアルモノ以外をジョイントステレオとして受け取る。
   const int channelMode = state.negotiatedMode == 0x04 ? 2 : 0;
   uint32_t halFeatures = 0;
   if (!useLegacyExtension(state)) {
-    sinkCaps[2] = 1;
+    sinkCaps[0] = 1;
     halFeatures = state.negotiatedFeatures ? state.negotiatedFeatures : mergedFeatures(state, true);
     // HAL の再構成が先行した場合も、前のレートの Lossless 設定を渡さない。
     if (rate.hz != 44100 || limitToR21(state)) halFeatures &= ~0x10u;
-    write(sinkCaps.data(), 3, halFeatures);
-    write(sinkCaps.data(), 7, setupPreference);
+    write(sinkCaps.data(), 1, halFeatures);
+    write(sinkCaps.data(), 5, setupPreference);
+    sinkCaps[9] = 0x00;
+    sinkCaps[10] = 0xaa;
   }
   uint8_t *data;
   try { data = static_cast<uint8_t *>(allocate(sinkCaps.size())); }
@@ -591,7 +597,7 @@ bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAll
   std::memset(hal, 0, 96);
   write(hal, 0, 8);
   write(hal, 4, bitrate ? bitrate : (rate.hz == 44100 ? 1200000u : 420000u));
-  write(hal, 8, mtu ? int(mtu) : 660);
+  write(hal, 8, effectiveMtu);
   write(hal, 0x18, rate.hz);
   write(hal, 0x1c, channelMode);
   hal[0x20] = adaptivePcmBits;
@@ -610,9 +616,9 @@ bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAll
   std::lock_guard lock(diagMutex);
   diag.halChannelMode = channelMode;
   diag.halFeatures = halFeatures;
-  diag.halCapExtVer = sinkCaps[2];
-  recordEvent("AD_HAL_CFG", "hz=%d ch=%d tag=%d ver=%u features=%08x",
-              rate.hz, channelMode, tag, unsigned(sinkCaps[2]), halFeatures);
+  diag.halCapExtVer = sinkCaps[0];
+  recordEvent("AD_HAL_CFG", "hz=%d ch=%d mtu=%d tag=%d ver=%u features=%08x",
+              rate.hz, channelMode, effectiveMtu, tag, unsigned(sinkCaps[0]), halFeatures);
   return true;
 }
 }

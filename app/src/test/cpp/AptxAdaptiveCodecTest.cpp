@@ -29,6 +29,19 @@ void construct(void *self, int index, uint64_t id, const std::string &name, int 
   std::memcpy(obj + 0x58, &priority, 4);
 }
 
+void checkEncoder() {
+  // エンコーダーの関数テーブルを問い合わせ用コールバックまで読み取る。
+  struct EncoderPrefix {
+    void (*initialize)(const void *, void *, void *, void *);
+    void (*cleanup)(), (*reset)(), (*flush)();
+    uint64_t (*interval)();
+    int (*frameSize)();
+  };
+  const auto encoder = load<EncoderPrefix>(static_cast<const uint8_t *>(adaptiveEncoder()));
+  assert(encoder.frameSize() == 0);
+  assert(encoder.interval() == 20);
+}
+
 void checkOta() {
   AdaptiveOta decoded;
   assert(!parseAptxAdaptiveOta(nullptr, decoded));
@@ -112,7 +125,7 @@ void checkWire() {
   config[0x28] = 1;
   assert(buildAptxAdaptiveHalConfig(config.data(), hal.data(), allocate));
   auto data = load<uint8_t *>(hal.data() + 0x40);
-  assert(data[2] == 1 && load<uint32_t>(data + 3) == 0x563412a1);
+  assert(data[0] == 1 && load<uint32_t>(data + 1) == 0x563412a1);
   ::operator delete(data);
   // 短い設定通知では能力を維持し、能力の再取得時は古い交渉結果を消す。
   peer[0] = 10;
@@ -296,13 +309,20 @@ void checkCompatibility(uint8_t *obj) {
     std::array<uint8_t, 96> config{}, hal{};
     config[0x20] = 5;
     config[0x28] = rate;
+    constexpr uint16_t peerMtu = 879;
+    std::memcpy(config.data(), &peerMtu, sizeof(peerMtu));
     assert(buildAptxAdaptiveHalConfig(config.data(), hal.data(), allocate));
     auto data = load<uint8_t *>(hal.data() + 0x40);
-    assert(!data[0] && !data[1] && data[2] == version && load<uint32_t>(data + 3) == features);
+    assert(load<int>(hal.data() + 8) == peerMtu);
+    std::array<uint8_t, 11> expected{};
+    if (version) {
+      expected = {version, uint8_t(features), uint8_t(features >> 8), uint8_t(features >> 16),
+                  uint8_t(features >> 24), 2, 3, 3, 3, 0x00, 0xaa};
+    }
+    assert(!std::memcmp(data, expected.data(), expected.size()));
     assert(load<int>(hal.data() + 0x1c) == channel);
     const auto diag = adaptiveDiagSnapshot();
     assert(diag.halChannelMode == channel && diag.halFeatures == features && diag.halCapExtVer == version);
-    assert(load<uint32_t>(data + 7) == (version ? 0x03030302u : 0u));
     ::operator delete(data);
   };
   tlv[20] = 0x17;
@@ -332,7 +352,7 @@ void checkCompatibility(uint8_t *obj) {
   checkHalExtension(1, 0x0f000097);
   assert(select(2, 0x10, 0x08)[19] == 0x87);
   checkHalExtension(1, 0x0f000087, 2);
-  assert(std::strstr(nativeEvents.read().data(), "AD_HAL_CFG hz=48000 ch=0 tag=0 ver=1 features=0f000087"));
+  assert(std::strstr(nativeEvents.read().data(), "AD_HAL_CFG hz=48000 ch=0 mtu=879 tag=0 ver=1 features=0f000087"));
   assert(select(8, 0x20, 0x08)[19] == 0x87);
   checkHalExtension(1, 0x0f000087, 8);
   info[10] = 0x02;
@@ -601,7 +621,7 @@ void checkHal(Ttp ttp, int expectedChannel) {
   hal.fill(0);
   assert(!buildAptxAdaptiveHalConfig(config.data(), hal.data(), [](size_t) -> void * { return nullptr; }));
   assert(std::string_view(adaptiveDiagSnapshot().halCfgReason) == "alloc_fail" && adaptiveDiagSnapshot().halCfgFail >= 3);
-  constexpr std::array<uint8_t, 11> r22Caps{0, 0, 1, 0x17, 0, 0, 0x0f, 2, 3, 3, 3};
+  constexpr std::array<uint8_t, 11> r22Caps{1, 0x17, 0, 0, 0x0f, 2, 3, 3, 3, 0x00, 0xaa};
   struct Case { int flag, depth, bitrate, hz, expectedBitrate; };
   for (auto [flag, depth, bitrate, hz, expectedBitrate] : {
       Case{0, 0, 0, 48000, 420000},
@@ -631,7 +651,7 @@ void checkHal(Ttp ttp, int expectedChannel) {
     auto data = load<uint8_t *>(p + 0x40);
     assert(load<uint8_t *>(p + 0x48) == data + 11 && load<uint8_t *>(p + 0x50) == data + 11);
     auto expected = r22Caps;
-    if (hz != 44100) expected[3] = 0x07;
+    if (hz != 44100) expected[1] = 0x07;
     assert(!std::memcmp(expected.data(), data, expected.size()));
     ::operator delete(data);
   }
@@ -639,6 +659,7 @@ void checkHal(Ttp ttp, int expectedChannel) {
 }
 
 int main() {
+  checkEncoder();
   checkCapabilities();
   checkReconnect();
   checkOta();
