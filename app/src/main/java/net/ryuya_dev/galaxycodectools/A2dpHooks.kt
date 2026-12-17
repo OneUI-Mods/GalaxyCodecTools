@@ -20,6 +20,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import io.github.libxposed.api.XposedInterface.Chain
+import java.lang.ref.WeakReference
 import java.lang.reflect.Executable
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
@@ -179,7 +180,7 @@ internal class CodecStatusChanges {
 }
 
 // Samsung 独自の入口は世代ごとに異なるため、項目ごとに失敗を閉じ込める。
-private fun Any?.profileField(name: String): Any? = runCatching {
+internal fun Any?.profileField(name: String): Any? = runCatching {
     this ?: return null
     val field = generateSequence<Class<*>>(javaClass) { it.superclass }
         .takeWhile { it != Any::class.java }
@@ -187,7 +188,7 @@ private fun Any?.profileField(name: String): Any? = runCatching {
     field?.apply { isAccessible = true }?.get(this)
 }.getOrNull()
 
-private fun Any?.profileCall(name: String, device: BluetoothDevice? = null): Any? = runCatching {
+internal fun Any?.profileCall(name: String, device: BluetoothDevice? = null): Any? = runCatching {
     this ?: return null
     if (device == null) javaClass.getMethod(name).invoke(this)
     else javaClass.getMethod(name, BluetoothDevice::class.java).invoke(this, device)
@@ -202,9 +203,7 @@ internal fun readProfileDiagnostics(
     active: Result<BluetoothDevice?>, level: Int?,
 ): ProfileDiagnostics {
     val device = active.getOrNull() ?: target
-    val adapter = helper.profileField("mAdapterService") ?: service.profileCall("getAdapterService")
-        ?: service.profileField("mAdapterService")
-        ?: loader.profileStatic("btservice.AdapterService", "getAdapterService")
+    val adapter = A2dpSymbols(loader).getAdapterService(service, helper)
     val leService = adapter.profileCall("getLeAudioService")
         ?: loader.profileStatic("le_audio.LeAudioService", "getLeAudioService")
     val le = if (leService is java.util.Optional<*>) leService.orElse(null) else leService
@@ -256,6 +255,10 @@ internal class A2dpHooks(
     private val disabled = CodecSettings(masterEnabled = false)
     @Volatile private var settings = disabled
     @Volatile private var retired = false
+    @Volatile private var serviceRef = WeakReference<Any>(null)
+    private val latencyOverrideLogged = AtomicBoolean()
+    private val resolver = A2dpSymbols(loader)
+    private val allowLatency = resolver.allowLowLatencyAudio()
     @Volatile private var properties = SnapdragonGuard.properties()
     private val summaries = CodecSummaries(
         previous?.getString("supportedCodecTypes").orEmpty(),
@@ -338,6 +341,7 @@ internal class A2dpHooks(
 
     @Synchronized fun retire() {
         retired = true
+        serviceRef.clear()
         lastPreferenceBlock.set(null)
         lastNormalization.set(null)
         cancelActivation()
@@ -385,6 +389,7 @@ internal class A2dpHooks(
                     cancelActivation()
                 }
                 profileDiag.set("")
+                serviceRef.clear()
                 resetNegotiation("bt_off")
                 requestedSinkCodecs = null
                 sinkMode = false
@@ -421,13 +426,33 @@ internal class A2dpHooks(
         if (SnapdragonGuard.supported(properties)) context.exchange("read")?.let(::settingsFrom) else null
     }.getOrNull() ?: disabled
 
+    private fun rememberService(service: Any?) {
+        if (service == null || retired || serviceRef.get() === service) return
+        serviceRef = WeakReference(service)
+        if (retired) serviceRef.clear()
+    }
+
+    private fun applySettings(next: CodecSettings) {
+        val changed = settings.lowLatencyEnabled != next.lowLatencyEnabled
+        settings = next
+        if (!changed) return
+        latencyOverrideLogged.set(false)
+        val method = allowLatency ?: return
+        val service = serviceRef.get() ?: return
+        runCatching {
+            val device = activeDevice(service).getOrThrow() ?: return
+            val adapter = requireNotNull(resolver.getAdapterService(service))
+            check(method.invoke(adapter, next.lowLatencyEnabled, device) == true)
+        }.onFailure { context.diagnostic("low_latency_audio", it.diagnosticSummary(), "W") }
+    }
+
     @Synchronized private fun refresh(initial: CodecSettings? = null): Boolean {
         if (retired) return false
         val requested = initial ?: readSettings()
         val companion = SnapdragonGuard.aptxAdaptiveCompanionActive(properties)
         val next = requested.copy(unlockAptxAdaptive = requested.unlockAptxAdaptive && companion)
         runCatching { bridge.configure(next) }.onFailure {
-            settings = disabled
+            applySettings(disabled)
             cancelActivation()
             cancelRetry()
             context.diagnostic("native_configure", it.diagnosticSummary(), "E")
@@ -437,13 +462,14 @@ internal class A2dpHooks(
         val status = nativeStatus()
         val hasLhdcv5 = CodecPolicy.hasLhdcv5Gate(status)
         // 認識できなかったネイティブ経路に Java 側から新しい設定を渡さない。
-        settings = if (!status.contains("is_supported=1")) disabled else next.copy(
+        val effectiveSettings = if (!status.contains("is_supported=1")) disabled else next.copy(
             lhdcv5Supported = hasLhdcv5,
             unlockLhdcv5 = next.unlockLhdcv5 && hasLhdcv5,
             unlockAptxAdaptive = next.unlockAptxAdaptive && status.contains("aptx_ad_ready=1"),
             unlockOpus = next.unlockOpus && status.contains("create_codec=1"),
             offloadAptxHd = next.offloadAptxHd && status.contains("update_hal=1"),
         )
+        applySettings(effectiveSettings)
         if (!settings.masterEnabled || !settings.unlockAptxAdaptive) cancelRetry()
         pendingActivate.get()?.let {
             if (!settings.masterEnabled || (it.type == 5 && !settings.unlockAptxAdaptive)) cancelActivation(it)
@@ -452,6 +478,7 @@ internal class A2dpHooks(
         fun flag(request: Boolean, active: Boolean) = if (request == active) "$active" else "$active(requested=$request)"
         val effective = with(settings) {
             "master=${flag(requested.masterEnabled, masterEnabled)} " +
+                "lowLatency=${flag(requested.lowLatencyMode, lowLatencyEnabled)} " +
                 "ad=${flag(requested.unlockAptxAdaptive, masterEnabled && unlockAptxAdaptive)}(companion=$companion,ready=$ready) " +
                 "hd=${flag(requested.unlockAptxHd, masterEnabled && unlockAptxHd)}" +
                 "(offload=${flag(requested.offloadAptxHd, masterEnabled && unlockAptxHd && offloadAptxHd)}) " +
@@ -618,11 +645,20 @@ internal class A2dpHooks(
     @Synchronized fun install(initial: CodecSettings?, onReady: () -> Unit, onFinished: () -> Unit = {}) {
         if (retired) return onFinished()
         runCatching { refresh(initial) }.onFailure { context.hookError("refresh", it) }
-        val resolver = A2dpSymbols(loader)
         val direct = A2dpTarget.entries.mapNotNull { target ->
             resolver.lookup(target)?.let { target to it }
         }.toMap()
         attach(resolver, direct)
+        allowLatency?.let { method ->
+            val installed = registerAround("codec.AdapterService.allowLowLatencyAudio", method) { chain ->
+                if (retired || !settings.lowLatencyEnabled || chain.args[0] != false) return@registerAround chain.proceed()
+                if (latencyOverrideLogged.compareAndSet(false, true))
+                    context.diagnostic("low_latency_audio", "allowed=true")
+                chain.proceed(arrayOf(true, chain.args[1]))
+            }
+            if (installed) deoptimizeCallers("deopt.A2dpService.updateLowLatencyAudioSupport",
+                resolver.updateLowLatencyAudioSupportCallers())
+        }
         installPreferenceChecks(resolver)
         val supportCodec = resolver.supportCodec()
         resolver.peerSupportedCodec()?.let { method ->
@@ -744,7 +780,12 @@ internal class A2dpHooks(
             if (summaries.recordOffloading(summarize(output))) publish()
             output
         }
+        hook(A2dpTarget.STATUS) { chain, result ->
+            rememberService(chain.thisObject)
+            result
+        }
         hook(A2dpTarget.SUPPORTED) { chain, result ->
+            rememberService(chain.thisObject)
             val s = settings
             if (!s.masterEnabled) return@hook result
             val codecId = chain.args[0] as Int
@@ -755,6 +796,7 @@ internal class A2dpHooks(
             CodecPolicy.isOffloadSupportedCodec(s, codecId, result as Boolean, activeIndex)
         }
         hook(A2dpTarget.NEXT) { chain, result ->
+            rememberService(chain.thisObject)
             val s = settings
             if (result == true || !s.masterEnabled || !(s.offloadAac || s.offloadLdac || s.unlockAptxAdaptive)) return@hook result
             val peer = chain.args[1] as Int
@@ -763,6 +805,7 @@ internal class A2dpHooks(
             CodecPolicy.isOffloadSupportedNextCodec(s, false, peer, ldac, uhq)
         }
         hook(A2dpTarget.HQ) { chain, result ->
+            rememberService(chain.thisObject)
             val s = settings
             if (!s.masterEnabled) return@hook result
             val activeIndex = activeCodecIndex(chain.thisObject!!)
@@ -989,7 +1032,11 @@ internal class A2dpHooks(
         val value = requireNotNull(binding.value)
         val id = A2dpTarget.EVENT.id
         return registerAround(id, binding.method) { chain ->
-            if (retired || !settings.masterEnabled) return@registerAround chain.proceed()
+            if (retired) return@registerAround chain.proceed()
+            val helper = chain.thisObject
+            val service = helper.profileField("mService")
+            rememberService(service)
+            if (!settings.masterEnabled) return@registerAround chain.proceed()
             val event = chain.args[0]
             // 純正処理が mCurCodecId に保存する前に補正し、元の ID はこの呼び出しだけで保持する。
             val raw = runCatching {
@@ -1008,8 +1055,6 @@ internal class A2dpHooks(
                 val codecStatus = status.get(event) as? BluetoothCodecStatus ?: return@runCatching
                 val native = nativeStatus()
                 val counters = adaptiveCounters(native)
-                val helper = chain.thisObject
-                val service = helper.profileField("mService")
                 val active = activeDevice(service)
                 val device = event.profileField("device") as? BluetoothDevice ?: active.getOrNull()
                 val current = codecStatus.codecConfig?.let(::describe)

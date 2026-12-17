@@ -12,7 +12,8 @@ private const val NATIVE_STATUS_LIMIT = 8192
 internal fun String.persistentStatus() = substringBefore(";rva_offload_rsp=")
 
 private val playbackEvents = setOf("OFFLOAD_REQ", "OFFLOAD_RSP", "A2DP_STARTED", "HAL_START_REQ",
-    "HAL_UPD_CFG", "HAL_START_SES", "LDAC_HAL_FB", "QTI_START", "QTI_START_RSP", "QTI_STOP_RSP")
+    "HAL_UPD_CFG", "HAL_START_SES", "LDAC_HAL_FB", "QTI_START", "QTI_START_RSP", "QTI_STOP_RSP",
+    "QTI_MODE_RSP", "AD_LL_FB")
 
 internal fun String.persistentEvents() = lineSequence().filterNot {
     it.substringAfter("ms ", "").substringBefore(' ') in playbackEvents
@@ -88,23 +89,48 @@ internal data class Snapshot(
 // 旧版の報告やプロファイル初期化前の状態は未確認として扱う。
 internal fun Bundle.sinkMode(): Boolean? = if (containsKey("sinkMode")) getBoolean("sinkMode") else null
 
-internal fun settingsFrom(data: Bundle) = CodecSettings(
-    masterEnabled = data.getBoolean("masterEnabled", true),
-    unlockAptxAdaptive = data.getBoolean("unlockAptxAdaptive", false),
-    unlockAptxHd = data.getBoolean("unlockAptxHd", true),
-    unlockLhdcv5 = data.getBoolean("unlockLhdcv5", true),
-    unlockOpus = data.getBoolean("unlockOpus"),
-    a2dpSinkMode = data.getBoolean("a2dpSinkMode", false),
-    unlockSinkOpus = data.getBoolean(SINK_OPUS_KEY, false),
-    unlockSinkAac = data.getBoolean(SINK_AAC_KEY, true),
-    offloadAptxHd = data.getBoolean("offloadAptxHd", true),
-    offloadAac = data.getBoolean("offloadAac"),
-    offloadLdac = data.getBoolean("offloadLdac"),
-    preset = PriorityPreset.entries.find { it.name == data.getString("preset") } ?: PriorityPreset.STOCK_ORDER,
+internal fun settingsFrom(data: Bundle) = readCodecSettings(data::getBoolean, data.getString("preset"), data::getInt)
+
+internal fun readCodecSettings(
+    getBoolean: (String, Boolean) -> Boolean, presetName: String?, getInt: (String, Int) -> Int,
+) = CodecSettings(
+    lowLatencyMode = getBoolean("lowLatencyMode", false),
+    masterEnabled = getBoolean("masterEnabled", true),
+    unlockAptxAdaptive = getBoolean("unlockAptxAdaptive", false),
+    unlockAptxHd = getBoolean("unlockAptxHd", true),
+    unlockLhdcv5 = getBoolean("unlockLhdcv5", true),
+    unlockOpus = getBoolean("unlockOpus", false),
+    a2dpSinkMode = getBoolean("a2dpSinkMode", false),
+    unlockSinkOpus = getBoolean(SINK_OPUS_KEY, false),
+    unlockSinkAac = getBoolean(SINK_AAC_KEY, true),
+    offloadAptxHd = getBoolean("offloadAptxHd", true),
+    offloadAac = getBoolean("offloadAac", false),
+    offloadLdac = getBoolean("offloadLdac", false),
+    preset = PriorityPreset.entries.find { it.name == presetName } ?: PriorityPreset.STOCK_ORDER,
     custom = CodecPolicy.defaults.filterKeys { it != 9 }.mapValues { (index, value) ->
-        CodecPolicy.clamp(data.getInt("priority_$index", value))
+        CodecPolicy.clamp(getInt("priority_$index", value))
     },
 )
+
+// 保存先とプロセス間の受け渡しで同じキーと値を使う。
+internal fun CodecSettings.writeSettings(
+    putBoolean: (String, Boolean) -> Unit, putString: (String, String) -> Unit, putInt: (String, Int) -> Unit,
+) {
+    putBoolean("lowLatencyMode", lowLatencyMode)
+    putBoolean("masterEnabled", masterEnabled)
+    putBoolean("unlockAptxHd", unlockAptxHd)
+    putBoolean("unlockAptxAdaptive", unlockAptxAdaptive)
+    putBoolean("unlockLhdcv5", unlockLhdcv5)
+    putBoolean("unlockOpus", unlockOpus)
+    putBoolean("a2dpSinkMode", a2dpSinkMode)
+    putBoolean(SINK_OPUS_KEY, unlockSinkOpus)
+    putBoolean(SINK_AAC_KEY, unlockSinkAac)
+    putBoolean("offloadAptxHd", offloadAptxHd)
+    putBoolean("offloadAac", offloadAac)
+    putBoolean("offloadLdac", offloadLdac)
+    putString("preset", preset.name)
+    custom.forEach { (index, priority) -> putInt("priority_$index", CodecPolicy.clamp(priority)) }
+}
 
 internal class ConfigStore(context: Context) {
     // 初回ロック解除前も同じ設定を参照し、診断用の保存先とは分離する。
@@ -115,38 +141,14 @@ internal class ConfigStore(context: Context) {
     fun read() = Bundle().apply {
         val values = prefs.all
         val s = settingsFrom(bundleOfValues(values))
-        putBoolean("masterEnabled", s.masterEnabled)
-        putBoolean("unlockAptxHd", s.unlockAptxHd)
-        putBoolean("unlockAptxAdaptive", s.unlockAptxAdaptive)
-        putBoolean("unlockLhdcv5", s.unlockLhdcv5)
-        putBoolean("unlockOpus", s.unlockOpus)
-        putBoolean("a2dpSinkMode", s.a2dpSinkMode)
-        putBoolean(SINK_OPUS_KEY, s.unlockSinkOpus)
-        putBoolean(SINK_AAC_KEY, s.unlockSinkAac)
-        putBoolean("offloadAptxHd", s.offloadAptxHd)
-        putBoolean("offloadAac", s.offloadAac)
-        putBoolean("offloadLdac", s.offloadLdac)
-        putString("preset", s.preset.name)
-        s.custom.forEach { (index, priority) -> putInt("priority_$index", priority) }
+        s.writeSettings(::putBoolean, ::putString, ::putInt)
         putLong(RESET_EPOCH, values[RESET_EPOCH] as? Long ?: 0L)
     }
 
     fun save(s: CodecSettings) {
-        prefs.edit().apply {
-            putBoolean("masterEnabled", s.masterEnabled)
-            putBoolean("unlockAptxHd", s.unlockAptxHd)
-            putBoolean("unlockAptxAdaptive", s.unlockAptxAdaptive)
-            putBoolean("unlockLhdcv5", s.unlockLhdcv5)
-            putBoolean("unlockOpus", s.unlockOpus)
-            putBoolean("a2dpSinkMode", s.a2dpSinkMode)
-            putBoolean(SINK_OPUS_KEY, s.unlockSinkOpus)
-            putBoolean(SINK_AAC_KEY, s.unlockSinkAac)
-            putBoolean("offloadAptxHd", s.offloadAptxHd)
-            putBoolean("offloadAac", s.offloadAac)
-            putBoolean("offloadLdac", s.offloadLdac)
-            putString("preset", s.preset.name)
-            s.custom.forEach { (index, priority) -> putInt("priority_$index", CodecPolicy.clamp(priority)) }
-        }.apply()
+        val editor = prefs.edit()
+        s.writeSettings(editor::putBoolean, editor::putString, editor::putInt)
+        editor.apply()
     }
 
     fun reset() = synchronized(reports) {

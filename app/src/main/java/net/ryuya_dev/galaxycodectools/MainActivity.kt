@@ -248,6 +248,10 @@ class MainActivity : AppCompatActivity() {
         val master = card().toggle(getString(R.string.master), R.string.master_hint, settings.masterEnabled) {
             save(settings.copy(masterEnabled = it))
         }
+        val latency = card()
+        latency.toggle(getString(R.string.low_latency_mode), R.string.low_latency_hint, settings.lowLatencyMode) {
+            save(settings.copy(lowLatencyMode = it))
+        }
         val sink = card(R.string.sink_title)
         val sinkMode = sink.toggle(getString(R.string.sink_mode), R.string.sink_mode_hint, settings.a2dpSinkMode) {
             save(settings.copy(a2dpSinkMode = it))
@@ -366,7 +370,7 @@ class MainActivity : AppCompatActivity() {
                 if (settingsBlocked) append("\n${getString(R.string.settings_blocked)}")
             }
             master.isEnabled = supported
-            listOf(sink, unlock, offload, priority).forEach { panel ->
+            listOf(latency, sink, unlock, offload, priority).forEach { panel ->
                 panel.enableTree(supported && master.isChecked)
             }
             // 一括設定の後で、主スイッチに依存しない追加モジュールの操作可否を反映する。
@@ -388,7 +392,7 @@ class MainActivity : AppCompatActivity() {
         val group = RadioGroup(this)
         panel.addView(group, -1, -2)
         val custom = column()
-        val options = listOf(R.string.stock_order, R.string.universal, R.string.custom)
+        val options = listOf(R.string.stock_order, R.string.universal, R.string.low_latency_preset, R.string.custom)
         PriorityPreset.entries.forEach { preset ->
             group.addView(MaterialRadioButton(this).apply {
                 id = View.generateViewId()
@@ -442,6 +446,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun save(next: CodecSettings, showMessage: Boolean = true) {
         if (next == settings) return
+        val latencyChanged = settings.lowLatencyMode != next.lowLatencyMode
         val sinkChanged = settings.a2dpSinkMode != next.a2dpSinkMode ||
             settings.sinkCodecs != next.sinkCodecs
         val previous = DiagnosticReportBuilder.settingsFields(settings)
@@ -453,7 +458,11 @@ class MainActivity : AppCompatActivity() {
         if (showMessage) update(store.snapshot())
         if (requestRefresh().isFailure) return
         if (showMessage) {
-            message(if (sinkChanged) R.string.sink_saved else R.string.restart)
+            message(when {
+                latencyChanged -> R.string.low_latency_saved
+                sinkChanged -> R.string.sink_saved
+                else -> R.string.restart
+            })
         } else {
             scroll.postDelayed(reminder, 750)
         }

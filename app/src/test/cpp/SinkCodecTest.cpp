@@ -609,10 +609,20 @@ void checkPlaybackHooks() {
   transport[0x10] = 8;
   transport[0x68] = 4;
   auto setRate = [&](int rate) { std::memcpy(transport + 0x28, &rate, sizeof(rate)); };
+  resetAptxAdaptiveNegotiation();
+  setAptxAdaptiveLowLatency(true);
   setRate(48000);
+  originalStartSession = [](void *) { return -16; };
+  assert(halClientStartSessionHook(client) == -16 && !adaptiveDiagSnapshot().llFallback);
   originalStartSession = [](void *) { return -71; };
+  setRate(96000);
+  assert(halClientStartSessionHook(client) == -71 && !adaptiveDiagSnapshot().llFallback);
+  setRate(48000);
   assert(halClientUpdateAudioConfigHook(client, transport + 8));
   assert(halClientStartSessionHook(client) == -71);
+  assert(adaptiveDiagSnapshot().llFallback && !shouldUseAptxAdaptiveLowLatency(48000));
+  assert(std::strstr(nativeEvents.read().data(), "AD_LL_FB reason=hal_start"));
+  setAptxAdaptiveLowLatency(false);
   readStatus();
   assert(status.size() < 6144);
   assert(status.find("hal_upd_cfg_atag=1;hal_upd_cfg_ctype=8;hal_upd_cfg_stag=4;"
@@ -953,7 +963,7 @@ void checkQtiCommands() {
   static VscCb completion{};
   static unsigned calls{}, replies{};
   static uint16_t opcode{}, replyOpcode{};
-  static uint8_t subop{}, replyStatus{}, replySubop{};
+  static uint8_t subop{}, replyStatus{}, replySubop{}, buffer{}, modeByte{};
   static auto reply = +[](VscComplete *p) {
     assert(qtiMutex.try_lock());
     qtiMutex.unlock();
@@ -973,9 +983,12 @@ void checkQtiCommands() {
     if (op != 0xfc0a) return;
     if (subop == 10) {
       assert(len == 66 && buf[1] == 10 && buf[9] == 2 && buf[22] == 42 && cb);
+      buffer = buf[20];
     } else if (subop == 0x13) {
-      const uint8_t mode[]{0x13, 1, 5, 2, 0, 0x10};
-      assert(!cb && len == 6 && !std::memcmp(buf, mode, 6));
+      const uint8_t prefix[]{0x13, 1, 5, 2, 0};
+      assert(len == 6 && !std::memcmp(buf, prefix, sizeof(prefix)));
+      modeByte = buf[5];
+      assert((modeByte == 0x10 && !cb) || (modeByte == 0x20 && cb == qtiModeResponseCb));
     } else {
       assert(len == 2 && subop == 5 && !buf[1] && cb);
     }
@@ -1011,7 +1024,7 @@ void checkQtiCommands() {
   std::copy(wire.begin(), wire.end(), tlv.begin() + 1);
   assert(captureAptxAdaptivePeerTlv(tlv.data(), tlv.size(), 3));
   begin();
-  assert(opcode == 0xfc0a && subop == 10 && qtiStartPending);
+  assert(opcode == 0xfc0a && subop == 10 && qtiStartPending && buffer == 150);
   finish(0);
   assert(subop == 0x13 && replies == 1 && replyOpcode == 0xfd5d && !replyStatus && replySubop == 1);
   unlockAptxAdaptive = false;
@@ -1066,6 +1079,77 @@ void checkQtiCommands() {
   readStatus();
   assert(status.find("qti_offload_start_hits=6;qti_offload_start_fail=2;qti_offload_stop_hits=4;"
                      "qti_offload_last_status=0x0;") != status.npos);
+
+  auto enable = [](bool on) {
+    Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureLowLatency(nullptr, nullptr, on);
+  };
+  enable(true);
+  begin();
+  assert(buffer == 80);
+  finish(0);
+  assert(modeByte == 0x20);
+  before = calls;
+  finish(0);
+  assert(calls == before && !adaptiveDiagSnapshot().llFallback);
+  readStatus();
+  assert(status.find("aptx_ad_ll_req=1;aptx_ad_ll_active=1;aptx_ad_ll_fb=0;") != status.npos);
+
+  // 設定を入れ直した後に届いた前回の応答は、今回の交渉に反映しない。
+  begin();
+  finish(0);
+  enable(false);
+  enable(true);
+  before = calls;
+  finish(0x12);
+  assert(calls == before && !adaptiveDiagSnapshot().llFallback);
+  begin();
+  finish(0);
+  before = calls;
+  finish(0x0c);
+  assert(calls == before + 1 && modeByte == 0x10 && !completion);
+  assert(std::strstr(nativeEvents.read().data(), "QTI_MODE_RSP st=0c"));
+  assert(std::strstr(nativeEvents.read().data(), "AD_LL_FB reason=vsc_mode st=0c"));
+  readStatus();
+  const auto ll = status.find("aptx_ad_ll_req=1;aptx_ad_ll_active=0;aptx_ad_ll_fb=1;aptx_ad_ll_fb_hits=");
+  assert(ll != status.npos && ll > status.find("rva_offload_rsp="));
+  assert(status.find("qti_mode_last_status=0xc;", ll) != status.npos);
+  begin();
+  assert(buffer == 150);
+  finish(0);
+  assert(modeByte == 0x10 && !completion);
+  halt();
+  finish(0);
+
+  enable(false);
+  enable(true);
+  begin();
+  assert(buffer == 80);
+  finish(0x12);
+  assert(adaptiveDiagSnapshot().llFallback && !qtiOwned);
+  assert(std::strstr(nativeEvents.read().data(), "AD_LL_FB reason=vsc_start st=12"));
+  begin();
+  assert(buffer == 150);
+  finish(0);
+  assert(modeByte == 0x10);
+  enable(false);
+  enable(true);
+  begin();
+  finish(0);
+  assert(modeByte == 0x20);
+  // STOP 待ちの間に遅れて届いたモード拒否では再送しない。
+  const auto late = completion;
+  halt();
+  before = calls;
+  late(nullptr);
+  assert(calls == before && qtiStopPending && adaptiveDiagSnapshot().llFallback);
+  finish(0);
+  enable(false);
+  enable(true);
+  begin();
+  resetAptxAdaptiveNegotiation("disconnected");
+  finish(0x12);
+  assert(!adaptiveDiagSnapshot().llFallback && !qtiOwned);
+  enable(false);
 }
 }
 

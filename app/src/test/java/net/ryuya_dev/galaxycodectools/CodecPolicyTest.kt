@@ -108,6 +108,17 @@ class CodecPolicyTest {
         assertEquals(-1, policy.priority(defaults.copy(unlockAptxHd = false), 3))
     }
 
+    @Test fun lowLatencyPresetPreservesUnlockAndLegacyGates() {
+        val s = all.copy(unlockAptxAdaptive = true, preset = PriorityPreset.LOW_LATENCY)
+        assertFalse(s.lowLatencyMode)
+        assertEquals(listOf(8501, 2001, 9001, 4001, 1501, 9004, 4501, 9002, 8001, 0), policy.priorities(s))
+        assertEquals(listOf(5, 7, 2, 0, 8, 6, 3, 1, 4), (0..8).sortedByDescending { policy.priority(s, it) })
+        val locked = s.copy(unlockAptxAdaptive = false, unlockAptxHd = false, unlockLhdcv5 = false, unlockOpus = false)
+        for (index in listOf(3, 5, 6, 7)) assertEquals(-1, policy.priority(locked, index))
+        for (index in 7..9) assertEquals(321, policy.priority(s, index, 321, lhdcv5Supported = false))
+        assertEquals(policy.priorities(defaults), policy.priorities(defaults.copy(lowLatencyMode = true)))
+    }
+
     @Test fun presetsAndBounds() {
         val hq = all.copy(preset = PriorityPreset.UNIVERSAL_HQ)
         assertEquals(listOf(1001, 2001, 3001, 9001, 9003, -1, 4501, 9002, 8001, 0), policy.priorities(hq))

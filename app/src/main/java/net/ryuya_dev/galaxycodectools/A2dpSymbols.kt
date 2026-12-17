@@ -11,6 +11,7 @@ import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 
 private const val CONFIG = "A2dpCodecConfig"
+private const val ADAPTER = "com.android.bluetooth.btservice.AdapterService"
 private const val SERVICE = "A2dpService"
 private const val EVENT_TYPE = "com.android.bluetooth.a2dp.A2dpStackEvent"
 
@@ -69,6 +70,17 @@ internal class A2dpSymbols(private val loader: ClassLoader) {
                 !Modifier.isAbstract(it.modifiers) && !it.isBridge
         }?.apply { isAccessible = true }
     }.getOrNull()
+
+    fun allowLowLatencyAudio() = optionalMethod(ADAPTER, "allowLowLatencyAudio",
+        java.lang.Boolean.TYPE, java.lang.Boolean.TYPE, BluetoothDevice::class.java)
+
+    fun updateLowLatencyAudioSupportCallers(): List<Executable> = listOfNotNull(optionalMethod(
+        A2dpTarget.STATUS.className, "updateLowLatencyAudioSupport", Void.TYPE, BluetoothDevice::class.java))
+
+    fun getAdapterService(service: Any? = null, helper: Any? = null): Any? =
+        helper.profileField("mAdapterService") ?: service.profileCall("getAdapterService")
+            ?: service.profileField("mAdapterService")
+            ?: runCatching { optionalMethod(ADAPTER, "getAdapterService", null, static = true)?.invoke(null) }.getOrNull()
 
     fun currentPeerCodec() = optionalMethod(A2dpTarget.STATUS.className, "isCurrentPeerCodec",
         java.lang.Boolean.TYPE, BluetoothDevice::class.java, Integer.TYPE, BluetoothCodecConfig::class.java)

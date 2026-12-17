@@ -12,7 +12,8 @@ internal object DiagnosticReportBuilder {
 
     fun settingsFields(settings: CodecSettings) = with(settings) {
         linkedMapOf(
-            "masterEnabled" to masterEnabled, "unlockAptxHd" to unlockAptxHd,
+            "masterEnabled" to masterEnabled, "lowLatencyMode" to lowLatencyMode,
+            "unlockAptxHd" to unlockAptxHd,
             "unlockAptxAdaptive" to unlockAptxAdaptive,
             "unlockLhdcv5" to unlockLhdcv5, "unlockOpus" to unlockOpus,
             "offloadAptxHd" to offloadAptxHd, "offloadAac" to offloadAac, "offloadLdac" to offloadLdac,
@@ -34,6 +35,8 @@ internal object DiagnosticReportBuilder {
             .firstOrNull { it.startsWith("${SnapdragonGuard.COMPANION_PROC}=") }
             ?.substringAfter('=')?.trim()?.ifBlank { null } ?: status["aptx_ad_hal_proc"]?.trim()
         if (process == "unpatched_in_proc") add("hal_process_unpatched")
+        if (status["aptx_ad_ll_fb"] == "1")
+            add("adaptive_ll_fallback_to_hq(st=${status["qti_mode_last_status"] ?: "0x0"})")
         if (hits("hal_start_ses_fail") > 0) {
             add(buildString {
                 if (status["hal_start_ses_ctype"] == "5") append("ldac_")

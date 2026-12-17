@@ -19,7 +19,7 @@ Galaxy Codec Tools は、Snapdragon 搭載 Samsung Galaxy 向けの Vector（lib
   - **LDAC オフロードは既定でオフです。** SM-S948Q の純正 HAL は `IsOffloadLdacConfigurationValid` で `qualityIndex=HIGH` だけを許可するため、ほかの音質ではセッション開始に失敗して無音になります。Companion の LDAC 修正を適用すると、HAL が HIGH / MID / LOW / ABR の全 4 種を受け付けます。未導入・再起動前でも、対応する Bluetooth 実装では HAL の拒否時（`rc=-71`）に指定ビットレートを保ったまま品質タグを HIGH に変えて一度だけ自動で再試行します。この場合、ABR の自動調整は働きません。音切れや無音が続く場合はオフにしてください。
   - Opus / LHDC v5 を Samsung BigData が `CODEC_SBC` と誤分類した場合は ID を自動補正し、AudioFlinger が誤ったオフロードセッションを開いて無音になるのを防ぎます。
 - **コーデック優先度プリセット＆カスタム順序**
-  - 「純正順（解放のみ）」「汎用高音質優先」「カスタム」から選べます。「汎用高音質優先」では aptX Adaptive / LDAC / LHDC v5 / aptX HD を SSC より優先し、「カスタム」ではコーデックごとに優先度を指定できます。
+  - 「純正順（解放のみ）」「汎用高音質優先」「低遅延優先」「カスタム」から選べます。「低遅延優先」は aptX Adaptive ＞ LHDC v5 ＞ aptX ＞ SBC ＞ SSC ＞ Opus ＞ aptX HD ＞ AAC ＞ LDAC の順で、低遅延モードとは独立した設定です。「汎用高音質優先」では aptX Adaptive / LDAC / LHDC v5 / aptX HD を SSC より優先し、「カスタム」ではコーデックごとに優先度を指定できます。
 - **開発者向けオプションのコーデック一覧表示（`com.android.settings`）**
   - 開発者向けオプションの「Bluetooth オーディオコーデック」に端末側で利用できるコーデックを表示します。接続先が対応していないものは `（非対応）` と表示され、グレーアウトして選択できません。
 - **Bluetooth 受信側（A2DP Sink）モード（送信側と共存・Bluetooth の再起動不要）**
@@ -86,7 +86,7 @@ ADSP への入力は全レートで **24 ビット PCM 固定**です。ADSP は
 - **aptX Lossless（真のロスレス伝送、`STATE_ENCLEVEL_5_LOSSLESS`、最大約 1.2 Mbps）は非対応です。** R2.2 HAL が有効なら、対応イヤホンで開発者向けオプションから **44.1 kHz** を選んで再生できます。aptX Adaptive（R2.2/R3）は通常の BR/EDR 上で高ビットレートの非可逆伝送を行い、ロスレス段階には到達しません。「診断」の 44.1 kHz カウンターは、この周波数で HAL を設定した回数だけを示します。
 - **QHS（Qualcomm High Speed Link）は非対応です。** 検証した Galaxy の Bluetooth コントローラ（WCN7881）では、署名済みファームウェアと SoftSKU ライセンスによる制限で `QCM_HCI` / `QLE_HCI` が無効です。ホストからの HCI VSC（`0xFC51`）送信や未署名の NVM の変更でも有効化できません。
 - **aptX Adaptive のその他の制限**
-  - HQ 固定で、LL（Low Latency / 低遅延モード）には切り替えられません。ABR（適応ビットレート）には対応します。
+  - 通常は HQ 固定で、ABR（適応ビットレート）に対応します。設定の「低遅延モード（実験的）」（既定はオフ）をオンにすると、Bluetooth スタックの `LOW_LATENCY` パスを許可し、48 kHz で LL（Low Latency）を優先します。44.1 / 96 kHz と互換モードでは HQ を使います。モード変更が拒否されると直ちに HQ を再要求し、開始に失敗した場合は次の再試行・再構成から自動で HQ に戻ります。音切れやノイズが増える場合はオフにしてください。
   - TWS+（旧 Qualcomm TrueWireless Stereo Plus、左右独立の 2 リンク）とモノラル専用機器は非対応です。単一リンクの Joint Stereo / TWS Stereo / Stereo / Dual Mono のみ対応します。
   - SW エンコード、A2DP Sink（受信側）での aptX Adaptive、aptX Voice（通話時の SWB）は非対応です。
 

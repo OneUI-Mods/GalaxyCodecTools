@@ -60,6 +60,8 @@ uint64_t monotonicNowMs() {
 void resetNegotiationLocked(const char *reason, bool keepSelection = false) {
   const auto prev = diag.compatLevel;
   diag.compatLevel = 0;
+  ++diag.llEpoch;
+  diag.llFallback = diag.llActive = false;
   if (!keepSelection) {
     diag.negotiatedFeatures = 0;
     diag.negotiatedRateHz = 0;
@@ -333,6 +335,39 @@ AdaptiveDiagSnapshot adaptiveDiagSnapshot() {
   return diag;
 }
 
+void setAptxAdaptiveLowLatency(bool enabled) {
+  std::lock_guard lock(diagMutex);
+  if (enabled == diag.llRequested) return;
+  ++diag.llEpoch;
+  if (enabled) diag.llFallback = false;
+  else diag.llActive = false;
+  diag.llRequested = enabled;
+}
+
+bool shouldUseAptxAdaptiveLowLatency(int rateHz, uint64_t *epoch) {
+  std::lock_guard lock(diagMutex);
+  const bool ll = diag.useLl(rateHz);
+  if (epoch) *epoch = ll ? diag.llEpoch : 0;
+  return ll;
+}
+
+// 切断や設定の入れ直しより前の応答で、次の交渉を HQ に固定しない。
+bool triggerAptxAdaptiveLlFallback(const char *reason, uint8_t status, uint64_t epoch) {
+  std::lock_guard lock(diagMutex);
+  if ((epoch && epoch != diag.llEpoch) || !diag.llRequested) return false;
+  if (diag.llFallback) return true;
+  diag.llFallback = true;
+  diag.llActive = false;
+  ++diag.llFallbackHits;
+  recordEvent("AD_LL_FB", "reason=%s st=%02x", reason, unsigned(status));
+  return true;
+}
+
+void noteAptxAdaptiveLlMode(uint64_t epoch) {
+  std::lock_guard lock(diagMutex);
+  if (epoch == diag.llEpoch) diag.llActive = diag.useLl(48000);
+}
+
 void resetAptxAdaptiveNegotiation(const char *reason) {
   std::lock_guard lock(diagMutex);
   resetNegotiationLocked(reason);
@@ -346,6 +381,7 @@ uint8_t noteAptxAdaptiveAvdtResult(bool rejected, uint8_t errCode, uint8_t errPa
   if (rejected) lastRejectMs = nowMs ? nowMs : monotonicNowMs();
   if (rejected && diag.compatLevel < 2) {
     ++diag.compatLevel;
+    diag.llActive = false;
     recordEvent("AD_COMPAT", "level=%u rej=%02x/%02x", unsigned(diag.compatLevel),
                 unsigned(errCode), unsigned(errParam));
   } else if (!rejected && diag.compatLevel > 0) {
@@ -432,8 +468,7 @@ AdaptiveWireInfo buildAptxAdaptiveWireOta(const uint8_t *compactInfo, bool isCap
   return buildWireLocked(compactInfo, isCapability, r22Enabled);
 }
 
-static AdaptiveWireInfo offloadWire(bool r22Enabled) {
-  std::lock_guard lock(diagMutex);
+static AdaptiveWireInfo offloadWireLocked(bool r22Enabled) {
   if (selectedValid && selectedWire[0] == avdtAdaptiveCodecLen && isAptxAdaptiveCodecInfo(selectedWire.data()))
     return selectedWire;
   // 送受信を観測できなかった場合だけ、交渉済みの値から診断状態を変更せずに再構築する。
@@ -449,11 +484,12 @@ static AdaptiveWireInfo offloadWire(bool r22Enabled) {
 }
 
 size_t buildQtiAptxAdaptiveOffloadStart(const uint8_t *stdCmd, size_t stdLen, uint8_t *outCmd,
-                                      size_t outCap, bool r22Enabled) {
+                                      size_t outCap, bool r22Enabled, uint64_t *llEpoch) {
   if (!stdCmd || stdLen != 57 || stdCmd[0] != 1 || !outCmd || outCap < 66) return 0;
   const auto mtu = read<uint16_t>(stdCmd, 23);
   if (mtu > 65523) return 0;
-  const auto wire = offloadWire(r22Enabled);
+  std::lock_guard lock(diagMutex);
+  const auto wire = offloadWireLocked(r22Enabled);
   if (wire[0] != avdtAdaptiveCodecLen || !isAptxAdaptiveCodecInfo(wire.data())) return 0;
   const auto rate = wire[9] & 0xf0;
   uint8_t cmd[66]{0x0a, 10, 0, 10, 0, 0, 0, stdCmd[7], 2};
@@ -461,7 +497,9 @@ size_t buildQtiAptxAdaptiveOffloadStart(const uint8_t *stdCmd, size_t stdLen, ui
   std::memcpy(cmd + 11, stdCmd + 19, 4);
   write(cmd, 15, static_cast<uint16_t>(mtu + 12));
   cmd[17] = 1;
-  cmd[20] = 150;
+  const bool useLl = rate == 0x10 && diag.useLl(48000);
+  cmd[20] = useLl ? 80 : 150;
+  if (llEpoch) *llEpoch = useLl ? diag.llEpoch : 0;
   std::copy(wire.begin(), wire.end(), cmd + 22);
   std::memcpy(outCmd, cmd, sizeof(cmd));
   return sizeof(cmd);
@@ -601,8 +639,11 @@ bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAll
   write(hal, 0x18, rate.hz);
   write(hal, 0x1c, channelMode);
   hal[0x20] = adaptivePcmBits;
-  write(hal, 0x24, 0x1000);
-  write(hal, 0x28, Ttp{20, 50, 20, 50, 20, 50});
+  std::lock_guard lock(diagMutex);
+  const bool useLl = diag.useLl(rate.hz);
+  const auto mode = useLl ? 0x2000u : 0x1000u;
+  write(hal, 0x24, mode);
+  write(hal, 0x28, useLl ? Ttp{20, 40, 20, 50, 20, 50} : Ttp{20, 50, 20, 50, 20, 50});
   // オフロード側が最上位ビットを反転して復元するのは TTP だけ。
   const auto packed = negotiatedTtp.load();
   Ttp ttp{};
@@ -613,12 +654,12 @@ bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAll
   write(hal, 0x48, data + sinkCaps.size());
   write(hal, 0x50, data + sinkCaps.size());
   write(hal, 0x58, 4);
-  std::lock_guard lock(diagMutex);
+  diag.llActive = useLl;
   diag.halChannelMode = channelMode;
   diag.halFeatures = halFeatures;
   diag.halCapExtVer = sinkCaps[0];
-  recordEvent("AD_HAL_CFG", "hz=%d ch=%d mtu=%d tag=%d ver=%u features=%08x",
-              rate.hz, channelMode, effectiveMtu, tag, unsigned(sinkCaps[0]), halFeatures);
+  recordEvent("AD_HAL_CFG", "hz=%d ch=%d mtu=%d tag=%d ver=%u features=%08x mode=%x",
+              rate.hz, channelMode, effectiveMtu, tag, unsigned(sinkCaps[0]), halFeatures, mode);
   return true;
 }
 }

@@ -1,6 +1,6 @@
 package net.ryuya_dev.galaxycodectools
 
-internal enum class PriorityPreset { STOCK_ORDER, UNIVERSAL_HQ, CUSTOM }
+internal enum class PriorityPreset { STOCK_ORDER, UNIVERSAL_HQ, LOW_LATENCY, CUSTOM }
 
 internal data class CodecSettings(
     val masterEnabled: Boolean = true,
@@ -16,10 +16,12 @@ internal data class CodecSettings(
     val a2dpSinkMode: Boolean = false,
     val unlockSinkOpus: Boolean = false,
     val unlockSinkAac: Boolean = true,
+    val lowLatencyMode: Boolean = false,
     // ネイティブの探索結果。ユーザー設定としては保存しない。
     val lhdcv5Supported: Boolean = true,
 ) {
     val sscIndex get() = if (lhdcv5Supported) 8 else 7
+    val lowLatencyEnabled get() = masterEnabled && lowLatencyMode
     val sinkEnabled get() = masterEnabled && a2dpSinkMode
 }
 
@@ -30,6 +32,10 @@ internal object CodecPolicy {
     // 純正順では SSC を最優先に保ち、aptX Adaptive を LHDC v5 と LDAC より上に置く。
     val defaults = stock + mapOf(3 to 4001, 5 to 6001, 6 to 4501)
     private val universal = mapOf(5 to 9004, 4 to 9003, 7 to 9002, 3 to 9001, 8 to 8001)
+
+    private val lowLatency = mapOf(
+        5 to 9004, 7 to 9002, 2 to 9001, 0 to 8501, 8 to 8001, 6 to 4501, 3 to 4001, 1 to 2001, 4 to 1501,
+    )
 
     // サービス側のマスクは上記の番号と別体系。
     const val CODEC_SBC = 0
@@ -79,6 +85,7 @@ internal object CodecPolicy {
         return when (s.preset) {
             PriorityPreset.STOCK_ORDER -> baseline
             PriorityPreset.UNIVERSAL_HQ -> universal[index] ?: baseline
+            PriorityPreset.LOW_LATENCY -> lowLatency[index] ?: baseline
             PriorityPreset.CUSTOM -> clamp(s.custom[index] ?: defaults.getValue(index))
         }
     }

@@ -25,6 +25,9 @@ struct AdaptiveDiagSnapshot {
   uint8_t halCapExtVer{};
   bool peerHasExt{}, peerR22Cap{};
   uint8_t compatLevel{};
+  bool llRequested{}, llFallback{}, llActive{};
+  uint64_t llFallbackHits{}, llEpoch{1};
+
   uint8_t peerCapExtVer{}, negotiatedMode{};
   uint32_t peerSupFeatures{}, negotiatedFeatures{};
   int negotiatedRateHz{};
@@ -33,9 +36,17 @@ struct AdaptiveDiagSnapshot {
   uint8_t peerRawLosc{}, peerRawSigId{};
   size_t peerRawLen{}, txRawLen{};
   AdaptiveWireInfo peerRawBytes{}, txRawBytes{};
+
+  bool useLl(int rateHz) const {
+    return llRequested && !llFallback && compatLevel == 0 && rateHz == 48000;
+  }
 };
 
 AdaptiveDiagSnapshot adaptiveDiagSnapshot();
+void setAptxAdaptiveLowLatency(bool enabled);
+bool shouldUseAptxAdaptiveLowLatency(int rateHz, uint64_t *epoch = nullptr);
+bool triggerAptxAdaptiveLlFallback(const char *reason, uint8_t status, uint64_t epoch = 0);
+void noteAptxAdaptiveLlMode(uint64_t epoch);
 void resetAptxAdaptiveNegotiation(const char *reason = "reset");
 bool isAptxAdaptiveCapabilityInfo(const uint8_t *info);
 bool isCapabilityTlv(const uint8_t *p, size_t len);
@@ -44,7 +55,7 @@ uint8_t noteAptxAdaptiveAvdtResult(bool rejected, uint8_t errCode, uint8_t errPa
 bool captureAptxAdaptivePeerTlv(const uint8_t *tlv, size_t len, uint8_t sigId, uint64_t nowMs = 0);
 AdaptiveWireInfo buildAptxAdaptiveWireOta(const uint8_t *compactInfo, bool isCapability, bool r22Enabled);
 size_t buildQtiAptxAdaptiveOffloadStart(const uint8_t *stdCmd, size_t stdLen, uint8_t *outCmd,
-                                      size_t outCap, bool r22Enabled);
+                                      size_t outCap, bool r22Enabled, uint64_t *llEpoch = nullptr);
 bool expandAptxAdaptiveAvdtTlv(uint8_t *start, uint8_t **endPtr, size_t maxTotalBytes, bool r22Enabled);
 
 struct AdaptiveLayout {

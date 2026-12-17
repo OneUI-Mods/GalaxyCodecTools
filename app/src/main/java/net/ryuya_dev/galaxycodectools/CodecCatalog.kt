@@ -94,7 +94,7 @@ internal object CodecCatalog {
             R.string.stock_opus, R.string.change_opus),
         CodecEntry("SSC / SSC UHQ", 8, Category.STOCK_ENHANCEABLE, "88–512¹", "48 / 96", "24", "ADSP / SW",
             R.string.stock_ssc, R.string.change_ssc),
-        CodecEntry("aptX Adaptive", 5, Category.UNLOCKABLE, "276–420", "44.1 / 48 / 96", "24", "ADSP (Companion)",
+        CodecEntry("aptX Adaptive", 5, Category.UNLOCKABLE, "276–420", "44.1 / 48 / 96", "24", "ADSP (Companion) · HQ / LL (48 kHz)",
             R.string.stock_adaptive, R.string.change_adaptive),
         // R2.2 の 44.1 kHz 設定はロスレス伝送を示さない。
         CodecEntry("aptX Lossless", null, Category.UNSUPPORTED, "up to 1200", "44.1", "24", "ADSP + QHS (Unsupported)",

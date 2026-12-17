@@ -18,6 +18,7 @@ class A2dpSymbolsTest {
 
     private abstract class Service() : Source<List<String>> {
         constructor(enabled: Boolean) : this() { if (enabled) start() }
+        fun updateLowLatencyAudioSupport(device: BluetoothDevice) = Unit
         fun isCurrentPeerCodec(device: BluetoothDevice, type: Int, config: BluetoothCodecConfig?) = config != null
         fun getSupportCodec(device: BluetoothDevice, type: Int) = type
         fun isPeerSupportedCodec(device: BluetoothDevice, type: Int) = type == device.hashCode()
@@ -90,6 +91,22 @@ class A2dpSymbolsTest {
         }
     }
 
+    private class Adapter {
+        fun allowLowLatencyAudio(allowed: Boolean, device: BluetoothDevice) = allowed
+        companion object {
+            val instance = Adapter()
+            @JvmStatic fun getAdapterService() = instance
+        }
+    }
+
+    @Test fun resolvesOptionalLatencyGateAndCaller() {
+        assertEquals(Adapter::class.java.getDeclaredMethod("allowLowLatencyAudio",
+            java.lang.Boolean.TYPE, BluetoothDevice::class.java), symbols.allowLowLatencyAudio())
+        assertEquals(listOf(Service::class.java.getDeclaredMethod("updateLowLatencyAudioSupport",
+            BluetoothDevice::class.java)), symbols.updateLowLatencyAudioSupportCallers())
+        assertEquals(Adapter.instance, symbols.getAdapterService())
+    }
+
     @Test fun resolvesOptionalPeerCheckAndCaller() {
         val service = Service::class.java
         assertEquals(service.getDeclaredMethod("isPeerSupportedCodec", BluetoothDevice::class.java, Integer.TYPE),
@@ -143,6 +160,9 @@ class A2dpSymbolsTest {
         val missing = A2dpSymbols(object : ClassLoader(null) {
             override fun loadClass(name: String): Class<*> = throw NoClassDefFoundError(name)
         })
+        assertEquals(null, missing.allowLowLatencyAudio())
+        assertTrue(missing.updateLowLatencyAudioSupportCallers().isEmpty())
+        assertEquals(null, missing.getAdapterService())
         assertEquals(null, missing.currentPeerCodec())
         assertTrue(missing.currentPeerCodecCallers().isEmpty())
         assertEquals(null, missing.supportCodec())
@@ -153,7 +173,7 @@ class A2dpSymbolsTest {
         assertEquals(null, missing.similarCodecFeedingParameters())
         val required = setOf("codec.A2dpNativeInterface.init", "codec.A2dpCodecConfig.assignCodecConfigPriorities",
             "codec.A2dpCodecConfig.assignOffloadCodecConfigPriorities")
-        val optional = setOf("codec.A2dpService.isCurrentPeerCodec", "codec.BluetoothCodecType.createFromType",
+        val optional = setOf("codec.AdapterService.allowLowLatencyAudio", "codec.A2dpService.isCurrentPeerCodec", "codec.BluetoothCodecType.createFromType",
             "codec.BluetoothCodecType.createFromId", "codec.BluetoothCodecConfig.sameCodecSpecificParameters")
         assertTrue(hooksReady(required))
         assertTrue(hooksReady(required + optional))
@@ -189,6 +209,7 @@ class A2dpSymbolsTest {
     private val symbols = A2dpSymbols(object : ClassLoader(javaClass.classLoader) {
         override fun loadClass(name: String): Class<*> = when (name) {
             "com.android.bluetooth.a2dp.A2dpServiceBinder" -> ServiceBinder::class.java
+            "com.android.bluetooth.btservice.AdapterService" -> Adapter::class.java
             "com.android.bluetooth.a2dp.A2dpService" -> Service::class.java
             "com.android.bluetooth.a2dpsink.A2dpSinkService" -> SinkService::class.java
             A2dpTarget.EVENT.className -> SourceHelper::class.java

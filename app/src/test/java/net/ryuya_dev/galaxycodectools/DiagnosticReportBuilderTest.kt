@@ -25,7 +25,7 @@ class DiagnosticReportBuilderTest {
         val text = DiagnosticReportBuilder.build("0.3.0", 12, device, settings, snapshot, logs, time, Locale.JAPAN)
         for (field in listOf("Galaxy Codec Tools 0.3.0 (12)", "2026-01-02T03:04:05+09:00", "locale=ja-JP",
             "Model=SM-S928", "One UI=6.1", "Fingerprint=<MAC>", "com.android.bluetooth=14", "com.android.settings=14",
-            "masterEnabled=true", "unlockAptxAdaptive=false", "preset=CUSTOM", "custom={4=100}", "offloadLdac=false", "unlockSinkAac=true",
+            "masterEnabled=true", "lowLatencyMode=false", "unlockAptxAdaptive=false", "preset=CUSTOM", "custom={4=100}", "offloadLdac=false", "unlockSinkAac=true",
             "state=partial", "scan_mask=0x3", "rva_sup=0x100", "opus_hits=2", "peer=<MAC>", "radio=<MAC>",
             "hooks=codec.init", "missingHooks=codec.cleanup", "supportedCodecTypes=0=SBC", "prioritiesSummary=0=1001",
             "offloadingSummary=1=2001", "sinkMode=true", "event=0 <MAC>", "event=399 <MAC>")) {
@@ -105,6 +105,17 @@ class DiagnosticReportBuilderTest {
             hints("$base;aptx_ad_hal_proc=verified"))
     }
 
+    @Test fun lowLatencyFallbackAppearsInExportAndHints() {
+        val settings = CodecSettings(lowLatencyMode = true)
+        val snapshot = Snapshot(pid = 1, nativeStatus = "aptx_ad_ll_fb=1")
+        assertEquals(listOf("adaptive_ll_fallback_to_hq(st=0x0)"),
+            DiagnosticReportBuilder.diagnosisHints(settings, snapshot))
+        val report = DiagnosticReportBuilder.build("test", 1, emptyMap(), settings,
+            snapshot.copy(nativeStatus = "aptx_ad_ll_fb=1;qti_mode_last_status=0xc"), emptyList())
+        assertTrue("lowLatencyMode=true" in report.lines())
+        assertTrue("adaptive_ll_fallback_to_hq(st=0xc)" in report.lines())
+    }
+
     @Test fun playbackDiagnosticsStayOutOfAutomaticWrites() {
         val previous = Snapshot(pid = 1, updatedAt = 1, nativeStatus = "state=installed",
             nativeEvents = "1 0ms HOOK\n2 1ms AD_CFG")
@@ -112,9 +123,11 @@ class DiagnosticReportBuilderTest {
             nativeStatus = "state=installed;rva_offload_rsp=0x123;offload_rsp_fail=2;hal_start_ses_fail=1;" +
                 "rva_btm_vsc=0x9ea488;qti_offload_start_hits=1;qti_offload_start_fail=0;" +
                 "qti_offload_stop_hits=1;qti_offload_last_status=0x0;" +
+                "aptx_ad_ll_req=1;aptx_ad_ll_active=0;aptx_ad_ll_fb=1;aptx_ad_ll_fb_hits=1;qti_mode_last_status=0xc;" +
                 "hal_upd_cfg_atag=1;hal_start_ses_ctype=8;hal_start_ses_hz=48000;ldac_hal_fb_hits=1",
             nativeEvents = "2 1ms AD_CFG\n3 2ms HAL_START_SES rc=-1\n4 3ms OFFLOAD_RSP op=0001" +
-                "\n5 4ms QTI_START rate=1 mtu=1012\n6 5ms QTI_START_RSP st=00\n7 6ms QTI_STOP_RSP st=00\n8 7ms LDAC_HAL_FB q=3->0")
+                "\n5 4ms QTI_START rate=1 mtu=1012\n6 5ms QTI_START_RSP st=00\n7 6ms QTI_STOP_RSP st=00\n8 7ms LDAC_HAL_FB q=3->0" +
+                "\n9 8ms QTI_MODE_RSP st=0c\n10 9ms AD_LL_FB reason=vsc_mode st=0c")
         val report = DiagnosticReportBuilder.build("0.3.14", 26, emptyMap(), CodecSettings(), playback,
             emptyList(), time, Locale.JAPAN)
         assertTrue(report.lines().contains("rva_btm_vsc=0x9ea488"))

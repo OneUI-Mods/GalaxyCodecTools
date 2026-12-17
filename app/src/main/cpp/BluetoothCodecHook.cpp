@@ -376,7 +376,12 @@ int halClientStartSessionHook(void *self) {
       }
     }
   }
+  uint64_t llEpoch = 0;
+  if (sent.codecType == 8 && sent.specificTag == 4 && adaptiveEnabled())
+    shouldUseAptxAdaptiveLowLatency(sent.sampleRateHz, &llEpoch);
   int rc = delegate(originalStartSession, self);
+  if (llEpoch && rc != 0 && rc != -16)
+    triggerAptxAdaptiveLlFallback("hal_start", static_cast<uint8_t>(rc), llEpoch);
   if (rc == -71 && enabled() && offloadLdac.load() && transport && adaptive.hasLdacLayout() &&
       sent.sessionType == 2 && sent.audioTag == 1 && sent.codecType == 5 && sent.specificTag == 2) {
     // 純正 HAL が拒否した場合だけ、ビットレートを保ち品質タグを HIGH にして一度再試行する。
@@ -409,11 +414,12 @@ using VendorCommand = void (*)(uint16_t, uint8_t, uint8_t *, VscCb);
 std::atomic<VendorCommand> originalVsc{};
 constexpr uint16_t standardOpcode = 0xfd5d, qtiOpcode = 0xfc0a;
 std::atomic<uint64_t> qtiStartHits{}, qtiStartFail{}, qtiStopHits{};
-std::atomic<unsigned> qtiLastStatus{};
+std::atomic<unsigned> qtiLastStatus{}, qtiModeLastStatus{};
 
 // 応答は別スレッドや送信中の再入でも届く。状態の更新だけをロック内で行う。
 std::mutex qtiMutex;
 bool qtiOwned{}, qtiStartPending{}, qtiStopPending{}, qtiStopQueued{}, qtiPriorOwned{}, nativeStartPending{};
+uint64_t qtiStartLlEpoch{}, qtiModeLlEpoch{};
 VscCb startCb{}, stopCb{};
 
 uint8_t vscStatus(const VscComplete *p) {
@@ -449,13 +455,44 @@ void sendQtiStop() {
   delegate(originalVsc, qtiOpcode, sizeof(cmd), cmd, qtiStopResponseCb);
 }
 
+void sendQtiHqMode() {
+  uint8_t mode[]{0x13, 1, 5, 2, 0, 0x10};
+  delegate(originalVsc, qtiOpcode, sizeof(mode), mode, nullptr);
+}
+
+void qtiModeResponseCb(VscComplete *p) {
+  const auto status = vscStatus(p);
+  qtiModeLastStatus = status;
+  recordEvent("QTI_MODE_RSP", "st=%02x", unsigned(status));
+  uint64_t epoch;
+  {
+    std::lock_guard lock(qtiMutex);
+    epoch = qtiModeLlEpoch;
+    qtiModeLlEpoch = 0;
+  }
+  if (!epoch) return;
+  if (!status) return noteAptxAdaptiveLlMode(epoch);
+  if (!triggerAptxAdaptiveLlFallback("vsc_mode", status, epoch)) return;
+  {
+    std::lock_guard lock(qtiMutex);
+    if (!qtiOwned || qtiStopPending) return;
+  }
+  sendQtiHqMode();
+}
+
 void qtiStartResponseCb(VscComplete *p) {
   const auto status = vscStatus(p);
-  bool stopping;
+  bool stopping, ll;
+  uint64_t llEpoch;
   VscCb cb;
   {
     std::lock_guard lock(qtiMutex);
     stopping = qtiStopQueued;
+    llEpoch = qtiStartLlEpoch;
+    uint64_t currentEpoch = 0;
+    if (llEpoch && !status && !stopping) shouldUseAptxAdaptiveLowLatency(48000, &currentEpoch);
+    ll = llEpoch && llEpoch == currentEpoch && !qtiModeLlEpoch;
+    if (ll) qtiModeLlEpoch = llEpoch;
     qtiStartPending = qtiStopQueued = false;
     qtiOwned = !status || qtiPriorOwned;
     cb = startCb;
@@ -464,9 +501,14 @@ void qtiStartResponseCb(VscComplete *p) {
   qtiLastStatus = status;
   if (status) ++qtiStartFail;
   recordEvent("QTI_START_RSP", "st=%02x", unsigned(status));
+  if (status && llEpoch) triggerAptxAdaptiveLlFallback("vsc_start", status, llEpoch);
   if (!status && !stopping) {
-    uint8_t mode[]{0x13, 1, 5, 2, 0, 0x10};
-    delegate(originalVsc, qtiOpcode, sizeof(mode), mode, nullptr);
+    if (ll) {
+      uint8_t mode[]{0x13, 1, 5, 2, 0, 0x20};
+      delegate(originalVsc, qtiOpcode, sizeof(mode), mode, qtiModeResponseCb);
+    } else {
+      sendQtiHqMode();
+    }
   }
   replyStandard(cb, status, 1);
   if (stopping) sendQtiStop();
@@ -528,9 +570,10 @@ void btmVendorSpecificCommandHook(uint16_t opcode, uint8_t len, uint8_t *buf, Vs
   }
   if (len != 57 || buf[0] != 1) return send(opcode, len, buf, cb);
   uint8_t cmd[66];
+  uint64_t llEpoch = 0;
   const bool adaptiveStart = g_adaptiveOffloadMatched && adaptiveEnabled();
   const bool useQti = adaptiveStart &&
-      buildQtiAptxAdaptiveOffloadStart(buf, len, cmd, sizeof(cmd), adaptiveR22Enabled()) == sizeof(cmd);
+      buildQtiAptxAdaptiveOffloadStart(buf, len, cmd, sizeof(cmd), adaptiveR22Enabled(), &llEpoch) == sizeof(cmd);
   bool busy, trackNative;
   {
     std::lock_guard lock(qtiMutex);
@@ -539,6 +582,8 @@ void btmVendorSpecificCommandHook(uint16_t opcode, uint8_t len, uint8_t *buf, Vs
     if (!busy && (useQti || trackNative)) {
       startCb = cb;
       if (useQti) {
+        // 非同期応答は送信した START のバッファ設定と対応させる。
+        qtiStartLlEpoch = llEpoch;
         qtiPriorOwned = qtiOwned;
         qtiOwned = qtiStartPending = true;
       } else {
@@ -1125,6 +1170,12 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxAd
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureLowLatency(
+    JNIEnv *, jclass, jboolean enable) {
+  setAptxAdaptiveLowLatency(enable);
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_resetAptxAdaptiveNegotiation(
     JNIEnv *env, jclass, jstring reason) {
   const char *text = reason ? env->GetStringUTFChars(reason, nullptr) : nullptr;
@@ -1190,6 +1241,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "rva_hal_upd_cfg=0x%llx;rva_hal_start_ses=0x%llx;"
       "rva_btm_vsc=0x%llx;qti_offload_start_hits=%" PRIu64 ";qti_offload_start_fail=%" PRIu64 ";"
       "qti_offload_stop_hits=%" PRIu64 ";qti_offload_last_status=0x%x;"
+      "aptx_ad_ll_req=%d;aptx_ad_ll_active=%d;aptx_ad_ll_fb=%d;aptx_ad_ll_fb_hits=%llu;qti_mode_last_status=0x%x;"
       "offload_req_hits=%" PRIu64 ";offload_rsp_hits=%" PRIu64 ";offload_rsp_fail=%" PRIu64 ";"
       "offload_rsp_last_status=0x%x;offload_rsp_last_subop=%u;"
       "a2dp_started_hits=%" PRIu64 ";a2dp_started_fail=%" PRIu64 ";"
@@ -1253,6 +1305,8 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       rva(originalUpdateConfig ? ad.halClientUpdateAudioConfig : 0), rva(originalStartSession ? ad.halClientStartSession : 0),
       rva(originalVsc ? ad.btmVendorSpecificCommand : 0), qtiStartHits.load(), qtiStartFail.load(),
       qtiStopHits.load(), qtiLastStatus.load(),
+      diag.llRequested, diag.llActive, diag.llFallback, static_cast<unsigned long long>(diag.llFallbackHits),
+      qtiModeLastStatus.load(),
       offloadRequest.hits.load(), offloadResponse.hits.load(), offloadResponse.failures.load(),
       response & 255, (response >> 8) & 255, a2dpStarted.hits.load(), a2dpStarted.failures.load(),
       started & 255, (started >> 8) & 255, halStartRequest.hits.load(), request & 255,

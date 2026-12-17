@@ -19,7 +19,7 @@ Galaxy Codec Tools is a Vector (libxposed API 102) module for Snapdragon-powered
   - **LDAC offload is off by default.** On the SM-S948Q, the stock HAL only allows `qualityIndex=HIGH` in `IsOffloadLdacConfigurationValid`. Other modes can cause session startup to fail, leaving playback silent. The Companion LDAC patch lets the HAL accept all four modes (HIGH / MID / LOW / ABR). Even before installation or reboot, supported Bluetooth builds automatically retry once on HAL rejection (`rc=-71`), setting the quality tag to HIGH while keeping the requested bitrate. This fallback disables adaptive bitrate control for that session. Turn off LDAC offload if audio skips or stays silent.
   - The module corrects Samsung BigData IDs when Opus / LHDC v5 is misclassified as `CODEC_SBC`. This prevents AudioFlinger from opening a mismatched offload session that can cause silence.
 - **Codec Priority Presets & Custom Ordering**
-  - Keep the stock order (unlock only), prefer aptX Adaptive / LDAC / LHDC v5 / aptX HD over SSC, or choose **Custom** to set individual codec priorities.
+  - Keep the stock order (unlock only), prefer aptX Adaptive / LDAC / LHDC v5 / aptX HD over SSC, select **Prefer low latency**, or choose **Custom** to set individual codec priorities. The low latency preset ranks aptX Adaptive > LHDC v5 > aptX > SBC > SSC > Opus > aptX HD > AAC > LDAC independently of the low latency mode switch.
 - **Developer Options Codec Dialog (`com.android.settings`)**
   - **Bluetooth Audio Codec** in Developer options lists the codecs available on your phone. Codecs the connected device cannot use are labeled `(Unsupported)`, grayed out, and unavailable for selection.
 - **Bluetooth receiver (A2DP Sink) mode alongside A2DP Source, without restarting Bluetooth**
@@ -86,7 +86,7 @@ The ADSP receives **24-bit PCM** at every sample rate. It identifies 16-bit audi
 - **True aptX Lossless (`STATE_ENCLEVEL_5_LOSSLESS`, up to about 1.2 Mbps) is unsupported.** With the R2.2 HAL active and compatible headphones connected, you can select **44.1 kHz** in Developer options. Playback uses high-bitrate, lossy aptX Adaptive (R2.2/R3) over standard BR/EDR and never reaches the lossless stage. The 44.1 kHz counter in Diagnostics counts only HAL configurations at that rate.
 - **QHS (Qualcomm High Speed Link) is unsupported.** On the Galaxy tested, signed firmware and the SoftSKU license gate disable `QCM_HCI` and `QLE_HCI` in the WCN7881 Bluetooth controller. Neither sending the HCI vendor-specific command (`0xFC51`) from the host nor modifying unsigned NVM can enable QHS.
 - **Other aptX Adaptive limitations**
-  - HQ mode is fixed. Adaptive bitrate (ABR) works, but switching to LL (Low Latency) mode is unsupported.
+  - HQ is the default and adaptive bitrate (ABR) is supported. **Low latency mode (experimental)** is off by default. Turning it on allows the Bluetooth stack to use the `LOW_LATENCY` path and prefers LL (Low Latency) at 48 kHz. Playback at 44.1 or 96 kHz and compatibility mode still use HQ. If the mode switch is rejected, the module immediately requests HQ. If startup fails, it automatically falls back to HQ on the next retry or reconfiguration. Turn this setting off if you hear more dropouts or noise.
   - TWS+ (legacy Qualcomm TrueWireless Stereo Plus with separate left and right links) and mono-only devices are unsupported. Only single-link Joint Stereo, TWS Stereo, Stereo and Dual Mono are supported.
   - Software encoding, aptX Adaptive reception as an A2DP Sink and aptX Voice (super-wideband calls over HFP) are unsupported.
 
