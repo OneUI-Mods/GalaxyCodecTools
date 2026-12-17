@@ -9,17 +9,18 @@ class CodecCatalogTest {
     @Test fun completeCatalog() {
         assertEquals(10, entries.size)
         fun names(category: Category) = entries.filter { it.category == category }.map { it.name }.toSet()
-        assertEquals(setOf("aptX HD", "LHDC v5", "Opus", "aptX Adaptive", "aptX Lossless"), names(Category.UNLOCKABLE))
+        assertEquals(setOf("aptX HD", "LHDC v5", "Opus", "aptX Adaptive"), names(Category.UNLOCKABLE))
         assertEquals(setOf("SBC", "AAC", "aptX", "LDAC", "SSC / SSC UHQ"), names(Category.STOCK_ENHANCEABLE))
-        assertEquals(emptySet<String>(), names(Category.UNSUPPORTED))
-        assertEquals(setOf(Category.UNLOCKABLE, Category.STOCK_ENHANCEABLE), CodecCatalog.categories)
+        assertEquals(setOf("aptX Lossless"), names(Category.UNSUPPORTED))
+        assertEquals(setOf(Category.UNLOCKABLE, Category.STOCK_ENHANCEABLE, Category.UNSUPPORTED), CodecCatalog.categories)
         val lossless = entries.single { it.name == "aptX Lossless" }
         assertEquals(null, lossless.index)
         val adaptive = entries.single { it.index == 5 }
         assertEquals("aptX Adaptive", adaptive.name)
+        assertEquals("44.1 / 48 / 96", adaptive.sampleRate)
         assertEquals("24", adaptive.depth)
         assertEquals("up to 1200", lossless.bitrate)
-        assertEquals("最大 1200 kbps  ·  44.1 kHz  ·  24 bit\nADSP (Companion R2.2)", lossless.specs { "最大 $it" })
+        assertEquals("最大 1200 kbps  ·  44.1 kHz  ·  24 bit\nADSP + QHS (Unsupported)", lossless.specs { "最大 $it" })
     }
 
     @Test fun requireSupportAndPositivePriority() {
@@ -51,7 +52,7 @@ class CodecCatalogTest {
         ))
         assertEquals(listOf(CodecState.ACTIVE_ADSP, CodecState.ACTIVE_SW, CodecState.ACTIVE_ADSP,
             CodecState.UNLOCKED_ADSP, CodecState.ACTIVE_SW, CodecState.UNLOCKED_SW, CodecState.DISABLED,
-            CodecState.ACTIVE_ADSP, CodecState.DISABLED, CodecState.DISABLED),
+            CodecState.ACTIVE_ADSP, CodecState.DISABLED, CodecState.UNSUPPORTED),
             entries.map { CodecCatalog.state(it, evidence) })
         assertEquals(CodecState.ACTIVE_ADSP, CodecCatalog.state(entries.single { it.index == 4 },
             evidence.copy(offloaded = setOf(4))))
@@ -132,24 +133,19 @@ class CodecCatalogTest {
         assertEquals(emptyList<String>(), CodecCatalog.sourceCodecs(report.copy(offloadingSummary = "")))
     }
 
-    @Test fun losslessRequiresAdaptiveOffloadAndR22Evidence() {
+    @Test fun losslessRemainsUnsupportedWithR22AndAdaptiveOffload() {
         val entry = entries.single { it.name == "aptX Lossless" }
         val adaptive = Snapshot(pid = 1, supportedCodecTypes = "5=AptX-Adaptive",
             prioritiesSummary = "5=4201", offloadingSummary = "5=4201")
-        val property = "persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support=true"
-        val enabled = adaptive.copy(properties = "other=1\n$property\nlast=2")
-        for (report in listOf(enabled, adaptive.copy(nativeStatus = "aptx_ad_rate=44100"),
-            adaptive.copy(nativeStatus = "aptx_ad_rate=48000;aptx_ad_lossless_hits=2"))) {
-            assertEquals(CodecState.UNLOCKED_ADSP, CodecCatalog.state(entry, CodecEvidence.from(report)))
-            assertEquals(listOf("aptX Adaptive", "aptX Lossless"), CodecCatalog.sourceCodecs(report))
-        }
-        for (report in listOf(adaptive, adaptive.copy(properties = "other.$property"),
-            adaptive.copy(nativeStatus = "aptx_ad_rate=96000;aptx_ad_lossless_hits=0"),
-            adaptive.copy(nativeStatus = "aptx_ad_lossless_hits=invalid"),
-            enabled.copy(supportedCodecTypes = ""), enabled.copy(supportedCodecTypes = "5=LC3"),
-            enabled.copy(offloadingSummary = "5=-1"), enabled.copy(offloadingSummary = ""),
-            enabled.copy(prioritiesSummary = "5=0"), enabled.copy(prioritiesSummary = ""))) {
-            assertEquals(CodecState.DISABLED, CodecCatalog.state(entry, CodecEvidence.from(report)))
+        val enabled = adaptive.copy(properties = "${SnapdragonGuard.APTX_R22}=true")
+        for (report in listOf(
+            adaptive, enabled,
+            adaptive.copy(nativeStatus = "aptx_ad_rate=44100"),
+            adaptive.copy(nativeStatus = "aptx_ad_rate=48000;aptx_ad_lossless_hits=2"),
+            enabled.copy(nativeStatus = "aptx_ad_rate=44100;aptx_ad_lossless_hits=2"),
+        )) {
+            assertEquals(CodecState.UNSUPPORTED, CodecCatalog.state(entry, CodecEvidence.from(report)))
+            assertEquals(listOf("aptX Adaptive"), CodecCatalog.sourceCodecs(report))
         }
     }
 }

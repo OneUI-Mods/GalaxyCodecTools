@@ -36,6 +36,7 @@ class DiagnosticReportBuilderTest {
         assertTrue("[Native Event Ring]\n1 0ms HOOK <MAC>\n2 3ms AVDT_RSP" in text)
         val snapshotLines = text.substringAfter("[Snapshot]").substringBefore("[Diagnostic Log]").lines()
         assertTrue("settingsState=crash_guard" in snapshotLines)
+        assertTrue("qhs_lossless_support=unsupported(fw_softsku_gate;44100hz_is_non_lossless_bredr)" in snapshotLines)
         assertEquals(400, text.lineSequence().count { it.startsWith("event=") })
     }
 

@@ -13,7 +13,7 @@ Galaxy Codec Tools は、Snapdragon 搭載 Samsung Galaxy 向けの Vector（lib
   - **LHDC v5**（純正スタック内蔵エンコーダを解放）
   - **Opus (A2DP)**（純正 `libopus` エンコーダ解放＋優先度 `-1` 無効化を解除）
   - 既存の **SBC / AAC / aptX / LDAC / SSC** と合わせ、端末内蔵の **全 8 コーデック** を利用可能にします。
-  - **aptX Adaptive / Lossless（R2.2）** は追加モジュールを使う ADSP 専用の送信機能です。初期状態ではオフです。Lossless は Adaptive と優先度を共有します。
+  - **aptX Adaptive（R1.0 / R2.1 / R2.2 · 44.1 / 48 / 96 kHz）** は追加モジュール（Companion）が必要な ADSP 専用の送信機能です。初期状態ではオフです。真の aptX Lossless と QHS は非対応です。
 - **Snapdragon ADSP ハードウェアオフロード拡張**
   - **aptX HD / AAC / LDAC** の ADSP ハードウェアオフロードを有効にできます。SM8850 の実機 RF 検証では、aptX HD / aptX / AAC / SBC で `session_type=2` の動作を確認済みです。
   - **LDAC オフロードは既定でオフ・非推奨です。** 機種によっては QTI Audio HAL の `IsOffloadLdacConfigurationValid` が設定を拒否し、無音になります。
@@ -52,9 +52,9 @@ Galaxy Codec Tools は、Snapdragon 搭載 Samsung Galaxy 向けの Vector（lib
    - **設定**（`com.android.settings`）— 開発者向けオプションのコーデック一覧拡張を使う場合
 3. Bluetooth を一度オフにしてからオンにするか、端末を再起動します。アプリの「診断」タブでネイティブフックと Java フックが有効になっていることを確認します。
 
-### 追加モジュール（Companion HAL）の管理
+### aptX Adaptive（R2.1 / R2.2）の追加モジュール（Companion HAL）の管理
 
-アプリの「設定」タブで aptX Adaptive / Lossless 欄を開きます。初回は「内蔵モジュールを導入」をタップし、KernelSU、APatch、Magisk のいずれかでアプリに root 権限を許可してください。
+アプリの「設定」タブで aptX Adaptive（R2.1 / R2.2） 欄を開きます。初回は「内蔵モジュールを導入」をタップし、KernelSU、APatch、Magisk のいずれかでアプリに root 権限を許可してください。
 
 稼働中の追加モジュールが APK 内蔵版より古い場合、アプリは起動時に自動更新を試みます。**「追加モジュールの更新を確認」** をタップすると手動で内蔵版と比較し、旧版ならそのまま更新を開始します。それ以外の場合は現在の状態を表示します。
 
@@ -71,17 +71,24 @@ Galaxy Codec Tools は、Snapdragon 搭載 Samsung Galaxy 向けの Vector（lib
 1. マウント用メタモジュールが未検出の場合は、同じバナーに警告が表示されます。再起動前に Hybrid Mount などを導入し、有効にしてください。
 2. 作業中のデータを保存し、バナーの「今すぐ再起動」をタップして、確認画面で「再起動」を選びます。
 
-### aptX Adaptive / Lossless の有効化と確認
+### aptX Adaptive（R2.1 / R2.2） の有効化と確認
 
-1. 通常再起動後に「追加モジュールの HAL：有効」を確認し、「aptX Adaptive / Lossless（R2.2）」をオンにします。Bluetooth を入れ直し、対応するイヤホンを接続します。
+1. 通常再起動後に「追加モジュールの HAL：有効」を確認し、「aptX Adaptive（R2.1 / R2.2）」をオンにします。Bluetooth を入れ直し、対応するイヤホンを接続します。
 2. 「診断」タブで Adaptive のフック状態を確認し、再生中に HAL 設定とオフロード開始の回数が増えるか確認します。
 3. 音が出ない場合はスイッチをオフにして Bluetooth を入れ直します。HAL も元に戻すには追加モジュールを無効化または削除して端末を通常再起動します。
 
-初回接続時は、イヤホンが Lossless に対応していても、**48 kHz → 96 kHz → 44.1 kHz** の順で最初に対応する周波数を選びます。開発者向けオプションで接続先が対応する周波数を指定すると、その設定が優先されます。
+初回接続時は、**48 kHz → 96 kHz → 44.1 kHz** の順で最初に対応する周波数を選びます。開発者向けオプションで接続先が対応する周波数を指定すると、その設定が優先されます。
 
-**aptX Lossless（R2.2）は試験機能です。** 追加モジュールの HAL に「R2.1 / R2.2」と表示されたら、Lossless 対応イヤホンを接続し、開発者向けオプションで **44.1 kHz** を選択してください。ロスレス伝送（最大 1.2 Mbps）の可否は、端末とイヤホンの QHS 対応状況や電波環境に依存します。無音になる場合は 48 kHz に戻してください。
+ADSP への入力は全レートで **24 ビット PCM 固定**です。ADSP は下位 8 ビットがゼロの音声を 16 ビット音源と判別します。
 
-ADSP への入力は全レートで **24 ビット PCM 固定**です。ADSP は下位 8 ビットがゼロの音声を 16 ビット音源と判別します。診断画面の Lossless カウンターは 44.1 kHz で HAL を設定した回数です。実際の伝送ビットレートやロスレス伝送の成否は確認できません。
+#### 非対応・制限事項（aptX Lossless / QHS / aptX Adaptive）
+
+- **aptX Lossless（真のロスレス伝送、`STATE_ENCLEVEL_5_LOSSLESS`、最大約 1.2 Mbps）は非対応です。** R2.2 HAL が有効なら、対応イヤホンで開発者向けオプションから **44.1 kHz** を選んで再生できます。aptX Adaptive（R2.2/R3）は通常の BR/EDR 上で高ビットレートの非可逆伝送を行い、ロスレス段階には到達しません。「診断」の 44.1 kHz カウンターは、この周波数で HAL を設定した回数だけを示します。
+- **QHS（Qualcomm High Speed Link）は非対応です。** 検証した Galaxy の Bluetooth コントローラ（WCN7881）では、署名済みファームウェアと SoftSKU ライセンスによる制限で `QCM_HCI` / `QLE_HCI` が無効です。ホストからの HCI VSC（`0xFC51`）送信や未署名の NVM の変更でも有効化できません。
+- **aptX Adaptive のその他の制限**
+  - HQ 固定で、LL（Low Latency / 低遅延モード）には切り替えられません。ABR（適応ビットレート）には対応します。
+  - TWS+（旧 Qualcomm TrueWireless Stereo Plus、左右独立の 2 リンク）とモノラル専用機器は非対応です。単一リンクの Joint Stereo / TWS Stereo / Stereo / Dual Mono のみ対応します。
+  - SW エンコード、A2DP Sink（受信側）での aptX Adaptive、aptX Voice（通話時の SWB）は非対応です。
 
 追加モジュールは端末内の HAL のコピーに変更を加えます。R2.2 を有効にできない場合も R2.1 は引き続き利用できます。OTA 後に判定箇所を特定できない場合は起動スクリプトが置換ファイルを削除します。Bluetooth 側の必要なフックが揃わない場合も aptX Adaptive は有効になりません。
 

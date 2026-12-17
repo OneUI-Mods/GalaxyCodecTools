@@ -32,9 +32,9 @@
     <string name="sink_opus">受信側で Opus を使う</string>
     <string name="sink_opus_hint">送信機器が対応していれば、SBC に加えて Opus も使えます。変更時は受信接続が一度切れます。</string>
     <string name="unlock">コーデック解放</string>
-    <string name="adaptive_experimental">aptX Adaptive / Lossless（R2.2）</string>
+    <string name="adaptive_experimental">aptX Adaptive（R2.1 / R2.2）</string>
     <string name="adaptive_bt_toggle_required">aptX Adaptive を有効にするため、Bluetooth を一度オフ→オンしてください。</string>
-    <string name="unlock_adaptive">追加モジュールの導入後、端末の通常再起動が必要です（ソフトリブート不可）。メタモジュール方式の KernelSU では Hybrid Mount なども必要です。設定変更後は Bluetooth を入れ直してください。ADSP 専用です。</string>
+    <string name="unlock_adaptive">追加モジュールの導入後、端末の通常再起動が必要です（ソフトリブート不可）。メタモジュール方式の KernelSU では Hybrid Mount なども必要です。設定変更後は Bluetooth を入れ直してください。ADSP 専用・HQ 固定です。44.1 kHz は通常の BR/EDR での非可逆再生で、真の aptX Lossless と QHS は非対応です。</string>
     <string name="companion_active">追加モジュールの HAL：有効（%1$s）</string>
     <string name="companion_active_r22">追加モジュールの HAL：有効（R2.1 / R2.2 · %1$s）</string>
     <string name="companion_unknown_version">バージョン不明</string>
@@ -66,7 +66,7 @@
     <string name="companion_reboot_failed">再起動できませんでした。端末を手動で通常再起動してください。</string>
     <string name="companion_missing">追加モジュールの HAL：未適用（未導入または未再起動）</string>
     <string name="companion_missing_title">追加モジュールの HAL が未適用です</string>
-    <string name="companion_missing_message">aptX Adaptive / Lossless を使うには、このアプリに root 権限を許可して内蔵モジュールを導入し、端末を通常再起動してください。ソフトリブート（Zygote の再起動）では適用されません。\n\n導入済みの場合は、通常再起動を済ませたか、追加モジュールが有効かを確認してください。メタモジュール方式の KernelSU では、Hybrid Mount などのマウント用メタモジュールも導入して有効にしてください。</string>
+    <string name="companion_missing_message">aptX Adaptive を使うには、このアプリに root 権限を許可して内蔵モジュールを導入し、端末を通常再起動してください。ソフトリブート（Zygote の再起動）では適用されません。\n\n導入済みの場合は、通常再起動を済ませたか、追加モジュールが有効かを確認してください。メタモジュール方式の KernelSU では、Hybrid Mount などのマウント用メタモジュールも導入して有効にしてください。</string>
     <string name="companion_no_metamodule">追加モジュールの HAL：未適用（Hybrid Mount などが未導入または無効）</string>
     <string name="companion_no_metamodule_title">マウント用メタモジュールが必要です</string>
     <string name="companion_no_metamodule_message">KernelSU / APatch のマウント用メタモジュールが未導入または無効のため、/vendor/lib64 にパッチ済みの HAL をマウントできませんでした。Hybrid Mount などを導入して有効にし、端末を通常再起動してください（ソフトリブート不可）。</string>
@@ -78,7 +78,7 @@
     <string name="companion_patch_failed_message">純正の Bluetooth Audio HAL へのパッチ適用に失敗しました。次のログで原因を確認してください。\n\n/data/adb/galaxy_codec_tools_aptx_ad.log</string>
     <string name="ok">OK</string>
     <string name="adaptive_hits">aptX Adaptive · 許可 %1$s · HAL 設定 %2$s · オフロード開始 %3$s</string>
-    <string name="lossless_hits">aptX Lossless の HAL 設定 %1$s 回 · 直近の Adaptive サンプリング周波数 %2$s Hz</string>
+    <string name="lossless_hits">aptX Adaptive 44.1 kHz HAL 設定 %1$s 回 · 直近 %2$s Hz（非可逆 / Lossless・QHS 非対応）</string>
     <string name="unlock_hd">対応ヘッドホンで 24 ビット音声を利用できます。</string>
     <string name="unlock_lhdc">端末内蔵の LHDC v5 ソフトウェアエンコーダーを使います。</string>
     <string name="unlock_opus">A2DP の Opus に対応した受信機向けです。通話音声には影響しません。</string>
@@ -128,9 +128,9 @@
     <string name="stock_ssc">対応する Galaxy Buds で優先されます。¹ビットレートは通常の SSC の参考値です。</string>
     <string name="change_ssc">SSC UHQ の制御を維持します。SSC の優先度は変更できます。</string>
     <string name="stock_adaptive">純正の Bluetooth スタックとベンダーのオーディオ HAL では利用できません。</string>
-    <string name="change_adaptive">追加モジュールと対応イヤホンで ADSP エンコードを試せます。入力は 24 ビット固定で、接続先が対応する周波数を 48 → 96 → 44.1 kHz の順に選びます。</string>
-    <string name="stock_lossless">純正では aptX Adaptive が無効なため、Lossless モードも利用できません。</string>
-    <string name="change_lossless">R2.2 の試験機能です。開発者向けオプションで 44.1 kHz を選択してください。ADSP は 24 ビット入力から 16 ビット音源を判別します。ロスレス伝送の可否は端末とイヤホンの QHS 対応状況や電波環境に依存します。</string>
+    <string name="change_adaptive">追加モジュールと対応イヤホンで 44.1 / 48 / 96 kHz の ADSP オフロード送信に対応します（24 ビット入力・HQ 固定・ABR 対応、48 → 96 → 44.1 kHz の順に選択）。LL モード切替・TWS+・SW エンコード・真の Lossless / QHS は非対応です。</string>
+    <string name="stock_lossless">純正では aptX Adaptive が無効で、Qualcomm QHS 用の SoftSKU ライセンスも搭載されていません。</string>
+    <string name="change_lossless">44.1 kHz での aptX Adaptive（R2.2/R3）再生自体は可能ですが、通常 BR/EDR の非可逆動作に留まります。真の Lossless 段階（最大約 1.2 Mbps）に必要な QHS は Bluetooth コントローラ FW と SoftSKU ライセンスゲートで無効化されており、本モジュールからは有効化できません。</string>
     <string name="hardware">SoC・Bluetooth チップ・FW</string>
     <string name="profiles">報告された A2DP コーデック</string>
     <string name="profile_summary">送信（Source）　%1$s\n受信（Sink）　%2$s</string>

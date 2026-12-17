@@ -24,7 +24,6 @@ internal data class CodecEvidence(
     val supported: Set<Int>,
     val priorities: Map<Int, Int>,
     val offloaded: Set<Int>,
-    val losslessReady: Boolean = false,
 ) {
     companion object {
         fun from(snapshot: Snapshot): CodecEvidence {
@@ -47,10 +46,7 @@ internal data class CodecEvidence(
             }.map { it.first }.toSet()
             val priority = priorities(snapshot.prioritiesSummary)
             val offloaded = priorities(snapshot.offloadingSummary).filterValues { it > 0 }.keys
-            val r22 = snapshot.properties.lineSequence().any { it == "${SnapdragonGuard.APTX_R22}=true" } ||
-                status["aptx_ad_rate"] == "44100" || (status["aptx_ad_lossless_hits"]?.toLongOrNull() ?: 0L) > 0
-            return CodecEvidence(supported, priority, offloaded,
-                losslessReady = r22 && 5 in supported && 5 in offloaded && (priority[5] ?: 0) > 0)
+            return CodecEvidence(supported, priority, offloaded)
         }
     }
 }
@@ -97,10 +93,10 @@ internal object CodecCatalog {
             R.string.stock_opus, R.string.change_opus),
         CodecEntry("SSC / SSC UHQ", 8, Category.STOCK_ENHANCEABLE, "88–512¹", "48 / 96", "24", "ADSP / SW",
             R.string.stock_ssc, R.string.change_ssc),
-        CodecEntry("aptX Adaptive", 5, Category.UNLOCKABLE, "276–420", "48 / 96", "24", "ADSP (Companion)",
+        CodecEntry("aptX Adaptive", 5, Category.UNLOCKABLE, "276–420", "44.1 / 48 / 96", "24", "ADSP (Companion)",
             R.string.stock_adaptive, R.string.change_adaptive),
-        // Lossless は Adaptive と優先度を共有するため、個別の設定欄は作らない。
-        CodecEntry("aptX Lossless", null, Category.UNLOCKABLE, "up to 1200", "44.1", "24", "ADSP (Companion R2.2)",
+        // R2.2 の 44.1 kHz 設定はロスレス伝送を示さない。
+        CodecEntry("aptX Lossless", null, Category.UNSUPPORTED, "up to 1200", "44.1", "24", "ADSP + QHS (Unsupported)",
             R.string.stock_lossless, R.string.change_lossless),
     )
     val categories = entries.map { it.category }.toSet()
@@ -116,8 +112,6 @@ internal object CodecCatalog {
     }
 
     fun state(entry: CodecEntry, evidence: CodecEvidence): CodecState {
-        if (entry.index == null && entry.category == Category.UNLOCKABLE)
-            return if (evidence.losslessReady) CodecState.UNLOCKED_ADSP else CodecState.DISABLED
         val index = entry.index ?: return CodecState.UNSUPPORTED
         val active = if (index == 8) listOf(8, 9) else listOf(index)
         val matches = active.filter { it in evidence.supported && (evidence.priorities[it] ?: -1) > 0 }

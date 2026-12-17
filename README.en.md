@@ -13,7 +13,7 @@ Galaxy Codec Tools is a Vector (libxposed API 102) module for Snapdragon-powered
   - **LHDC v5** (unlocks the built-in stack encoder)
   - **Opus (A2DP)** (unlocks the built-in `libopus` encoder and removes the forced `-1` priority override)
   - Together with **SBC / AAC / aptX / LDAC / SSC**, all **8 built-in codecs** become available.
-  - **aptX Adaptive / Lossless (R2.2)** is an additional ADSP-only Source option that requires the Companion module. It defaults to off. Lossless shares the Adaptive priority setting.
+  - **aptX Adaptive (R1.0 / R2.1 / R2.2 · 44.1 / 48 / 96 kHz)** is an ADSP-only Source option that requires the Companion module. It defaults to off. True aptX Lossless and QHS are unsupported.
 - **Snapdragon ADSP Hardware Offload Extensions**
   - You can enable ADSP hardware offload for **aptX HD / AAC / LDAC**. Over-the-air testing on SM8850 confirmed `session_type=2` for aptX HD / aptX / AAC / SBC.
   - **LDAC offload is off by default and is not recommended.** On some devices, the QTI Audio HAL rejects the configuration in `IsOffloadLdacConfigurationValid`, causing silence.
@@ -52,9 +52,9 @@ Galaxy Codec Tools is a Vector (libxposed API 102) module for Snapdragon-powered
    - **Settings** (`com.android.settings`) — optional, for the Developer Options codec dialog
 3. Turn Bluetooth off and back on or reboot the device. Open **Diagnostics** in the app and verify that both native and Java hooks are active.
 
-### Managing the Companion HAL
+### Managing the Companion HAL for aptX Adaptive (R2.1 / R2.2)
 
-Find aptX Adaptive / Lossless in the app’s **Settings** tab. For the first installation, tap **Install bundled module** and grant the app root access through KernelSU, APatch, or Magisk.
+Find aptX Adaptive (R2.1 / R2.2) in the app’s **Settings** tab. For the first installation, tap **Install bundled module** and grant the app root access through KernelSU, APatch, or Magisk.
 
 At launch, the app tries to update the active Companion module if it is older than the version bundled in the APK. Tap **Check for Companion updates** to compare versions manually. If the active version is older, the update starts immediately. Otherwise, the app reports the current status.
 
@@ -71,17 +71,24 @@ The action button changes with the state of the Companion module.
 1. If no mount metamodule is detected, the same banner shows a warning. Install and enable Hybrid Mount or a similar metamodule before rebooting.
 2. Save your work, tap **Reboot now** in the banner, and confirm with **Reboot**.
 
-### Enabling and checking aptX Adaptive / Lossless
+### Enabling and checking aptX Adaptive (R2.1 / R2.2)
 
-1. After the full reboot, check for **Companion HAL: Active** and enable **aptX Adaptive / Lossless (R2.2)**. Turn Bluetooth off and back on, then connect compatible headphones.
+1. After the full reboot, check for **Companion HAL: Active** and enable **aptX Adaptive (R2.1 / R2.2)**. Turn Bluetooth off and back on, then connect compatible headphones.
 2. Check the Adaptive hook status in **Diagnostics**. During playback, look for increases in the HAL configuration and offload start counters.
 3. If you hear no audio, turn the switch off and restart Bluetooth. To restore the stock HAL as well, disable or remove the Companion module and perform a full reboot.
 
-On first connection, Adaptive tries **48 kHz → 96 kHz → 44.1 kHz** and selects the first supported rate, even with Lossless headphones. A sample rate selected in Developer options takes priority if the headphones support it.
+On first connection, Adaptive tries **48 kHz → 96 kHz → 44.1 kHz** and selects the first supported rate. A sample rate selected in Developer options takes priority if the headphones support it.
 
-**aptX Lossless (R2.2) is experimental.** When the Companion HAL shows **R2.1 / R2.2**, connect Lossless headphones and select **44.1 kHz** in Developer options. Lossless transmission (up to 1.2 Mbps) depends on QHS support on both devices and radio conditions. If you hear no audio, switch back to 48 kHz.
+The ADSP receives **24-bit PCM** at every sample rate. It identifies 16-bit audio by checking that the lowest eight bits are zero.
 
-The ADSP receives **24-bit PCM** at every sample rate. It identifies 16-bit audio by checking that the lowest eight bits are zero. The Lossless counter in Diagnostics records successful HAL configurations at 44.1 kHz. It cannot confirm the actual bitrate or lossless transmission.
+#### Unsupported features & limitations (aptX Lossless / QHS / aptX Adaptive)
+
+- **True aptX Lossless (`STATE_ENCLEVEL_5_LOSSLESS`, up to about 1.2 Mbps) is unsupported.** With the R2.2 HAL active and compatible headphones connected, you can select **44.1 kHz** in Developer options. Playback uses high-bitrate, lossy aptX Adaptive (R2.2/R3) over standard BR/EDR and never reaches the lossless stage. The 44.1 kHz counter in Diagnostics counts only HAL configurations at that rate.
+- **QHS (Qualcomm High Speed Link) is unsupported.** On the Galaxy tested, signed firmware and the SoftSKU license gate disable `QCM_HCI` and `QLE_HCI` in the WCN7881 Bluetooth controller. Neither sending the HCI vendor-specific command (`0xFC51`) from the host nor modifying unsigned NVM can enable QHS.
+- **Other aptX Adaptive limitations**
+  - HQ mode is fixed. Adaptive bitrate (ABR) works, but switching to LL (Low Latency) mode is unsupported.
+  - TWS+ (legacy Qualcomm TrueWireless Stereo Plus with separate left and right links) and mono-only devices are unsupported. Only single-link Joint Stereo, TWS Stereo, Stereo and Dual Mono are supported.
+  - Software encoding, aptX Adaptive reception as an A2DP Sink and aptX Voice (super-wideband calls over HFP) are unsupported.
 
 The Companion module patches a copy of the local HAL. R2.1 remains available if enabling R2.2 fails. If the boot script cannot locate the required check after an OTA update, it removes the overlay. aptX Adaptive stays disabled if any required Bluetooth stack hook is unavailable.
 

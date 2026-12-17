@@ -124,6 +124,7 @@ internal object DiagnosticReportBuilder {
                 "7:adjust 8:bigdata 9:name 10:rate 11:depth 12:channels 13:hal 14:offload " +
                 "15:vendor_init 16:codec_equals 17:factory 18:avdt_prs 19:avdt_bld")
             appendLine("gate_bits=1:aptX_HD 2:LHDCv5 4:Opus 8:LC3")
+            appendLine("qhs_lossless_support=unsupported(fw_softsku_gate;44100hz_is_non_lossless_bredr)")
         }
         appendLine("\n[Adaptive Diagnosis]")
         diagnosisHints(settings, snapshot).forEach { appendLine(it) }
