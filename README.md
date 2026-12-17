@@ -2,7 +2,7 @@
 
 日本語 · [English](README.en.md)
 
-**最新版 `v0.3.17`**
+**最新版 `v0.3.18`**
 
 Galaxy Codec Tools は、Snapdragon 搭載 Samsung Galaxy 向けの Vector（libxposed API 102）モジュールです。純正 Bluetooth スタック（`libbluetooth_jni.so` / `Bluetooth.apk`）にネイティブフックと Java フックを適用し、A2DP 送信コーデックと ADSP ハードウェアオフロードを拡張します。開発者向けオプションのコーデック一覧を拡張し、Galaxy を Bluetooth オーディオ受信側（A2DP Sink）としても使えます。
 

@@ -2,7 +2,7 @@
 
 [日本語](README.md) · English
 
-**Latest release `v0.3.17`**
+**Latest release `v0.3.18`**
 
 Galaxy Codec Tools is a Vector (libxposed API 102) module for Snapdragon-powered Samsung Galaxy devices. It uses native and Java hooks in the stock Bluetooth stack (`libbluetooth_jni.so` / `Bluetooth.apk`) to unlock A2DP Source codecs and expand ADSP hardware offload. It also extends the codec list in Developer options and lets your Galaxy act as a Bluetooth audio receiver (A2DP Sink).
 
