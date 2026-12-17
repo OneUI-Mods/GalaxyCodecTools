@@ -86,7 +86,7 @@
     <string name="offload_hint">音声の圧縮を DSP に任せます。音切れや無音が起きる場合は該当する項目だけオフにしてください。</string>
     <string name="offload_hd">aptX HD の解放が必要です。</string>
     <string name="offload_aac">AAC をオフロード対象に追加します。</string>
-    <string name="offload_ldac">SSC UHQ の動作を維持しながら LDAC をオフロードします。機種や QTI Audio HAL によっては無音になる場合があります。音が出ないときは OFF を推奨します。</string>
+    <string name="offload_ldac">SM8850 実機で確認済み。純正 HAL は HIGH のみ、Companion の LDAC 修正後は HIGH / MID / LOW / ABR に対応します。純正 HAL が拒否した場合は HIGH で自動再試行します。音切れや無音が続く場合は OFF を推奨します。</string>
     <string name="preset">優先度プリセット</string>
     <string name="stock_order">純正順（解放のみ）</string>
     <string name="universal">汎用高音質優先（aptX Adaptive / LDAC / LHDC v5 / aptX HD ＞ SSC）</string>
@@ -120,7 +120,7 @@
     <string name="stock_hd">優先度が無効に設定され、HAL 更新の対象からも外れています。</string>
     <string name="change_hd">ソフトウェア圧縮を解放し、必要に応じて DSP 経路も登録します。</string>
     <string name="stock_ldac">純正の高音質モードではソフトウェアで圧縮します。</string>
-    <string name="change_ldac">純正の LDAC フォーマットを保ったまま ADSP を選べます。</string>
+    <string name="change_ldac">SM8850 で ADSP オフロードを確認済みです。Companion の LDAC 修正で HIGH / MID / LOW / ABR に対応します。純正 HAL が拒否した場合は、指定ビットレートを保ち、品質タグだけを HIGH に変えて再試行します。</string>
     <string name="stock_lhdc">Android 側に定義がありますが、ネイティブ側で無効化されています。</string>
     <string name="change_lhdc">対応機器に対して内蔵ソフトウェアエンコーダーを有効にします。</string>
     <string name="stock_opus">ネイティブ側で A2DP の優先度が −1 に固定されています。</string>

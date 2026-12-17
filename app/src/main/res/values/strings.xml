@@ -86,7 +86,7 @@
     <string name="offload_hint">Move encoding to the audio DSP. If audio cuts out, turn off the affected codec here.</string>
     <string name="offload_hd">Requires aptX HD to be unlocked.</string>
     <string name="offload_aac">Add AAC to the offload list.</string>
-    <string name="offload_ldac">Allow LDAC offload while preserving SSC UHQ. On some devices, the QTI Audio HAL may reject LDAC offload and cause silence. Turn this off if you lose audio.</string>
+    <string name="offload_ldac">Tested on SM8850. The stock HAL accepts only HIGH. The Companion LDAC patch enables HIGH / MID / LOW / ABR. Without it, Bluetooth retries with HIGH if the HAL rejects the selection. Turn this off if audio skips or goes silent.</string>
     <string name="preset">Codec priority</string>
     <string name="stock_order">Stock order (unlock only)</string>
     <string name="universal">Prefer aptX Adaptive, LDAC, LHDC v5 and aptX HD over SSC</string>
@@ -120,7 +120,7 @@
     <string name="stock_hd">Priority is disabled and HAL updates skip aptX HD.</string>
     <string name="change_hd">Enables software encoding and optionally registers the DSP route.</string>
     <string name="stock_ldac">High-quality mode normally uses software encoding.</string>
-    <string name="change_ldac">Allows ADSP encoding with the stock LDAC format.</string>
+    <string name="change_ldac">ADSP offload verified on SM8850. The Companion LDAC patch supports HIGH / MID / LOW / ABR. If the stock HAL rejects a mode, Bluetooth retries with the HIGH tag and keeps the requested bitrate.</string>
     <string name="stock_lhdc">Android defines the codec, but the native stack rejects it.</string>
     <string name="change_lhdc">Enables the built-in software encoder for compatible receivers.</string>
     <string name="stock_opus">The native stack forces the A2DP priority to −1.</string>

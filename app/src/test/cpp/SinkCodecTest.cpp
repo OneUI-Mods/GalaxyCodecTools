@@ -642,6 +642,86 @@ void checkPlaybackHooks() {
   adaptive.halTransportOff = adaptive.halAudioTagOff = adaptive.halTransportAudioTagOff = 0;
 }
 
+void checkLdacFallback() {
+  unlockAptxAdaptive = false;
+  offloadLdac = true;
+  adaptive.halTransportOff = 0x20;
+  adaptive.halTransportAudioTagOff = 0x78;
+  uint8_t client[0x28]{};
+  static uint8_t transport[0x84]{2};
+  Info pointer = transport;
+  std::memcpy(client + 0x20, &pointer, sizeof(pointer));
+  transport[0x78] = transport[0x80] = 1;
+  transport[0x10] = 5;
+  transport[0x68] = 2;
+  const int hz = 96000, bitrate = 660000;
+  std::memcpy(transport + 0x28, &hz, sizeof(hz));
+  std::memcpy(transport + 0x14, &bitrate, sizeof(bitrate));
+  auto &quality = transport[0x2d];
+  static int calls, first, retry;
+  originalStartSession = [](void *) {
+    if (++calls == 1) return first;
+    assert(calls == 2 && transport[0x2d] == 0);
+    return retry;
+  };
+  auto run = [&](int result, int expectedCalls = 1) {
+    calls = 0;
+    assert(halClientStartSessionHook(client) == result && calls == expectedCalls);
+    assert(!std::memcmp(transport + 0x14, &bitrate, sizeof(bitrate)));
+  };
+  auto before = halStartSession.snapshot();
+  first = -71;
+  for (int q : {1, 2, 3}) {
+    quality = q;
+    run(0, 2);
+    assert(!quality && ldacHalFallbackHits == unsigned(q));
+    const auto after = halStartSession.snapshot();
+    assert(!after.result && after.hits == before.hits + q && after.failures == before.failures);
+    assert(after.config.sampleRateHz == hz && after.config.codecType == 5);
+  }
+  readStatus();
+  assert(status.find(";ldac_hal_fb_hits=3;") != status.npos);
+  assert(std::strstr(nativeEvents.read().data(), "LDAC_HAL_FB q=3->0"));
+  quality = 3;
+  retry = -22;
+  run(-71, 2);
+  assert(quality == 3 && halStartSession.snapshot().result == -71);
+  assert(halStartSession.failures == before.failures + 1);
+  for (int rc : {0, -16}) {
+    first = rc;
+    run(rc);
+    assert(quality == 3 && halStartSession.failures == before.failures + 1);
+  }
+  first = -71;
+  for (int q : {0, 4, 255}) {
+    quality = q;
+    run(first);
+    assert(quality == q);
+  }
+  quality = 1;
+  for (int offset : {0, 0x78, 0x10, 0x68}) {
+    transport[offset] ^= 1;
+    run(first);
+    transport[offset] ^= 1;
+  }
+  adaptive.halTransportAudioTagOff = 0x80;
+  run(first);
+  adaptive.halTransportAudioTagOff = 0x78;
+  for (auto gate : {&masterEnabled, &ready, &offloadLdac}) {
+    *gate = false;
+    run(first);
+    *gate = true;
+  }
+  std::memset(client, 0, sizeof(client));
+  run(first);
+  adaptive.halTransportOff = 0;
+  run(first);
+  assert(quality == 1 && ldacHalFallbackHits == 3);
+  adaptive.halTransportAudioTagOff = 0;
+  offloadLdac = false;
+  unlockAptxAdaptive = true;
+}
+
 void checkAdaptiveHooks() {
   const auto info = buildAptxAdaptiveOta({0x10, 2});
   originalSupport = stockSupport;
@@ -779,6 +859,27 @@ void checkAdaptiveHooks() {
     assert(bool(originalUpdateConfig.load()) == (fail != 25));
     assert(bool(originalStartSession.load()) == (fail != 26));
   }
+  // LDAC 単独の有効化では開始フックだけを登録し、後から Adaptive が同じ入口を再利用する。
+  count = optionalCalls = 0;
+  unlockAptxAdaptive = aptxAdReady = false;
+  originalStartSession = nullptr;
+  adaptive = t;
+  adaptive.halTransportOff = 0x20;
+  adaptive.halTransportAudioTagOff = 0x78;
+  playbackScanned = true;
+  examined = true;
+  auto configureLdac = [](bool enabled) {
+    Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure(
+        nullptr, nullptr, true, true, true, true, true, 4501, enabled);
+  };
+  configureLdac(true);
+  assert(!count && optionalCalls == 1 && originalStartSession.load() && ldacExamined);
+  assert(!adaptiveExamined && !aptxAdReady);
+  configureLdac(false);
+  configureLdac(true);
+  Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxAdaptive(nullptr, nullptr, true);
+  assert(count == 17 && optionalCalls == 1 && aptxAdReady);
+  configureLdac(false);
   checkAdaptiveDelegation(info);
   originalIndex = [](Info) { return 77; };
   originalHalConfig = [](Info, uint8_t *) { return false; };
@@ -828,6 +929,7 @@ void checkAdaptiveHooks() {
   assert(status.find("rva_btm_vsc=0x1a;") != status.npos);
   assert(status.ends_with("aptx_ad_hal_ch_mode=0;aptx_ad_hal_features=0xf000007"));
   checkPlaybackHooks();
+  checkLdacFallback();
   checkAvdtDelegation(info);
   for (int flag : {1, 8}) {
     std::memset(hal, 0, sizeof(hal));

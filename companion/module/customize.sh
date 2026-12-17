@@ -19,7 +19,7 @@ err=$("$patcher" "$stock" "$target" 2>&1) || {
     [ -n "$err" ] && ui_print "! $err"
     abort "! Unsupported Bluetooth Audio AIDL HAL. Stock HAL unchanged."
 }
-if "$patcher" --verify-only "$stock" >/dev/null 2>&1; then
+if "$patcher" --is-patched "$stock" >/dev/null 2>&1; then
     # 上書き時はマウント中の HAL と異なるハッシュだけを旧版から引き継ぐ。
     prev_sha=/data/adb/modules/galaxy_codec_tools_aptx_adaptive/stock.sha256
     mounted_sha=$(sha256sum "$stock") || abort "! Cannot hash mounted HAL."

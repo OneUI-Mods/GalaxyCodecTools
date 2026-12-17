@@ -25,8 +25,10 @@ cat > "$MODPATH/bin/patch_bt_audio_hal" <<'PATCH'
 #!/bin/sh
 if [ "$1" = --verify-only ]; then
     grep -q '^patched:' "$2"
+elif [ "$1" = --is-patched ]; then
+    grep -Eq '^(old|patched):' "$2"
 else
-    sed 's/^stock:/patched:/' "$1" > "$2"
+    sed -E 's/^(stock|old):/patched:/' "$1" > "$2"
 fi
 PATCH
 cat > "$root/bin/getprop" <<'PROP'
@@ -92,6 +94,21 @@ echo stock:1 > "$root/stock"
 [ "$(cat "$build")" = vendor1 ]
 [ "$(cat "$hash")" = "$(sha256sum "$stock")" ]
 original=$(cat "$hash")
+
+# aptX Adaptive だけの旧版がマウント中でも、導入時と起動時に純正のハッシュを保持する。
+prev="$root/adb/modules/galaxy_codec_tools_aptx_adaptive"
+mkdir -p "$prev"
+cp "$hash" "$prev/stock.sha256"
+echo old:1 > "$stock"
+. "$MODPATH/customize.sh"
+[ "$(cat "$hash")" = "$original" ]
+[ "$(cat "$target")" = patched:1 ]
+cp "$stock" "$target"
+run_module post-fs-data
+check_state 1 pending_mount
+[ "$(cat "$hash")" = "$original" ]
+[ "$(cat "$target")" = patched:1 ]
+[ "$(cat "$stock")" = old:1 ]
 cp "$target" "$stock"
 run_module post-fs-data
 [ "$(cat "$build")" = vendor1 ]

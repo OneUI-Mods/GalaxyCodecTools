@@ -91,6 +91,9 @@ class DiagnosticReportBuilderTest {
         val base = "hal_start_ses_fail=3;hal_start_ses_last_rc=-71"
         fun hints(status: String, process: String = "") = DiagnosticReportBuilder.diagnosisHints(CodecSettings(),
             Snapshot(pid = 1, nativeStatus = status, properties = "other=1\n${SnapdragonGuard.COMPANION_PROC}=$process"))
+        assertEquals(listOf("ldac_hal_start_session_failed(fail=3,rc=-71,ses=2,atag=1,ctype=5,stag=2)"),
+            hints("$base;hal_start_ses_type=2;hal_start_ses_atag=1;hal_start_ses_ctype=5;hal_start_ses_stag=2"))
+        assertEquals(listOf("ok"), hints("hal_start_ses_fail=0;hal_start_ses_last_rc=-16;hal_start_ses_ctype=5"))
         assertEquals(listOf("hal_process_unpatched"), hints("", "unpatched_in_proc"))
         assertEquals(listOf("hal_process_unpatched",
             "hal_start_session_failed(fail=3,rc=-71,ses=2,atag=1,ctype=8,stag=4,proc=unpatched_in_proc)"),
@@ -109,9 +112,9 @@ class DiagnosticReportBuilderTest {
             nativeStatus = "state=installed;rva_offload_rsp=0x123;offload_rsp_fail=2;hal_start_ses_fail=1;" +
                 "rva_btm_vsc=0x9ea488;qti_offload_start_hits=1;qti_offload_start_fail=0;" +
                 "qti_offload_stop_hits=1;qti_offload_last_status=0x0;" +
-                "hal_upd_cfg_atag=1;hal_start_ses_ctype=8;hal_start_ses_hz=48000",
+                "hal_upd_cfg_atag=1;hal_start_ses_ctype=8;hal_start_ses_hz=48000;ldac_hal_fb_hits=1",
             nativeEvents = "2 1ms AD_CFG\n3 2ms HAL_START_SES rc=-1\n4 3ms OFFLOAD_RSP op=0001" +
-                "\n5 4ms QTI_START rate=1 mtu=1012\n6 5ms QTI_START_RSP st=00\n7 6ms QTI_STOP_RSP st=00")
+                "\n5 4ms QTI_START rate=1 mtu=1012\n6 5ms QTI_START_RSP st=00\n7 6ms QTI_STOP_RSP st=00\n8 7ms LDAC_HAL_FB q=3->0")
         val report = DiagnosticReportBuilder.build("0.3.14", 26, emptyMap(), CodecSettings(), playback,
             emptyList(), time, Locale.JAPAN)
         assertTrue(report.lines().contains("rva_btm_vsc=0x9ea488"))

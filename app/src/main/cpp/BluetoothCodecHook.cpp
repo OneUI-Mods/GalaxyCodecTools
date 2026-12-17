@@ -33,6 +33,8 @@ using Update = void (*)(void *);
 using GetInterface = const void *(*)(int);
 
 std::atomic<bool> masterEnabled{}, unlockAptxHd{}, unlockLhdcv5{}, unlockOpus{}, offloadAptxHd{};
+std::atomic<bool> offloadLdac{}, ldacExamined{}, playbackScanned{};
+std::atomic<uint64_t> ldacHalFallbackHits{};
 std::atomic<bool> unlockSinkOpus{}, unlockSinkAac{};
 std::atomic<int32_t> opusPriority{4501};
 std::atomic<uint64_t> hdHits{}, lhdcHits{}, opusHits{}, priorityHits{}, halHits{};
@@ -359,23 +361,40 @@ bool halClientUpdateAudioConfigHook(void *self, const void *config) {
 }
 
 int halClientStartSessionHook(void *self) {
-  const bool observe = adaptiveEnabled();
+  const bool observe = adaptiveEnabled() || (enabled() && offloadLdac.load());
   HalConfig sent;
+  Info transport = nullptr;
   if (observe && self && adaptive.halTransportOff && adaptive.halTransportAudioTagOff >= 0x70) {
-    Info transport;
     std::memcpy(&transport, static_cast<Info>(self) + adaptive.halTransportOff, sizeof(transport));
     if (transport) {
       sent.sessionType = transport[0];
       sent.readAudio(transport + 8, adaptive.halTransportAudioTagOff - 8);
       if (sent.audioTag == 1) {
         sent.sampleRateHz = 0;
-        if (sent.specificTag == 4)
+        if (sent.specificTag == 4 || (sent.codecType == 5 && sent.specificTag == 2 && adaptive.hasLdacLayout()))
           std::memcpy(&sent.sampleRateHz, transport + 0x28, sizeof(sent.sampleRateHz));
       }
     }
   }
-  const int rc = delegate(originalStartSession, self);
-  if (observe && halStartSession.record(rc, rc != 0, sent))
+  int rc = delegate(originalStartSession, self);
+  if (rc == -71 && enabled() && offloadLdac.load() && transport && adaptive.hasLdacLayout() &&
+      sent.sessionType == 2 && sent.audioTag == 1 && sent.codecType == 5 && sent.specificTag == 2) {
+    // 純正 HAL が拒否した場合だけ、ビットレートを保ち品質タグを HIGH にして一度再試行する。
+    auto *quality = const_cast<uint8_t *>(transport) + 0x2d;
+    const auto original = *quality;
+    if (original >= 1 && original <= 3) {
+      *quality = 0;
+      if (delegate(originalStartSession, self) == 0) {
+        rc = 0;
+        ++ldacHalFallbackHits;
+        recordEvent("LDAC_HAL_FB", "q=%u->0", unsigned(original));
+      } else {
+        *quality = original;
+      }
+    }
+  }
+  // 開始済みのセッションへの再呼び出しは失敗に含めない。
+  if (observe && halStartSession.record(rc, rc != 0 && rc != -16, sent))
     recordEvent("HAL_START_SES", "rc=%d ses=%d atag=%d ctype=%d stag=%d hz=%d", rc,
                 sent.sessionType, sent.audioTag, sent.codecType, sent.specificTag, sent.sampleRateHz);
   return rc;
@@ -910,12 +929,27 @@ void installAdaptiveHooks(const AptxAdaptiveTargets &t) noexcept {
   recordEvent("HOOK", "ad=%s rc=%d", tx.step, tx.rc);
 }
 
-// 無効時は探索も登録もしない。起動後の初回有効化でも既存フックは再登録しない。
-void attemptAdaptive() noexcept {
-  if (!enabled() || !targets.create || !unlockAptxAdaptive || adaptiveExamined) return;
-  adaptive = resolveAptxAdaptive(image, targets, true);
-  adaptiveExamined = true;
-  installAdaptiveHooks(adaptive);
+// LDAC が先に有効になっても、フック前の探索結果を後から Adaptive で再利用する。
+void attemptPlaybackHooks() noexcept {
+  if (!enabled()) return;
+  const bool wantAdaptive = targets.create && unlockAptxAdaptive && !adaptiveExamined;
+  const bool wantLdac = offloadLdac && !ldacExamined;
+  if (!wantAdaptive && !wantLdac) return;
+  if (!playbackScanned) {
+    adaptive = resolveAptxAdaptive(image, targets, true);
+    playbackScanned = true;
+  }
+  if (wantAdaptive) {
+    adaptiveExamined = true;
+    installAdaptiveHooks(adaptive);
+  }
+  if (wantLdac) {
+    ldacExamined = true;
+    // 同じ登録処理で Adaptive が既に試した場合は二重にフックしない。
+    if (!(wantAdaptive && aptxAdReady) && adaptive.hasLdacLayout())
+      installDiagnostic("halClientStartSession", adaptive.halClientStartSession,
+                        halClientStartSessionHook, originalStartSession, {});
+  }
 }
 
 // 二つの分岐を同じ保護範囲で処理し、途中で失敗した場合は両方とも元に戻す。
@@ -981,7 +1015,7 @@ void installTargets() noexcept {
         installDiagnostic("avdtSetconfigRej", targets.avdtSetconfigRej, avdtSetconfigRejHook, originalAvdtRej, tx);
         installDiagnostic("avdtSetconfigRsp", targets.avdtSetconfigRsp, avdtSetconfigRspHook, originalAvdtRsp, tx);
       }
-      attemptAdaptive();
+      attemptPlaybackHooks();
       return;
     }
   } catch (...) {
@@ -996,7 +1030,7 @@ void installTargets() noexcept {
 void attempt() noexcept {
   if (!masterEnabled || !installHook.load()) return;
   if (examined) {
-    attemptAdaptive();
+    attemptPlaybackHooks();
     return;
   }
   const auto candidate = findImage();
@@ -1058,7 +1092,7 @@ LibraryLoaded native_init(const NativeApi *api) {
 extern "C" JNIEXPORT void JNICALL
 Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure(
     JNIEnv *, jclass, jboolean master, jboolean hd, jboolean lhdc, jboolean opus, jboolean offload,
-    jint priority) {
+    jint priority, jboolean ldac) {
   if (!master) {
     masterEnabled = false;
     lastTxCodec = unknownCodec;
@@ -1069,8 +1103,9 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure(
   opusPriority = std::clamp<int32_t>(priority, 1, 999999);
   unlockOpus = opus;
   offloadAptxHd = offload;
+  offloadLdac = ldac;
   masterEnabled = master;
-  if (master && !examined)
+  if (master && (!examined || (ldac && !ldacExamined)))
     requestInstall();
 }
 
@@ -1109,7 +1144,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
   const auto rejection = avdtLastRejection.load();
   const auto peer = rawHex(diag.peerRawBytes, diag.peerRawLen);
   const auto tx = rawHex(diag.txRawBytes, diag.txRawLen);
-  const auto ad = adaptiveExamined ? adaptive : AptxAdaptiveTargets{};
+  const auto ad = playbackScanned ? adaptive : AptxAdaptiveTargets{};
   // 探索完了が公開されるまでは書き込み中の構造体に触れない。
   const bool scanned = examined.load();
   const Targets scan = scanned ? targets : Targets{};
@@ -1165,7 +1200,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "hal_start_req_low_latency=%u;hal_upd_cfg_last_ok=%d;"
       "hal_upd_cfg_atag=%d;hal_upd_cfg_ctype=%d;hal_upd_cfg_stag=%d;"
       "hal_start_ses_type=%d;hal_start_ses_atag=%d;hal_start_ses_ctype=%d;hal_start_ses_stag=%d;"
-      "hal_start_ses_hz=%d;aptx_ad_hal_cap_ext_ver=%u;"
+      "hal_start_ses_hz=%d;ldac_hal_fb_hits=%llu;aptx_ad_hal_cap_ext_ver=%u;"
       "aptx_ad_hal_ch_mode=%d;aptx_ad_hal_features=0x%x",
       masterEnabled ? state.load() : "disabled", scanned ? image.buildId : "",
       active && ((scan.supported && originalSupport.load()) || (scan.inlineGates() && originalCreate.load())),
@@ -1224,6 +1259,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       update.hits, update.failures, session.hits, session.failures, session.result, request >> 8, update.result,
       update.config.audioTag, update.config.codecType, update.config.specificTag, session.config.sessionType,
       session.config.audioTag, session.config.codecType, session.config.specificTag, session.config.sampleRateHz,
+      static_cast<unsigned long long>(ldacHalFallbackHits.load()),
       unsigned(diag.halCapExtVer), diag.halChannelMode, diag.halFeatures);
   if (length < 0 || size_t(length) >= sizeof(buffer)) return env->NewStringUTF("state=status_overflow");
   return env->NewStringUTF(buffer);

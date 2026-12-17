@@ -82,6 +82,63 @@ void save(const std::string &path, const Bytes &data) {
   assert(file.write(reinterpret_cast<const char *>(data.data()), data.size()));
 }
 
+void testLdac(const std::string &source, const std::string &result, bool page, bool stripped) {
+  auto stock = fixture(Layout::WithSsc, stripped);
+  if (!stripped) put(stock, 0x240 + offsetof(Section, size), Address{96});
+  put(stock, 0x620, 2u);
+  put(stock, 0x624, 1u);
+  put(stock, 0x348, Symbol{64, 0x12, 0, 1, 0x4720, 8});
+  std::strcpy(reinterpret_cast<char *>(stock.data() + 0x440),
+              "_ZN20BluetoothAudioCodecs31IsOffloadLdacConfigurationValid");
+  put(stock, 0x1720, 0xd503245fu);
+  put(stock, 0x1724, Elf::branch(0x4724, 0x4300));
+  put(stock, 0x1300, std::array<uint32_t, 20>{
+      0xd503233f, 0xd0000269, 0x9106a129, 0xa9402528, 0xeb09011f, 0x54000120,
+      0xd368be8a, 0x3940010b, 0x6b0a017f, 0x540000a0, 0x91000508, 0xeb09011f,
+      0x54ffff61, 0xaa0903e8, 0xeb09011f, 0x54000060, 0x52800020, 0x14000002,
+      0x2a1f03e0, 0xd65f03c0});
+  if (!page) {
+    put(stock, 0x1304, 0xd503201fu);
+    put(stock, 0x1308, 0x10270869u);
+  }
+  auto check = [&](const Bytes &data, bool aptxOnly) {
+    save(source, data);
+    try { patchFile(source.c_str(), nullptr, aptxOnly); }
+    catch (const std::runtime_error &) { return false; }
+    return true;
+  };
+  // --is-patched は旧版も検出し、--verify-only は両方の適用を要求する。
+  auto old = stock;
+  Elf(old).process(false, true);
+  assert(!check(stock, true) && !check(stock, false));
+  assert(check(old, true) && !check(old, false));
+  auto expected = old;
+  const auto site = page ? 0x1304 : 0x1308;
+  put(expected, site, Elf::LdacWords{0xd368be8a, 0x71000d5f,
+      page ? 0x540001e8u : 0x540001c8u, page ? 0x1400000cu : 0x1400000bu});
+  for (const auto *input : {&stock, &old, &expected}) {
+    save(source, *input);
+    patchFile(source.c_str(), result.c_str());
+    assert(readFile(source.c_str()) == *input && readFile(result.c_str()) == expected);
+    assert(check(expected, true) && check(expected, false));
+  }
+  for (int i = 0; i < 4; ++i) {
+    auto damaged = expected;
+    damaged[site + i * 4] ^= 1;
+    assert(check(damaged, true) && !check(damaged, false));
+  }
+  // シンボル欠落・不明な命令列・走査先の不一致では LDAC を変更しない。
+  for (int at : {0x348, 0x1724, site, 0x130c, 0x1310, 0x1314, 0x1318, 0x131c,
+                 0x1320, 0x1324, 0x1328, 0x132c, 0x1330, 0x1334, 0x1338, 0x133c, 0x1340, 0x134c}) {
+    auto unknown = stock;
+    put(unknown, at, 0u);
+    auto onlyAptx = unknown;
+    Elf(onlyAptx).process(false, true);
+    Elf(unknown).process(false);
+    assert(unknown == onlyAptx && check(unknown, false));
+  }
+}
+
 void testWriteAll() {
   const Bytes data{0, 1, 2, 0xff};
   assert(!writeAll(-1, data));
@@ -103,6 +160,8 @@ int main() {
   char temp[] = "/tmp/hal-test.XXXXXX";
   assert(mkdtemp(temp));
   std::string source = std::string(temp) + "/stock", result = std::string(temp) + "/patched";
+  for (bool page : {false, true})
+    for (bool stripped : {false, true}) testLdac(source, result, page, stripped);
   for (const auto layout : {Layout::JumpTable, Layout::WithoutSsc, Layout::WithSsc}) {
     for (bool stripped : {false, true}) {
       const auto data = fixture(layout, stripped);

@@ -15,8 +15,8 @@ Galaxy Codec Tools は、Snapdragon 搭載 Samsung Galaxy 向けの Vector（lib
   - 既存の **SBC / AAC / aptX / LDAC / SSC** と合わせ、端末内蔵の **全 8 コーデック** を利用可能にします。
   - **aptX Adaptive（R1.0 / R2.1 / R2.2 · 44.1 / 48 / 96 kHz）** は追加モジュール（Companion）が必要な ADSP 専用の送信機能です。初期状態ではオフです。真の aptX Lossless と QHS は非対応です。
 - **Snapdragon ADSP ハードウェアオフロード拡張**
-  - **aptX HD / AAC / LDAC** の ADSP ハードウェアオフロードを有効にできます。SM8850 の実機 RF 検証では、aptX HD / aptX / AAC / SBC で `session_type=2` の動作を確認済みです。
-  - **LDAC オフロードは既定でオフ・非推奨です。** 機種によっては QTI Audio HAL の `IsOffloadLdacConfigurationValid` が設定を拒否し、無音になります。
+  - **aptX HD / AAC / LDAC** の ADSP ハードウェアオフロードを有効にできます。SM8850 の実機 RF 検証では、aptX HD / aptX / AAC / SBC と **LDAC（44.1 / 48 / 88.2 / 96 kHz · 16 / 24 / 32 bit）** で `session_type=2` を確認しました。
+  - **LDAC オフロードは既定でオフです。** SM-S948Q の純正 HAL は `IsOffloadLdacConfigurationValid` で `qualityIndex=HIGH` だけを許可するため、ほかの音質ではセッション開始に失敗して無音になります。Companion の LDAC 修正を適用すると、HAL が HIGH / MID / LOW / ABR の全 4 種を受け付けます。未導入・再起動前でも、対応する Bluetooth 実装では HAL の拒否時（`rc=-71`）に指定ビットレートを保ったまま品質タグを HIGH に変えて一度だけ自動で再試行します。この場合、ABR の自動調整は働きません。音切れや無音が続く場合はオフにしてください。
   - Opus / LHDC v5 を Samsung BigData が `CODEC_SBC` と誤分類した場合は ID を自動補正し、AudioFlinger が誤ったオフロードセッションを開いて無音になるのを防ぎます。
 - **コーデック優先度プリセット＆カスタム順序**
   - 「純正順（解放のみ）」「汎用高音質優先」「カスタム」から選べます。「汎用高音質優先」では aptX Adaptive / LDAC / LHDC v5 / aptX HD を SSC より優先し、「カスタム」ではコーデックごとに優先度を指定できます。

@@ -66,10 +66,11 @@ struct AptxAdaptiveTargets {
   Address avdtMsgPrsCfg{}, avdtMsgBldCfg{};
   Address avdtSetconfigRej{}, avdtSetconfigRsp{};
   Address btmVendorSpecificCommand{};
-  // 再生経路の診断専用。必須フックの件数とマスクには含めない。
+  // 再生経路の診断と LDAC の再試行用。必須フックの件数とマスクには含めない。
   Address btaAvOffloadRsp{}, btifA2dpOnStarted{}, a2dpTransportStartRequest{};
   Address halClientUpdateAudioConfig{}, halClientStartSession{};
   uint32_t halTransportOff{}, halAudioTagOff{}, halTransportAudioTagOff{};
+  bool hasLdacLayout() const { return halTransportOff > 0 && halTransportAudioTagOff == 0x78; }
   uint32_t aptxAdFoundMask{}, aptxAdConflictMask{};
   static constexpr size_t hookCount = 19;
   static constexpr uint32_t required = (1u << (hookCount + 1)) - 1;

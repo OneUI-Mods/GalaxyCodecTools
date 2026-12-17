@@ -12,7 +12,7 @@ private const val NATIVE_STATUS_LIMIT = 8192
 internal fun String.persistentStatus() = substringBefore(";rva_offload_rsp=")
 
 private val playbackEvents = setOf("OFFLOAD_REQ", "OFFLOAD_RSP", "A2DP_STARTED", "HAL_START_REQ",
-    "HAL_UPD_CFG", "HAL_START_SES", "QTI_START", "QTI_START_RSP", "QTI_STOP_RSP")
+    "HAL_UPD_CFG", "HAL_START_SES", "LDAC_HAL_FB", "QTI_START", "QTI_START_RSP", "QTI_STOP_RSP")
 
 internal fun String.persistentEvents() = lineSequence().filterNot {
     it.substringAfter("ms ", "").substringBefore(' ') in playbackEvents

@@ -1288,8 +1288,10 @@ AptxAdaptiveTargets resolveAptxAdaptive(const Image &image, const Targets &core,
   AdaptiveScan scan{image};
   for (auto segment : image.executable)
     if (segment.start) scan.scan(segment);
-  // 個別の HAL 変換しかない旧版では部分一致したフック候補を公開しない。
-  if (core.inlineGates() && !scan.matches[HalConfig].value) return out;
+  // 個別の HAL 変換しかない旧版でも、独立して照合できるセッション開始は探索する。
+  const bool sessionOnly = core.inlineGates() && !scan.matches[HalConfig].value;
+  if (sessionOnly && !scan.matches[StartSession].unique()) return out;
+  const auto factory = out;
   scan.finish();
   // コア登録後はフックされた先頭命令から関数境界を再検出できない。
   // 任意診断の登録前に確定した候補だけを再利用し、未検出なら通常の探索結果に従う。
@@ -1343,12 +1345,20 @@ AptxAdaptiveTargets resolveAptxAdaptive(const Image &image, const Targets &core,
   out.a2dpTransportStartRequest = playback(StartRequest);
   out.halClientUpdateAudioConfig = playback(UpdateConfig);
   out.halClientStartSession = playback(StartSession);
+  resolveHalOffsets(image, out);
+  if (sessionOnly) {
+    // 従来どおり Adaptive の部分一致は公開しない。
+    auto session = factory;
+    session.halClientStartSession = out.halClientStartSession;
+    session.halTransportOff = out.halTransportOff;
+    session.halTransportAudioTagOff = out.halTransportAudioTagOff;
+    return session;
+  }
   const auto vsc = findVendorCommand(image, out.btaAvVendorOffloadStart);
   if (vsc && !reserved(vsc) && vsc != core.avdtMsgPrsCfg && vsc != core.avdtMsgBldCfg &&
       vsc != core.avdtSetconfigRej && vsc != core.avdtSetconfigRsp &&
       std::none_of(scan.matches.begin(), scan.matches.end(), [vsc](const auto &m) { return m.value == vsc; }))
     out.btmVendorSpecificCommand = vsc;
-  resolveHalOffsets(image, out);
   return out;
 }
 }

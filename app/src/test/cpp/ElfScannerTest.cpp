@@ -265,6 +265,18 @@ void checkPlaybackDiagnostics() {
     assert(!t.halTransportOff && !t.halAudioTagOff && !t.halTransportAudioTagOff);
     f.code[index] ^= 1u << 10;
   }
+  // LDAC の品質タグを書き換えられるのは、実機で確認した配置だけ。
+  assert(!resolveAptxAdaptive(f.image(), {}).hasLdacLayout());
+  f.code[configLoad] -= 2u << 10;
+  f.code[transportLoad + 2] -= 2u << 10;
+  const Targets legacy{.create = 1, .inlineAptxHdPatch = 2, .inlineLc3Patch = 3,
+                       .inlineAptxHdReplacement = 4, .inlineLc3Replacement = 5};
+  for (const auto &core : {Targets{}, legacy}) {
+    const auto ldac = resolveAptxAdaptive(f.image(), core, true);
+    assert(ldac.hasLdacLayout() && ldac.halClientStartSession == session && !ldac.aptxAdFoundMask);
+  }
+  f.code[configLoad] += 2u << 10;
+  f.code[transportLoad + 2] += 2u << 10;
   // 即値を入れたレジスタが上書きされた場合は追跡を打ち切る。
   f.code[transportLoad - 1] = movSize(8) | 25;
   assert(!resolveAptxAdaptive(f.image(), {}).halTransportOff);

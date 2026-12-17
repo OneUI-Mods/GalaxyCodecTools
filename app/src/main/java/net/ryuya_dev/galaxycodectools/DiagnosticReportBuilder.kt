@@ -36,6 +36,7 @@ internal object DiagnosticReportBuilder {
         if (process == "unpatched_in_proc") add("hal_process_unpatched")
         if (hits("hal_start_ses_fail") > 0) {
             add(buildString {
+                if (status["hal_start_ses_ctype"] == "5") append("ldac_")
                 append("hal_start_session_failed(fail=${hits("hal_start_ses_fail")},rc=${status["hal_start_ses_last_rc"] ?: "?"}")
                 for (field in listOf("type", "atag", "ctype", "stag")) {
                     val value = status["hal_start_ses_$field"]?.toIntOrNull() ?: continue

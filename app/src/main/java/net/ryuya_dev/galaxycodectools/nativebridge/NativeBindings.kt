@@ -11,6 +11,7 @@ object NativeBindings {
         unlockOpus: Boolean,
         offloadAptxHd: Boolean,
         opusPriority: Int,
+        offloadLdac: Boolean,
     )
 
     @JvmStatic external fun configureAptxAdaptive(enableAptxAdaptive: Boolean)

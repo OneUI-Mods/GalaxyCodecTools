@@ -91,9 +91,16 @@ private fun nativeDigest(info: ApplicationInfo): String = ZipFile(info.sourceDir
 internal class NativeBridge(val loader: ClassLoader) {
     private val bindings = loader.loadClass("net.ryuya_dev.galaxycodectools.nativebridge.NativeBindings")
         .also { check(it.classLoader === loader) }
-    private val configure = bindings.getMethod("configure", Boolean::class.javaPrimitiveType,
-        Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
-        Boolean::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+    private val configure = runCatching {
+        bindings.getMethod("configure", Boolean::class.javaPrimitiveType,
+            Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
+            Boolean::class.javaPrimitiveType, Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+    }.getOrNull()
+    private val configureLegacy = if (configure == null) {
+        bindings.getMethod("configure", Boolean::class.javaPrimitiveType,
+            Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
+            Boolean::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+    } else null
     private val configureAdaptive = runCatching {
         bindings.getMethod("configureAptxAdaptive", Boolean::class.javaPrimitiveType)
     }.getOrNull()
@@ -115,8 +122,14 @@ internal class NativeBridge(val loader: ClassLoader) {
     fun events() = runCatching { events?.invoke(null) as? String }.getOrNull().orEmpty()
     fun load() { bindings.getMethod("load").invoke(null) }
     fun configure(s: CodecSettings) {
-        configure.invoke(null, s.masterEnabled, s.unlockAptxHd, s.unlockLhdcv5, s.unlockOpus,
-            s.offloadAptxHd, CodecPolicy.priority(s, 6))
+        if (configure != null) {
+            configure.invoke(null, s.masterEnabled, s.unlockAptxHd, s.unlockLhdcv5, s.unlockOpus,
+                s.offloadAptxHd, CodecPolicy.priority(s, 6), s.offloadLdac)
+        } else {
+            // ホット更新前の旧ライブラリ（6引数版）でも設定適用を維持する。
+            configureLegacy?.invoke(null, s.masterEnabled, s.unlockAptxHd, s.unlockLhdcv5, s.unlockOpus,
+                s.offloadAptxHd, CodecPolicy.priority(s, 6))
+        }
         // ホット更新前のライブラリに追加の JNI 入口がなくても従来の設定を適用する。
         runCatching { configureAdaptive?.invoke(null, s.masterEnabled && s.unlockAptxAdaptive) }
             .onFailure { hookWarning("configureAptxAdaptive", it) }

@@ -43,7 +43,7 @@ struct Symbol {
   Address value, size;
 };
 struct Dynamic { Address tag, value; };
-struct Validators { Address codec, aptx; };
+struct Validators { Address codec, aptx, ldac; };
 constexpr unsigned tagOff = 0x48;
 using Trampoline = std::array<uint32_t, 8>;
 static_assert(sizeof(Trampoline) == 32);
@@ -109,6 +109,7 @@ struct Elf {
     check(table, count * sizeof(Symbol));
     check(strings, length);
     Validators found{};
+    bool ambiguousLdac = false;
     for (Address i = 0; i < count; ++i) {
       auto sym = read<Symbol>(table + i * sizeof(Symbol));
       if (!sym.section || !sym.value || !sym.name || !(sym.info >> 4)) continue;
@@ -121,12 +122,17 @@ struct Elf {
       Address *entry = nullptr;
       if (text.find("IsOffloadCodecConfigurationValid") != text.npos) entry = &found.codec;
       else if (text.find("IsOffloadAptxConfigurationValid") != text.npos) entry = &found.aptx;
-      else continue;
+      else if (text.find("IsOffloadLdacConfigurationValid") != text.npos) {
+        if ((sym.value & 3) || (found.ldac && found.ldac != sym.value)) ambiguousLdac = true;
+        found.ldac = sym.value;
+        continue;
+      } else continue;
       require(!(sym.value & 3) && (!*entry || *entry == sym.value),
               "検証関数のアドレスを一意に特定できません");
       *entry = sym.value;
     }
     require(found.codec, "対象シンボルがありません");
+    if (ambiguousLdac) found.ldac = 0;
     return found;
   }
 
@@ -335,8 +341,92 @@ struct Elf {
     return start;
   }
 
-  void process(bool verifyOnly) {
+  using LdacWords = std::array<uint32_t, 4>;
+  struct LdacPatch {
+    Address site{};
+    LdacWords words{};
+    bool patched{};
+  };
+
+  // 置換後も残る品質の抽出命令を起点に、ベクタ走査のレジスタと全分岐を照合する。
+  LdacPatch findLdac(Address entry) const {
+    const auto body = functionBody(entry);
+    const auto &segment = segments[load(body, 4, true)];
+    const auto ret = firstReturn(body, segment.va + segment.filesz);
+    LdacPatch found{};
+    for (auto pc = body; pc < ret && ret - pc >= 44; pc += 4) {
+      const auto extract = code(pc);
+      if (pc - body < 16 || (extract & 0xfffffc00) != 0xd368bc00) continue;
+      const auto dst = extract & 31, src = (extract >> 5) & 31;
+      const auto ldrb = code(pc + 4), begin = (ldrb >> 5) & 31, byte = ldrb & 31;
+      const auto end = (code(pc + 20) >> 16) & 31;
+      const auto cmp = 0xeb00001fu | (end << 16) | (begin << 5);
+      const auto failure = code(pc + 36);
+      if (src == 31 || dst == 31 || begin == 31 || end == 31 || byte == 31 ||
+          begin == end || begin == dst || end == dst || byte == dst || byte == begin || byte == end ||
+          src == begin || src == end || (ldrb & 0xfffffc00) != 0x39400000 ||
+          code(pc + 8) != (0x6b00001fu | (dst << 16) | (byte << 5)) ||
+          code(pc + 12) != 0x540000a0 ||
+          code(pc + 16) != (0x91000400u | (begin << 5) | begin) ||
+          code(pc + 20) != cmp || code(pc + 24) != 0x54ffff61 ||
+          code(pc + 28) != (0xaa0003e0u | (end << 16) | begin) ||
+          code(pc + 32) != cmp || (failure & 0xff00001f) != 0x54000000 ||
+          code(pc + 40) != 0x52800020) continue;
+      const auto fail = destination(pc + 36, failure >> 5, 19);
+      const auto success = pc + 40;
+      if (fail <= success || fail >= ret) continue;
+
+      // adrp + add 形式では空ベクタ判定の b.eq が置換範囲の直後に残る。
+      const bool page = code(pc - 4) == 0x54000120 &&
+                        (code(pc - 16) & 0x9f000000) != 0x10000000;
+      if (page && pc - body < 20) continue;
+      const auto site = pc - (page ? 20 : 16);
+      const auto before = read<LdacWords>(offset(site, 16, true));
+      const auto base = before[0] & 31;
+      const bool address = page
+          ? (before[0] & 0x9f000000) == 0x90000000 &&
+            (before[1] & 0xffc003ff) == (0x91000000u | (base << 5) | base)
+          : (before[0] & 0x9f000000) == 0x10000000;
+      const bool stock = address && base != 31 && base != src &&
+          code(pc - 12) == (0xa9400000u | (end << 10) | (base << 5) | begin) &&
+          code(pc - 8) == cmp && code(pc - 4) == 0x54000120;
+      const auto imm19 = uint32_t((fail - (site + 8)) >> 2);
+      const LdacWords words{extract, 0x71000c1fu | (dst << 5),
+                            0x54000008u | ((imm19 & 0x7ffff) << 5), branch(site + 12, success)};
+      // 既存パッチの一命令だけが壊れた場合も、未知の純正実装として通過させない。
+      if (!stock) {
+        unsigned matches = 0;
+        for (size_t i = 0; i < words.size(); ++i) matches += before[i] == words[i];
+        if (matches < 3) continue;
+      }
+      if (found.site) return {};
+      found = {site, words, !stock};
+    }
+    return found;
+  }
+
+  void process(bool verifyOnly, bool aptxOnly = false) {
     const auto entries = validators();
+    processAptx(entries, verifyOnly);
+    if (aptxOnly || !entries.ldac) return;
+    LdacPatch patch;
+    try {
+      patch = findLdac(entries.ldac);
+    } catch (const std::runtime_error &) {
+      // 未知の LDAC 実装では従来の aptX Adaptive だけを適用する。
+      return;
+    }
+    if (!patch.site) return;
+    const auto at = offset(patch.site, sizeof(patch.words), true);
+    if (patch.patched) {
+      require(read<LdacWords>(at) == patch.words, "既存の LDAC パッチが一致しません");
+      return;
+    }
+    require(!verifyOnly, "LDAC パッチが適用されていません");
+    write(at, patch.words);
+  }
+
+  void processAptx(const Validators &entries, bool verifyOnly) {
     if (entries.aptx) checkTag(entries.aptx);
     const auto body = functionBody(entries.codec);
     const auto index = load(body, 16, true);
@@ -401,9 +491,9 @@ bool writeAll(int fd, const Bytes &data) {
   return true;
 }
 
-void patchFile(const char *input, const char *output) {
+void patchFile(const char *input, const char *output, bool aptxOnly = false) {
   auto data = readFile(input);
-  Elf(data).process(!output);
+  Elf(data).process(!output, aptxOnly);
   if (!output) return;
   std::string temp = std::string(output) + ".XXXXXX";
   int fd = mkstemp(temp.data());
@@ -426,11 +516,12 @@ void patchFile(const char *input, const char *output) {
 #ifndef PATCHER_TEST
 int main(int argc, char **argv) {
   if (argc != 3) {
-    std::fprintf(stderr, "使い方：patch_bt_audio_hal <入力.so> <出力.so> または patch_bt_audio_hal --verify-only <入力.so>\n");
+    std::fprintf(stderr, "使い方：patch_bt_audio_hal <入力.so> <出力.so> または patch_bt_audio_hal (--verify-only | --is-patched) <入力.so>\n");
     return 2;
   }
   try {
     if (std::string_view(argv[1]) == "--verify-only") patchFile(argv[2], nullptr);
+    else if (std::string_view(argv[1]) == "--is-patched") patchFile(argv[2], nullptr, true);
     else patchFile(argv[1], argv[2]);
     return 0;
   } catch (const std::exception &error) {

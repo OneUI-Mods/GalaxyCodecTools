@@ -15,8 +15,8 @@ Galaxy Codec Tools is a Vector (libxposed API 102) module for Snapdragon-powered
   - Together with **SBC / AAC / aptX / LDAC / SSC**, all **8 built-in codecs** become available.
   - **aptX Adaptive (R1.0 / R2.1 / R2.2 · 44.1 / 48 / 96 kHz)** is an ADSP-only Source option that requires the Companion module. It defaults to off. True aptX Lossless and QHS are unsupported.
 - **Snapdragon ADSP Hardware Offload Extensions**
-  - You can enable ADSP hardware offload for **aptX HD / AAC / LDAC**. Over-the-air testing on SM8850 confirmed `session_type=2` for aptX HD / aptX / AAC / SBC.
-  - **LDAC offload is off by default and is not recommended.** On some devices, the QTI Audio HAL rejects the configuration in `IsOffloadLdacConfigurationValid`, causing silence.
+  - You can enable ADSP hardware offload for **aptX HD / AAC / LDAC**. Over-the-air testing on SM8850 confirmed `session_type=2` for aptX HD / aptX / AAC / SBC and **LDAC (44.1 / 48 / 88.2 / 96 kHz · 16 / 24 / 32 bit)**.
+  - **LDAC offload is off by default.** On the SM-S948Q, the stock HAL only allows `qualityIndex=HIGH` in `IsOffloadLdacConfigurationValid`. Other modes can cause session startup to fail, leaving playback silent. The Companion LDAC patch lets the HAL accept all four modes (HIGH / MID / LOW / ABR). Even before installation or reboot, supported Bluetooth builds automatically retry once on HAL rejection (`rc=-71`), setting the quality tag to HIGH while keeping the requested bitrate. This fallback disables adaptive bitrate control for that session. Turn off LDAC offload if audio skips or stays silent.
   - The module corrects Samsung BigData IDs when Opus / LHDC v5 is misclassified as `CODEC_SBC`. This prevents AudioFlinger from opening a mismatched offload session that can cause silence.
 - **Codec Priority Presets & Custom Ordering**
   - Keep the stock order (unlock only), prefer aptX Adaptive / LDAC / LHDC v5 / aptX HD over SSC, or choose **Custom** to set individual codec priorities.

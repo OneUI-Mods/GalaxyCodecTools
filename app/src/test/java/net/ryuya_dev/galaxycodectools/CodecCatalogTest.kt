@@ -15,6 +15,9 @@ class CodecCatalogTest {
         assertEquals(setOf(Category.UNLOCKABLE, Category.STOCK_ENHANCEABLE, Category.UNSUPPORTED), CodecCatalog.categories)
         val lossless = entries.single { it.name == "aptX Lossless" }
         assertEquals(null, lossless.index)
+        val ldac = entries.single { it.index == 4 }
+        assertEquals("44.1 / 48 / 88.2 / 96", ldac.sampleRate)
+        assertEquals("16 / 24 / 32", ldac.depth)
         val adaptive = entries.single { it.index == 5 }
         assertEquals("aptX Adaptive", adaptive.name)
         assertEquals("44.1 / 48 / 96", adaptive.sampleRate)

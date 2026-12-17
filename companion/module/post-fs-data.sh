@@ -34,7 +34,7 @@ fallback() {
 
 [ -f "$stock" ] || fallback
 vendor_fp=$(vendor_build_id)
-if "$patcher" --verify-only "$stock" >/dev/null 2>&1; then
+if "$patcher" --is-patched "$stock" >/dev/null 2>&1; then
     # マウント済みの HAL を純正として記録せず、旧版が誤記録したハッシュだけを消す。
     if [ -f "$MODDIR/stock.sha256" ]; then
         mounted_sha=$(sha256sum "$stock") || fallback
