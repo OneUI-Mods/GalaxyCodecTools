@@ -1,6 +1,6 @@
 id=galaxy_codec_tools_aptx_adaptive
 name=Galaxy Codec Tools - aptX Adaptive HAL Companion
-version=v0.3.14
-versionCode=26
+version=v0.3.17
+versionCode=29
 author=ryuya-dev
-description=Enables aptX Adaptive / Lossless (R2.2) in the vendor Bluetooth Audio AIDL HAL while preserving all stock codecs, including SSC and Opus.
+description=Enables aptX Adaptive (R2.1 / R2.2) and LDAC offload quality modes (HIGH / MID / LOW / ABR) in the vendor Bluetooth Audio AIDL HAL while preserving all stock codecs, including SSC and Opus.
