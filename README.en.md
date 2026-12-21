@@ -85,7 +85,7 @@ The ADSP receives **24-bit PCM** at every sample rate. It identifies 16-bit audi
 
 Under **Unlock codecs**, install or update to Companion **v0.3.20** and turn on **aptX Lossless** (off by default). This release fixes Bluetooth NVM filename detection in the Android shell. Confirm, then use the banner to perform a full reboot. To restore the stock NVM, switch it off and reboot again. Your choice persists across Companion updates.
 
-After QHS (Qualcomm High Speed Link) verification, automatic selection prefers **44.1 kHz** for receivers advertising R2.2 Lossless and 44.1 kHz. Manual rate choices, active low latency and compatibility mode retain their usual behavior.
+After QHS (Qualcomm High Speed Link) verification, automatic selection prefers **44.1 kHz** for receivers advertising R2.2 Lossless and 44.1 kHz. Manual rate choices, active low latency and compatibility mode retain their usual behavior. See [aptX Adaptive / Lossless (QHS) Specifications & Constraints](docs/APTX_ADAPTIVE_LOSSLESS_SPECS.en.md) for full details on per-rate behavior, the 2.4 GHz Wi-Fi coexistence cap, and real-device ADSP measurements.
 
 During aptX Adaptive playback, open **Diagnostics** and tap **Capture live ADSP data (3 s)**. You can compare the QHS overlay status with the ADSP reading and check Bluetooth quality (`br_level`), encoder level and bitrate. Lossless indicates the encoder state at the time of capture. Actual transmission depends on the receiver and link conditions.
 

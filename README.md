@@ -85,7 +85,7 @@ ADSP への入力は全レートで **24 ビット PCM 固定**です。ADSP は
 
 「コーデック解放」で Companion **v0.3.20** を導入または更新し、**aptX Lossless**（初期設定はオフ）をオンにします。この版では Android のシェルで Bluetooth NVM のファイル名を取得できない問題を修正しました。確認後、バナーから端末を通常再起動してください。オフにして通常再起動すると純正の NVM に戻ります。設定は Companion の更新を跨いで保持されます。
 
-QHS（Qualcomm High Speed Link）の検証後、R2.2 Lossless と 44.1 kHz を広告する機器では、自動選択で **44.1 kHz** を優先します。レート指定、低遅延動作中、互換モードでは従来の選択を維持します。
+QHS（Qualcomm High Speed Link）の検証後、R2.2 Lossless と 44.1 kHz を広告する機器では、自動選択で **44.1 kHz** を優先します。レート指定、低遅延動作中、互換モードでは従来の選択を維持します。レートごとの仕様・2.4 GHz Wi-Fi 共存による上限キャップ・実機 ADSP 計測結果の詳細は [aptX Adaptive / Lossless（QHS）仕様・制約まとめ](docs/APTX_ADAPTIVE_LOSSLESS_SPECS.md) を参照してください。
 
 aptX Adaptive で再生中に「診断」→ **ADSP ライブ計測（3秒）** を押すと、QHS のオーバーレイ状態と ADSP 実測値、Bluetooth の品質レベル（`br_level`）、エンコーダーのレベルやビットレートを確認できます。Lossless は計測時のエンコーダー状態を示します。実際の伝送は接続機器や電波状況に依存します。
 
