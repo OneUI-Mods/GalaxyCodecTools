@@ -26,18 +26,22 @@ void reject(const Bytes &data) {
     expectError([&] { verify(data, mode); });
 }
 
+void rejectValue(Bytes data, size_t position, uint8_t value) {
+  data[position] = value;
+  reject(data);
+}
+
 void save(const std::string &path, const Bytes &data) {
   std::ofstream file(path, std::ios::binary);
   assert(file.write(reinterpret_cast<const char *>(data.data()), data.size()));
 }
-}
 
-int main() {
+void testNvm(uint8_t stock161) {
   Bytes stock{2, 0, 0, 0};
   appendRecord(stock, 0x1a1, 65535, 0x80);
   appendRecord(stock, 162, 2);
   appendRecord(stock, 0, 0);
-  appendRecord(stock, 161, 3);
+  appendRecord(stock, 161, 3, stock161);
   const auto tags = inspect(stock);
   verify(stock, Check::Compatible);
   expectError([&] { verify(stock, Check::Either); });
@@ -65,17 +69,21 @@ int main() {
   patchFile(input.c_str(), output.c_str());
   assert(readFile(output.c_str()) == patched);
 
+  rejectValue(patched, tags.tag161, 0x01);
+  rejectValue(patched, tags.tag161, 0x04);
+  rejectValue(patched, tags.tag162, 0x02);
+  rejectValue(patched, tags.tag162, 0x03);
+
   for (auto id : {161, 162}) {
     auto partial = patched;
-    partial[id == 161 ? tags.tag161 : tags.tag162] = 0;
+    const auto position = id == 161 ? tags.tag161 : tags.tag162;
+    partial[position] = stock[position];
     verify(partial, Check::Either);
     verify(partial, Check::Compatible);
     expectError([&] { verify(partial, Check::Both); });
     save(input, partial);
     patchFile(input.c_str(), output.c_str());
     assert(readFile(output.c_str()) == patched);
-    partial[id == 161 ? tags.tag161 : tags.tag162] = id == 161 ? 1 : 3;
-    reject(partial);
     auto duplicate = stock;
     appendRecord(duplicate, id, 2);
     reject(duplicate);
@@ -111,4 +119,10 @@ int main() {
   expectError([&] { patchFile(input.c_str(), output.c_str()); });
   assert(readFile(output.c_str()) == patched);
   assert(!std::remove(input.c_str()) && !std::remove(output.c_str()) && !rmdir(directory));
+}
+}
+
+int main() {
+  testNvm(0x00);  // WCN7881 の純正値
+  testNvm(0x02);  // WCN7850 の純正値（Galaxy S25 / S25 Ultra）
 }

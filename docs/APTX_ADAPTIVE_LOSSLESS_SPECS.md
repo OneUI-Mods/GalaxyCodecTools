@@ -40,6 +40,7 @@ Galaxy Codec Tools（`v0.3.21` 以降）および Companion モジュール（`v
 | **QHS 有効（BT NVM オーバーレイ適用）** | **Level 5** | **可能（State 12）** | **650 kbps** |
 
 - QHS を機能させるには、**端末側（QHS 有効化＋通常再起動）** と **イヤホン側（Snapdragon Sound / R2.2 Lossless・QHS 対応）** の両方が対応している必要があります。
+- **Galaxy S25 / S25 Ultra（WCN7850 / Hamilton）** の BT NVM では、Tag 161 の先頭バイトの純正値 `0x02` にも対応しています。純正 Bluetooth コントローラファームウェアでは、QHS 有効時にレベルが変わると音が途切れる場合があります。気になる場合は **QHS をオフにして通常再起動**すると、純正の BT NVM 設定に戻ります。他社のファームウェアへの差し替えは行いません。
 
 ---
 

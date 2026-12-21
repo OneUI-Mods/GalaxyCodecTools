@@ -43,7 +43,11 @@ QhsTags inspect(const Bytes &data) {
       auto &position = id == 161 ? tags.tag161 : tags.tag162;
       require(!position, "QHS タグが重複しています");
       require(size >= 2, "QHS タグの長さが不足しています");
-      require(data[offset] == 0 || data[offset] == (id == 161 ? 3 : 1), "QHS タグの値が未知です");
+      // Tag 161 の先頭バイトの純正値は WCN7881 で 0x00、WCN7850 で 0x02。
+      const auto value = data[offset];
+      require(id == 161 ? (value == 0x00 || value == 0x02 || value == 0x03)
+                        : (value == 0x00 || value == 0x01),
+              "QHS タグの値が未知です");
       position = offset;
     }
     offset += size;

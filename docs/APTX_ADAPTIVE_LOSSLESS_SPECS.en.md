@@ -40,6 +40,7 @@ This document summarizes the behavior, constraints, and real-device ADSP measure
 | **QHS ON (BT NVM Overlay Active)** | **Level 5** | **Available (State 12)** | **650 kbps** |
 
 - Both the phone (QHS enabled + full reboot) and the receiver (Snapdragon Sound / R2.2 Lossless & QHS capable) must support QHS.
+- On the **Galaxy S25 / S25 Ultra (WCN7850 / Hamilton)**, the patcher accepts the stock value `0x02` in the first byte of BT NVM Tag 161. With QHS enabled, the stock Bluetooth controller firmware may cause brief audio dropouts during level changes. If this bothers you, **turn QHS off and perform a full reboot** to restore the stock BT NVM settings. The module never substitutes firmware from another vendor.
 
 ---
 
