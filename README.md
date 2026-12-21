@@ -2,7 +2,7 @@
 
 日本語 · [English](README.en.md)
 
-**最新版 `v0.3.18`**
+**最新版 `v0.3.20`**
 
 Galaxy Codec Tools は、Snapdragon 搭載 Samsung Galaxy 向けの Vector（libxposed API 102）モジュールです。純正 Bluetooth スタック（`libbluetooth_jni.so` / `Bluetooth.apk`）にネイティブフックと Java フックを適用し、A2DP 送信コーデックと ADSP ハードウェアオフロードを拡張します。開発者向けオプションのコーデック一覧を拡張し、Galaxy を Bluetooth オーディオ受信側（A2DP Sink）としても使えます。
 
@@ -13,7 +13,7 @@ Galaxy Codec Tools は、Snapdragon 搭載 Samsung Galaxy 向けの Vector（lib
   - **LHDC v5**（純正スタック内蔵エンコーダを解放）
   - **Opus (A2DP)**（純正 `libopus` エンコーダ解放＋優先度 `-1` 無効化を解除）
   - 既存の **SBC / AAC / aptX / LDAC / SSC** と合わせ、端末内蔵の **全 8 コーデック** を利用可能にします。
-  - **aptX Adaptive（R1.0 / R2.1 / R2.2 · 44.1 / 48 / 96 kHz）** は追加モジュール（Companion）が必要な ADSP 専用の送信機能です。初期状態ではオフです。真の aptX Lossless と QHS は非対応です。
+  - **aptX Adaptive（R1.0 / R2.1 / R2.2 · 44.1 / 48 / 96 kHz）** は追加モジュール（Companion）が必要な ADSP 専用の送信機能です。初期状態ではオフです。aptX Lossless 向けの QHS は別途オンにできます（実験的）。
 - **Snapdragon ADSP ハードウェアオフロード拡張**
   - **aptX HD / AAC / LDAC** の ADSP ハードウェアオフロードを有効にできます。SM8850 の実機 RF 検証では、aptX HD / aptX / AAC / SBC と **LDAC（44.1 / 48 / 88.2 / 96 kHz · 16 / 24 / 32 bit）** で `session_type=2` を確認しました。
   - **LDAC オフロードは既定でオフです。** SM-S948Q の純正 HAL は `IsOffloadLdacConfigurationValid` で `qualityIndex=HIGH` だけを許可するため、ほかの音質ではセッション開始に失敗して無音になります。Companion の LDAC 修正を適用すると、HAL が HIGH / MID / LOW / ABR の全 4 種を受け付けます。未導入・再起動前でも、対応する Bluetooth 実装では HAL の拒否時（`rc=-71`）に指定ビットレートを保ったまま品質タグを HIGH に変えて一度だけ自動で再試行します。この場合、ABR の自動調整は働きません。音切れや無音が続く場合はオフにしてください。
@@ -77,14 +77,27 @@ Galaxy Codec Tools は、Snapdragon 搭載 Samsung Galaxy 向けの Vector（lib
 2. 「診断」タブで Adaptive のフック状態を確認し、再生中に HAL 設定とオフロード開始の回数が増えるか確認します。
 3. 音が出ない場合はスイッチをオフにして Bluetooth を入れ直します。HAL も元に戻すには追加モジュールを無効化または削除して端末を通常再起動します。
 
-初回接続時は、**48 kHz → 96 kHz → 44.1 kHz** の順で最初に対応する周波数を選びます。開発者向けオプションで接続先が対応する周波数を指定すると、その設定が優先されます。
+通常の自動選択では、**48 kHz → 96 kHz → 44.1 kHz** の順で最初に対応する周波数を選びます。開発者向けオプションで接続先が対応する周波数を指定すると、その設定が優先されます。
 
 ADSP への入力は全レートで **24 ビット PCM 固定**です。ADSP は下位 8 ビットがゼロの音声を 16 ビット音源と判別します。
 
-#### 非対応・制限事項（aptX Lossless / QHS / aptX Adaptive）
+#### aptX Lossless（QHS / BT NVM・実験的）
 
-- **aptX Lossless（真のロスレス伝送、`STATE_ENCLEVEL_5_LOSSLESS`、最大約 1.2 Mbps）は非対応です。** R2.2 HAL が有効なら、対応イヤホンで開発者向けオプションから **44.1 kHz** を選んで再生できます。aptX Adaptive（R2.2/R3）は通常の BR/EDR 上で高ビットレートの非可逆伝送を行い、ロスレス段階には到達しません。「診断」の 44.1 kHz カウンターは、この周波数で HAL を設定した回数だけを示します。
-- **QHS（Qualcomm High Speed Link）は非対応です。** 検証した Galaxy の Bluetooth コントローラ（WCN7881）では、署名済みファームウェアと SoftSKU ライセンスによる制限で `QCM_HCI` / `QLE_HCI` が無効です。ホストからの HCI VSC（`0xFC51`）送信や未署名の NVM の変更でも有効化できません。
+「コーデック解放」で Companion **v0.3.20** を導入または更新し、**aptX Lossless**（初期設定はオフ）をオンにします。この版では Android のシェルで Bluetooth NVM のファイル名を取得できない問題を修正しました。確認後、バナーから端末を通常再起動してください。オフにして通常再起動すると純正の NVM に戻ります。設定は Companion の更新を跨いで保持されます。
+
+QHS（Qualcomm High Speed Link）の検証後、R2.2 Lossless と 44.1 kHz を広告する機器では、自動選択で **44.1 kHz** を優先します。レート指定、低遅延動作中、互換モードでは従来の選択を維持します。
+
+aptX Adaptive で再生中に「診断」→ **ADSP ライブ計測（3秒）** を押すと、QHS のオーバーレイ状態と ADSP 実測値、Bluetooth の品質レベル（`br_level`）、エンコーダーのレベルやビットレートを確認できます。Lossless は計測時のエンコーダー状態を示します。実際の伝送は接続機器や電波状況に依存します。
+
+計測には root と `diag_mdlog` が必要です。ボタンを押したときだけ計測し、一時ファイルは終了時に削除します。直近の結果と最大 8 行のログ抜粋は診断レポートに含まれます。
+
+一時 root（temproot）でも物理パーティションは書き換えません。端末が報告した未署名 BT NVM のコピーでタグ 161・162 の先頭計 2 バイトだけを変更し、KernelSU / APatch / Magisk のオーバーレイで適用します。署名付きファームウェアや ADSP バイナリは変更・同梱しません。
+
+1. QHS が失敗しても、aptX Adaptive / LDAC の音声 HAL は独立して動作します。
+2. TLV の宣言長と実サイズの完全一致を要求し、末尾の署名などの余剰データ、未知の構造や値を拒否します。純正ハッシュとベンダービルドで OTA を検出し、純正が隠れたままビルドが変わった場合は置換を取り下げます。
+3. 起動が完了しなかった場合は次回起動時に自動でオフにします。
+4. 起動後に対象名と init のマウントを照合し、必要時だけ bind マウントを試します。Bluetooth HAL の連続再起動や起動直後の停止を検出すると、自動でオフにして置換を撤去します。
+
 - **aptX Adaptive のその他の制限**
   - 通常は HQ 固定で、ABR（適応ビットレート）に対応します。「低遅延モード（実験的）」（既定はオフ）では Bluetooth の `LOW_LATENCY` パスを許可し、48 kHz で LL（受信バッファ 10～50 ms）を優先します。「aptX Adaptive ULL を試す（超低遅延・実験的）」（既定はオフ）もオンにすると ULL（10～40 ms）を優先します。44.1 / 96 kHz と互換モードでは HQ を使います。モード拒否時は ULL → LL → HQ の順に切り替え、開始失敗時は次の再試行・再構成から一段戻します。
   - 低遅延モードでは、対応する LHDC v5 機器に 20 ms から 10 ms へのエンコーダ周期の変更を要求します。標準 A2DP オフロードでは最大遅延が 0 の場合に 60 ms を試し、拒否時は 0 で一度だけ再送します。これらは設定値で、実際の再生遅延は機器によって異なります。音切れやノイズが増える場合はオフにしてください。

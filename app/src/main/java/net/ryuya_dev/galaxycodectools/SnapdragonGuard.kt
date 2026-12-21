@@ -27,6 +27,9 @@ internal fun isSamsungSnapdragon(manufacturer: String, props: Map<String, String
 }
 
 internal enum class CompanionState { ACTIVE_R22, ACTIVE, NO_METAMODULE, MOUNT_FAILED, PATCH_FAILED, INACTIVE }
+internal enum class QhsNvmState {
+    ACTIVE, DISABLED, PATCH_FAILED, UNRESOLVED_NVM, NO_METAMODULE, MOUNT_FAILED, AUTO_ROLLBACK, BT_FAILED,
+}
 
 internal object SnapdragonGuard {
     const val COMPANION = "debug.galaxycodectools.aptx_ad_hal"
@@ -34,6 +37,33 @@ internal object SnapdragonGuard {
     const val COMPANION_VERSION = "debug.galaxycodectools.aptx_ad_hal_ver"
     const val COMPANION_PROC = "debug.galaxycodectools.aptx_ad_hal_proc"
     const val APTX_R22 = "persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support"
+    const val QHS_NVM = "debug.galaxycodectools.qhs_nvm"
+    const val QHS_NVM_STATE = "debug.galaxycodectools.qhs_nvm_state"
+    const val QHS_NVM_FILE = "debug.galaxycodectools.qhs_nvm_file"
+    const val BT_NV_VER = "vendor.bluetooth_nv_ver"
+    const val QHS_MIN_COMPANION_VERSION_CODE = 30
+
+    private val nvmName = Regex("[A-Za-z0-9][A-Za-z0-9._-]*")
+
+    fun extractBtNvmFileName(raw: String?): String? = raw?.substringAfterLast('|')?.trim()?.takeIf {
+        it.matches(nvmName) && ".." !in it && !it.endsWith(".mbn", true) &&
+            !it.endsWith(".so", true) && !it.contains(".so.", true)
+    }
+
+    fun qhsNvmActive(props: Map<String, String>) = props[QHS_NVM] == "1"
+
+    fun qhsNvmState(props: Map<String, String>): QhsNvmState = when {
+        qhsNvmActive(props) -> QhsNvmState.ACTIVE
+        else -> when (props[QHS_NVM_STATE]) {
+            "patch_failed" -> QhsNvmState.PATCH_FAILED
+            "unresolved_nvm" -> QhsNvmState.UNRESOLVED_NVM
+            "no_metamodule" -> QhsNvmState.NO_METAMODULE
+            "mount_failed" -> QhsNvmState.MOUNT_FAILED
+            "auto_rollback" -> QhsNvmState.AUTO_ROLLBACK
+            "bt_failed" -> QhsNvmState.BT_FAILED
+            else -> QhsNvmState.DISABLED
+        }
+    }
 
     fun aptxAdaptiveCompanionActive(props: Map<String, String> = properties()) = props[COMPANION] == "1"
 
@@ -60,13 +90,16 @@ internal object SnapdragonGuard {
         }
     }
 
+    fun reportProperties(report: String) = report.lineSequence().filter { '=' in it }
+        .associate { it.substringBefore('=') to it.substringAfter('=') }
+
     fun deviceProperties(current: Map<String, String>, report: String): Map<String, String> {
-        val reported = report.lineSequence().filter { '=' in it }
-            .associate { it.substringBefore('=') to it.substringAfter('=') }
+        val reported = reportProperties(report)
         return current.mapValues { (key, value) ->
-            // 追加モジュールを削除した後も以前の報告が残るため、HAL の状態は現在値だけで判定する。
+            // 削除・復帰後も以前の報告が残るため、HAL と QHS の状態は現在値だけで判定する。
             when (key) {
-                COMPANION, COMPANION_STATE, COMPANION_VERSION, COMPANION_PROC -> value
+                COMPANION, COMPANION_STATE, COMPANION_VERSION, COMPANION_PROC,
+                QHS_NVM, QHS_NVM_STATE, QHS_NVM_FILE -> value
                 else -> value.ifBlank { reported[key].orEmpty() }
             }
         }
@@ -74,6 +107,7 @@ internal object SnapdragonGuard {
 
     private val keys = listOf(
         COMPANION, COMPANION_STATE, COMPANION_VERSION, COMPANION_PROC,
+        QHS_NVM, QHS_NVM_STATE, QHS_NVM_FILE, BT_NV_VER,
         "persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support", APTX_R22,
         "ro.soc.manufacturer", "ro.soc.model", "ro.board.platform",
         "persist.vendor.qcom.bluetooth.soc", "vendor.bluetooth_fw_ver",

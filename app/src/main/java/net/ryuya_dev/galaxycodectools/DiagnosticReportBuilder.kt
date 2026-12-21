@@ -94,10 +94,27 @@ internal object DiagnosticReportBuilder {
         }
     }.ifEmpty { listOf("ok") }.map { DiagnosticText.clean(it) }
 
+    private fun qhsSupport(device: Map<String, String>, report: String): String {
+        // ライブ値を含む場合は、空欄も含めて状態一式を優先する。
+        val props = if (SnapdragonGuard.QHS_NVM in device || SnapdragonGuard.QHS_NVM_STATE in device)
+            device else SnapdragonGuard.reportProperties(report)
+        val state = SnapdragonGuard.qhsNvmState(props)
+        return when (state) {
+            QhsNvmState.ACTIVE -> {
+                val file = SnapdragonGuard.extractBtNvmFileName(props[SnapdragonGuard.QHS_NVM_FILE]) ?: "none"
+                "enabled(bt_nvm_overlay;file=$file)"
+            }
+            QhsNvmState.DISABLED -> if (props[SnapdragonGuard.QHS_NVM_STATE] == "pending_mount")
+                "fallback(pending_mount)" else "disabled(opt_in_off;44100hz_is_non_lossless_bredr)"
+            else -> "fallback(${state.name.lowercase()})"
+        }
+    }
+
     fun build(
         versionName: String, versionCode: Int, device: Map<String, String>,
         settings: CodecSettings, snapshot: Snapshot, logs: List<String>,
         generatedAt: ZonedDateTime = ZonedDateTime.now(), locale: Locale = Locale.getDefault(),
+        adspTelemetry: AdspTelemetrySnapshot? = null,
     ): String = DiagnosticText.clean(buildString {
         appendLine("Galaxy Codec Tools $versionName ($versionCode)")
         appendLine("versionName=$versionName")
@@ -131,7 +148,26 @@ internal object DiagnosticReportBuilder {
                 "7:adjust 8:bigdata 9:name 10:rate 11:depth 12:channels 13:hal 14:offload " +
                 "15:vendor_init 16:codec_equals 17:factory 18:avdt_prs 19:avdt_bld")
             appendLine("gate_bits=1:aptX_HD 2:LHDCv5 4:Opus 8:LC3")
-            appendLine("qhs_lossless_support=unsupported(fw_softsku_gate;44100hz_is_non_lossless_bredr)")
+            appendLine("qhs_lossless_support=${qhsSupport(device, properties)}")
+        }
+        adspTelemetry?.run {
+            appendLine("\n[ADSP Live Telemetry]")
+            appendLine("capturedAtMs=$capturedAtMs")
+            appendLine("qhsSupport=$qhsSupport")
+            appendLine("btLevel=$btLevel")
+            appendLine("rfLevelCap=$rfLevelCap")
+            appendLine("encoderFamily=$encoderFamily")
+            appendLine("encoderLevel=$encoderLevel")
+            appendLine("encoderStateName=$encoderStateName")
+            appendLine("losslessActive=$losslessActive")
+            appendLine("bitrateKbps=$bitrateKbps")
+            appendLine("encoderMode=$encoderMode")
+            appendLine("packetSizeBytes=$packetSizeBytes")
+            appendLine("payloadSizeBytes=$payloadSizeBytes")
+            appendLine("rssiDbm=$rssiDbm")
+            appendLine("wifi24GhzActive=$wifi24GhzActive")
+            appendLine("matchedLineCount=$matchedLineCount")
+            sampleLines.takeLast(8).forEach { appendLine("sample=${DiagnosticText.line(it)}") }
         }
         appendLine("\n[Adaptive Diagnosis]")
         diagnosisHints(settings, snapshot).forEach { appendLine(it) }

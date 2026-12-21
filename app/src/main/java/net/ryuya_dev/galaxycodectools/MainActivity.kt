@@ -15,7 +15,9 @@ import android.os.Looper
 import android.provider.Settings
 import android.text.InputFilter
 import android.text.InputType
+import android.text.TextUtils
 import android.text.format.DateFormat
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
@@ -61,6 +63,7 @@ class MainActivity : AppCompatActivity() {
     private val bundledVersion = BuildConfig.COMPANION_VERSION_NAME
     private val pendingStage get() = CompanionModuleInstaller.pendingStage(this)
     private val pendingReboot get() = pendingStage != null
+    private val modulePending get() = pendingStage?.modulePending == true
     private val store by lazy { ConfigStore(this) }
     private val logs by lazy { DiagnosticLogStore(applicationContext) }
     private var refreshLog: () -> Unit = {}
@@ -207,6 +210,7 @@ class MainActivity : AppCompatActivity() {
             banner.addView(this, LayoutParams(-1, -2).apply { topMargin = dp(8) })
         }
         val ready = banner.label(getString(R.string.companion_ready, bundledVersion), attr = M.attr.colorOnPrimaryContainer)
+        val qhs = banner.label("", attr = M.attr.colorOnPrimaryContainer)
         val warning = banner.label(getString(R.string.companion_metamodule_warning), attr = M.attr.colorOnPrimaryContainer)
         val reboot = MaterialButton(this).apply {
             setText(R.string.companion_reboot_now)
@@ -219,11 +223,15 @@ class MainActivity : AppCompatActivity() {
             status.text = when (operation) {
                 CompanionOperation.INSTALL -> getString(R.string.companion_installing, bundledVersion)
                 CompanionOperation.UPDATE -> getString(R.string.companion_updating, bundledVersion)
+                CompanionOperation.QHS -> getString(R.string.qhs_preparing)
+                CompanionOperation.ADSP_CAPTURE -> getString(R.string.adsp_capturing)
                 CompanionOperation.REBOOT -> getString(R.string.companion_rebooting)
                 null -> getString(R.string.companion_pending)
             }
             progress.isVisible = operation != null
-            ready.isVisible = pending
+            ready.isVisible = stage?.modulePending == true
+            qhs.isVisible = stage?.qhsEnabled != null
+            qhs.setText(if (stage?.qhsEnabled == true) R.string.qhs_pending_on else R.string.qhs_pending_off)
             warning.isVisible = stage?.noMetamoduleWarning == true
             reboot.isVisible = pending
             reboot.isEnabled = operation == null
@@ -275,9 +283,27 @@ class MainActivity : AppCompatActivity() {
         val companion = unlock.label("")
         val check = unlock.button(R.string.check_companion_update) { checkCompanionUpdate(automatic = false) }
         val action = unlock.button(R.string.companion_install) { installCompanion() }
+        val qhs = unlock.toggle(getString(R.string.qhs_title), R.string.qhs_hint, false)
+        val qhsState = unlock.label("")
+        val measured = unlock.label("", attr = androidx.appcompat.R.attr.colorPrimary).apply {
+            layoutParams.width = LayoutParams.MATCH_PARENT
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setAutoSizeTextTypeUniformWithConfiguration(11, 14, 1, TypedValue.COMPLEX_UNIT_SP)
+        }
+        val openDiagnostics = unlock.button(R.string.adsp_open_diagnostics) {
+            navigation.selectedItemId = R.id.nav_diagnostics
+        }
+        var requestedQhs = false
+        qhs.setOnCheckedChangeListener { button, enable ->
+            if (enable == requestedQhs) return@setOnCheckedChangeListener
+            // 確認を取り消した場合や準備に失敗した場合は元の設定を維持する。
+            button.isChecked = requestedQhs
+            requestQhs(enable)
+        }
         fun updateCompanion(props: Map<String, String>, supported: Boolean) {
             val stage = pendingStage
-            val pending = stage != null
+            val pending = stage?.modulePending == true
             val state = companionInstallState(props, pending)
             val operation = CompanionSession.operation.value
             updateBanner(operation, stage)
@@ -292,6 +318,22 @@ class MainActivity : AppCompatActivity() {
             check.isEnabled = supported && operation == null
             action.isEnabled = supported && operation == null
             action.text = getString(state.actionLabel, bundledVersion)
+            requestedQhs = CompanionModuleInstaller.qhsRequested(this, props, stage)
+            qhs.isChecked = requestedQhs
+            qhs.isEnabled = (supported || qhs.isChecked) && operation == null
+            qhsState.text = qhsStatus(props)
+            val qhsFailed = when (SnapdragonGuard.qhsNvmState(props)) {
+                QhsNvmState.PATCH_FAILED, QhsNvmState.UNRESOLVED_NVM, QhsNvmState.NO_METAMODULE,
+                QhsNvmState.MOUNT_FAILED, QhsNvmState.AUTO_ROLLBACK, QhsNvmState.BT_FAILED -> true
+                QhsNvmState.ACTIVE, QhsNvmState.DISABLED -> false
+            }
+            val qhsAttr = if (qhsFailed && stage?.qhsEnabled == null && operation == null)
+                androidx.appcompat.R.attr.colorError else M.attr.colorOnSurfaceVariant
+            qhsState.setTextColor(color(qhsAttr))
+            val last = CompanionSession.lastAdspTelemetry
+            measured.isVisible = last != null
+            measured.text = last?.let { adspSummary(it) }
+            openDiagnostics.isEnabled = true
             adaptive.isEnabled = supported && master.isChecked && operation == null
         }
         adaptive.setOnCheckedChangeListener { button, on ->
@@ -476,8 +518,9 @@ class MainActivity : AppCompatActivity() {
 
     private val reminder = Runnable { message(R.string.restart) }
 
-    private fun profileSummary(report: Snapshot): String {
-        val source = CodecCatalog.sourceCodecs(report).joinToString(", ").ifBlank { getString(R.string.unknown) }
+    private fun profileSummary(report: Snapshot, props: Map<String, String>): String {
+        val source = CodecCatalog.sourceCodecs(report, SnapdragonGuard.qhsNvmActive(props))
+            .joinToString(", ").ifBlank { getString(R.string.unknown) }
         val sink = when (report.sinkMode) {
             true -> CodecCatalog.sinkCodecs(report).joinToString(" / ")
             false -> getString(R.string.disabled)
@@ -521,7 +564,8 @@ class MainActivity : AppCompatActivity() {
             })
         }
         update = { report ->
-            profiles.text = profileSummary(report)
+            val props = deviceProperties(report)
+            profiles.text = profileSummary(report, props)
             val data = CodecEvidence.from(report)
             val waiting = report.prioritiesSummary.isBlank() || report.supportedCodecTypes.isBlank()
             note.text = getString(if (waiting) R.string.no_data else R.string.evidence)
@@ -529,7 +573,7 @@ class MainActivity : AppCompatActivity() {
                 val (card, badge) = views
                 card.isVisible = filter == null || entry.category == filter
                 if (waiting && entry.category != Category.UNSUPPORTED) badge.pill(R.string.unknown, Tone.NEUTRAL)
-                else when (CodecCatalog.state(entry, data)) {
+                else when (CodecCatalog.state(entry, data, SnapdragonGuard.qhsNvmActive(props))) {
                     CodecState.ACTIVE_ADSP -> badge.pill(R.string.active_adsp, Tone.PRIMARY)
                     CodecState.ACTIVE_SW -> badge.pill(R.string.active_sw, Tone.SECONDARY)
                     CodecState.UNLOCKED_ADSP -> badge.pill(R.string.unlocked_adsp, Tone.PRIMARY)
@@ -575,7 +619,7 @@ class MainActivity : AppCompatActivity() {
             "Manufacturer" to Build.MANUFACTURER, "Model" to Build.MODEL, "Device" to Build.DEVICE,
             "Android" to Build.VERSION.RELEASE, "SDK" to Build.VERSION.SDK_INT.toString(),
             "One UI" to SnapdragonGuard.oneUi(props), "Display" to Build.DISPLAY,
-            "Fingerprint" to Build.FINGERPRINT, "profiles" to profileSummary(snapshot),
+            "Fingerprint" to Build.FINGERPRINT, "profiles" to profileSummary(snapshot, props),
         )
         device.putAll(props)
         for (name in listOf("com.android.bluetooth", "com.android.settings")) {
@@ -585,7 +629,8 @@ class MainActivity : AppCompatActivity() {
             }.getOrDefault("—")
         }
         return DiagnosticReportBuilder.build(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE,
-            device, settingsFrom(store.read()), snapshot, logs.readLines())
+            device, settingsFrom(store.read()), snapshot, logs.readLines(),
+            adspTelemetry = CompanionSession.lastAdspTelemetry)
     }
 
     private fun shareReport() {
@@ -645,10 +690,62 @@ class MainActivity : AppCompatActivity() {
         refreshLog()
     }
 
+    private fun requestQhs(enabled: Boolean) {
+        if (CompanionSession.operation.value != null) return
+        if (!enabled) {
+            changeQhs(false, null)
+            return
+        }
+        val props = SnapdragonGuard.properties()
+        if (!canStageQhs(props, pendingStage)) {
+            val state = companionInstallState(props, modulePending)
+            MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.qhs_title)
+                .setMessage(R.string.qhs_requires_companion)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(getString(state.actionLabel, bundledVersion)) { _, _ ->
+                    installCompanion(state = state)
+                }.show()
+            return
+        }
+        val expected = SnapdragonGuard.extractBtNvmFileName(props[SnapdragonGuard.BT_NV_VER])
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.qhs_title)
+            .setMessage(R.string.qhs_confirm)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.qhs_enable) { _, _ -> changeQhs(true, expected) }
+            .show()
+    }
+
+    private fun changeQhs(enabled: Boolean, expected: String?) {
+        if (CompanionSession.operation.value != null) return
+        CompanionSession.operation.value = CompanionOperation.QHS
+        scroll.smoothScrollTo(0, 0)
+        val app = applicationContext
+        thread(name = "CompanionQhs") {
+            val result = runCatching { CompanionModuleInstaller.setQhsNvmEnabled(app, enabled, expected) }
+                .getOrElse { QhsToggleResult(false) }
+            try {
+                val appended = DiagnosticLogStore(app).append(
+                    if (result.success) "I" else "E", "APP", if (enabled) "qhs_enable" else "qhs_disable",
+                    "success=${result.success} rootDenied=${result.rootDenied} " +
+                        "incompatible=${result.incompatibleNvm} unresolved=${result.unresolvedNvm}",
+                )
+                if (appended) app.contentResolver.notifyChange(ConfigProvider.LOGS, null, 0)
+            } catch (_: Exception) {
+                // ログの保存や通知に失敗しても、切り替え結果は画面に反映する。
+            }
+            app.mainExecutor.execute {
+                CompanionSession.qhsResult = result
+                CompanionSession.operation.value = null
+            }
+        }
+    }
+
     private fun checkCompanionUpdate(automatic: Boolean) {
         if (CompanionSession.operation.value != null || (automatic && CompanionSession.autoUpdateAttempted)) return
         val props = SnapdragonGuard.properties()
-        val state = companionInstallState(props, pendingReboot)
+        val state = companionInstallState(props, modulePending)
         if (automatic) {
             installCompanion(automatic = true, state = state)
             return
@@ -674,7 +771,7 @@ class MainActivity : AppCompatActivity() {
     private fun installCompanion(
         automatic: Boolean = false,
         force: Boolean = false,
-        state: CompanionInstallState = companionInstallState(SnapdragonGuard.properties(), pendingReboot),
+        state: CompanionInstallState = companionInstallState(SnapdragonGuard.properties(), modulePending),
     ) {
         if (CompanionSession.operation.value != null) return
         if (automatic && state != CompanionInstallState.OUTDATED) return
@@ -709,7 +806,48 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun captureAdsp() {
+        if (CompanionSession.operation.value != null) return
+        CompanionSession.operation.value = CompanionOperation.ADSP_CAPTURE
+        val app = applicationContext
+        thread(name = "AdspCapture") {
+            val result = runCatching { AdspTelemetryReader.capture(app) }.getOrElse { AdspCaptureResult(false) }
+            app.mainExecutor.execute {
+                // 未検出や失敗時にも、時刻付きの直近の計測値を残す。
+                if (result.success) CompanionSession.lastAdspTelemetry = result.snapshot
+                CompanionSession.adspMessage = when {
+                    result.success -> null
+                    result.rootDenied -> R.string.companion_root_denied
+                    result.toolUnavailable -> R.string.adsp_tool_unavailable
+                    result.noAudioData -> R.string.adsp_no_audio
+                    else -> R.string.adsp_capture_failed
+                }
+                CompanionSession.operation.value = null
+            }
+        }
+    }
+
     private fun showCompanionResult() {
+        CompanionSession.adspMessage?.let {
+            CompanionSession.adspMessage = null
+            Snackbar.make(content, it, Snackbar.LENGTH_LONG).setTextMaxLines(4).setAnchorView(navigation).show()
+            return
+        }
+        CompanionSession.qhsResult?.let { result ->
+            CompanionSession.qhsResult = null
+            message(when {
+                result.success -> when (pendingStage?.qhsEnabled) {
+                    true -> R.string.qhs_pending_on
+                    false -> R.string.qhs_pending_off
+                    null -> R.string.qhs_change_canceled
+                }
+                result.rootDenied -> R.string.companion_root_denied
+                result.incompatibleNvm -> R.string.qhs_incompatible
+                result.unresolvedNvm -> R.string.qhs_unresolved
+                else -> R.string.qhs_toggle_failed
+            })
+            return
+        }
         val result = CompanionSession.result ?: return
         CompanionSession.result = null
         if (!result.success) {
@@ -732,7 +870,7 @@ class MainActivity : AppCompatActivity() {
     private fun showCompanionWarning(state: CompanionState) {
         appEvent("settings", "aptx_adaptive_blocked=${state.name.lowercase()}")
         val stage = pendingStage
-        if (stage != null) {
+        if (stage?.modulePending == true) {
             val message = buildString {
                 append(getString(R.string.companion_pending_message))
                 if (stage.noMetamoduleWarning) append("\n\n" + getString(R.string.companion_metamodule_warning))
@@ -785,6 +923,26 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun qhsStatusLabel(props: Map<String, String>) =
+        when (SnapdragonGuard.qhsNvmState(props)) {
+            QhsNvmState.ACTIVE -> R.string.qhs_active
+            QhsNvmState.DISABLED -> if (props[SnapdragonGuard.QHS_NVM_STATE] == "pending_mount")
+                R.string.qhs_verifying else R.string.qhs_disabled
+            QhsNvmState.PATCH_FAILED -> R.string.qhs_patch_failed
+            QhsNvmState.UNRESOLVED_NVM -> R.string.qhs_unresolved
+            QhsNvmState.NO_METAMODULE -> R.string.qhs_no_metamodule
+            QhsNvmState.MOUNT_FAILED -> R.string.qhs_mount_failed
+            QhsNvmState.AUTO_ROLLBACK -> R.string.qhs_auto_rollback
+            QhsNvmState.BT_FAILED -> R.string.qhs_bt_failed
+        }
+
+    private fun qhsStatus(props: Map<String, String>): String {
+        val label = qhsStatusLabel(props)
+        val file = SnapdragonGuard.extractBtNvmFileName(props[SnapdragonGuard.QHS_NVM_FILE])
+            ?.takeUnless { it == "none" }
+        return "QHS BT NVM · ${getString(label)}" + file?.let { " · $it" }.orEmpty()
+    }
+
     private fun companionStatus(props: Map<String, String>): String {
         val version = when (val code = SnapdragonGuard.companionVersionCode(props)) {
             BuildConfig.COMPANION_VERSION_CODE -> bundledVersion
@@ -801,7 +959,120 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val AdspTelemetrySnapshot.isLosslessState12: Boolean
+        get() = encoderFamily == "R2.2/R3" && encoderLevel == 12 && losslessActive
+
+    private fun adspSummary(data: AdspTelemetrySnapshot): String = with(data) {
+        val qhs = when (qhsSupport) {
+            true -> "1"
+            false -> "0"
+            null -> "—"
+        }
+        val encoder = when {
+            isLosslessState12 -> "Lv.5 (Lossless)"
+            encoderLevel != null && losslessActive -> "Lv.$encoderLevel (Lossless)"
+            losslessActive -> "Lossless"
+            encoderLevel != null -> "Lv.$encoderLevel"
+            bitrateKbps != null -> "$bitrateKbps kbps"
+            else -> "—"
+        }
+        getString(R.string.adsp_summary, qhs, btLevel?.toString() ?: "—", encoder)
+    }
+
+    private fun encoderReading(data: AdspTelemetrySnapshot): String = with(data) {
+        val level = encoderLevel?.let { getString(R.string.adsp_level, it) }
+        val rate = bitrateKbps?.let { "$it kbps" }
+        val mode = when {
+            losslessActive -> "Lossless"
+            encoderMode.isNotEmpty() -> encoderMode
+            encoderFamily == "R2.2/R3" && level != null -> "HQ"
+            else -> ""
+        }
+        val readings = buildList {
+            val primary = level ?: rate
+            if (isLosslessState12) {
+                add(getString(R.string.adsp_lossless_state_12))
+            } else if (primary != null) {
+                val detail = if (level == null) listOf(encoderFamily, mode).filter { it.isNotBlank() }.joinToString(" ")
+                    else mode
+                add(if (detail.isEmpty()) primary else getString(R.string.adsp_detail, primary, detail))
+            } else {
+                add(if (losslessActive) "Lossless" else getString(R.string.adsp_unmeasured))
+                if (!losslessActive && mode.isNotBlank()) add(mode)
+            }
+            if (level != null && rate != null) add(rate)
+            if ((level != null || rate == null) && encoderFamily.isNotBlank()) add(encoderFamily)
+        }
+        val sizes = listOfNotNull(
+            packetSizeBytes?.let { getString(R.string.adsp_packet, it) },
+            payloadSizeBytes?.let { getString(R.string.adsp_payload, it) },
+        )
+        readings.joinToString(" · ") + if (sizes.isEmpty()) "" else "\n" + sizes.joinToString(" · ")
+    }
+
+    private fun adspTelemetryCard(): (Map<String, String>) -> Unit {
+        val panel = card(R.string.adsp_title)
+        fun heading(title: Int) = panel.label(getString(title),
+            M.style.TextAppearance_Material3_TitleSmall, M.attr.colorOnSurface)
+        heading(R.string.adsp_qhs)
+        val qhs = panel.label("")
+        heading(R.string.adsp_bluetooth_level)
+        val bluetooth = panel.label("")
+        heading(R.string.adsp_encoder_level)
+        val encoder = panel.label("")
+        val environmentTitle = heading(R.string.adsp_environment)
+        val environment = panel.label("")
+        val capturedAt = panel.label("")
+        panel.label(getString(R.string.adsp_hint))
+        val progress = LinearProgressIndicator(this).apply {
+            isIndeterminate = true
+            panel.addView(this, LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        }
+        val capture = MaterialButton(this).apply {
+            setOnClickListener { captureAdsp() }
+            panel.addView(this, -1, -2)
+        }
+        val unmeasured = getString(R.string.adsp_unmeasured)
+        return { props ->
+            val operation = CompanionSession.operation.value
+            val running = operation == CompanionOperation.ADSP_CAPTURE
+            capture.isEnabled = operation == null
+            capture.setText(if (running) R.string.adsp_capturing else R.string.adsp_capture)
+            progress.isVisible = running
+
+            val last = CompanionSession.lastAdspTelemetry
+            val overlay = when (pendingStage?.qhsEnabled) {
+                true -> R.string.adsp_pending_on
+                false -> R.string.adsp_pending_off
+                null -> qhsStatusLabel(props)
+            }
+            val measured = when (last?.qhsSupport) {
+                true -> R.string.adsp_qhs_on
+                false -> R.string.adsp_qhs_off
+                null -> R.string.adsp_unmeasured
+            }
+            qhs.text = getString(R.string.adsp_qhs_status, getString(overlay), getString(measured))
+            val level = last?.btLevel?.let { getString(R.string.adsp_level, it) } ?: unmeasured
+            bluetooth.text = last?.rfLevelCap?.let {
+                getString(R.string.adsp_detail, level, getString(R.string.adsp_level_cap, it))
+            } ?: level
+            encoder.text = last?.let { encoderReading(it) } ?: unmeasured
+            val radio = listOfNotNull(
+                last?.rssiDbm?.let { "RSSI $it dBm" },
+                last?.wifi24GhzActive?.let { getString(if (it) R.string.adsp_wifi_on else R.string.adsp_wifi_off) },
+            )
+            environmentTitle.isVisible = radio.isNotEmpty()
+            environment.isVisible = radio.isNotEmpty()
+            environment.text = radio.joinToString(" · ")
+            capturedAt.isVisible = last != null
+            capturedAt.text = last?.let {
+                getString(R.string.adsp_captured_at, DateFormat.format("yyyy-MM-dd HH:mm:ss", Date(it.capturedAtMs)))
+            }
+        }
+    }
+
     private fun diagnostics() {
+        val updateAdsp = adspTelemetryCard()
         val hardware = card(R.string.hardware).reportText()
         val native = card(R.string.native_hooks).reportText()
         val host = card(R.string.snapshot).reportText()
@@ -817,15 +1088,17 @@ class MainActivity : AppCompatActivity() {
         update = { report ->
             val data = report.status
             val props = deviceProperties(report)
+            updateAdsp(props)
             val compatible = if (report.updatedAt > 0) report.snapdragonSupported else SnapdragonGuard.supported(props)
             hardware.text = DiagnosticText.clean(listOf(
                 getString(if (compatible) R.string.supported else R.string.unsupported),
                 getString(R.string.diagnostic_model, Build.MODEL, SnapdragonGuard.oneUi(props)),
-                profileSummary(report),
+                profileSummary(report, props),
                 props.summary(),
             ).joinToString("\n"))
             native.text = buildString {
                 appendLine(companionStatus(props))
+                appendLine(qhsStatus(props))
                 appendLine("libbluetooth_jni.so")
                 appendLine("Build ID  ${data["build_id"].orEmpty().ifBlank { "—" }}")
                 appendLine("state  ${data["state"] ?: "—"}")
@@ -844,7 +1117,8 @@ class MainActivity : AppCompatActivity() {
                 appendLine("\n${getString(R.string.hits)}")
                 appendLine(getString(R.string.adaptive_hits, data["aptx_ad_hits"] ?: "—",
                     data["aptx_ad_hal_hits"] ?: "—", data["aptx_ad_offload_hits"] ?: "—"))
-                appendLine(getString(R.string.lossless_hits, data["aptx_ad_lossless_hits"] ?: "—",
+                val lossless = if (SnapdragonGuard.qhsNvmActive(props)) R.string.lossless_hits_qhs else R.string.lossless_hits
+                appendLine(getString(lossless, data["aptx_ad_lossless_hits"] ?: "—",
                     data["aptx_ad_rate"]?.takeUnless { it == "0" } ?: "—"))
                 appendLine("aptX HD  ${data["aptx_hd_hits"] ?: "—"}   LHDC v5  ${data["lhdcv5_hits"] ?: "—"}")
                 appendLine("Opus  ${data["opus_hits"] ?: "—"}")
@@ -984,7 +1258,7 @@ class MainActivity : AppCompatActivity() {
     }
 }
 
-private enum class CompanionOperation { INSTALL, UPDATE, REBOOT }
+private enum class CompanionOperation { INSTALL, UPDATE, QHS, ADSP_CAPTURE, REBOOT }
 
 internal enum class CompanionInstallState(val actionLabel: Int) {
     INACTIVE(R.string.companion_install),
@@ -1010,4 +1284,8 @@ private object CompanionSession {
     var autoUpdateAttempted = false
     var resultAutomatic = false
     var result: InstallResult? = null
+    var qhsResult: QhsToggleResult? = null
+    var adspMessage: Int? = null
+    // 診断レポートの生成スレッドからも、同じ不変の計測結果を参照する。
+    @Volatile var lastAdspTelemetry: AdspTelemetrySnapshot? = null
 }

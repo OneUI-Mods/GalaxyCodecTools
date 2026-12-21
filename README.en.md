@@ -2,7 +2,7 @@
 
 [日本語](README.md) · English
 
-**Latest release `v0.3.18`**
+**Latest release `v0.3.20`**
 
 Galaxy Codec Tools is a Vector (libxposed API 102) module for Snapdragon-powered Samsung Galaxy devices. It uses native and Java hooks in the stock Bluetooth stack (`libbluetooth_jni.so` / `Bluetooth.apk`) to unlock A2DP Source codecs and expand ADSP hardware offload. It also extends the codec list in Developer options and lets your Galaxy act as a Bluetooth audio receiver (A2DP Sink).
 
@@ -13,7 +13,7 @@ Galaxy Codec Tools is a Vector (libxposed API 102) module for Snapdragon-powered
   - **LHDC v5** (unlocks the built-in stack encoder)
   - **Opus (A2DP)** (unlocks the built-in `libopus` encoder and removes the forced `-1` priority override)
   - Together with **SBC / AAC / aptX / LDAC / SSC**, all **8 built-in codecs** become available.
-  - **aptX Adaptive (R1.0 / R2.1 / R2.2 · 44.1 / 48 / 96 kHz)** is an ADSP-only Source option that requires the Companion module. It defaults to off. True aptX Lossless and QHS are unsupported.
+  - **aptX Adaptive (R1.0 / R2.1 / R2.2 · 44.1 / 48 / 96 kHz)** is an ADSP-only Source option that requires the Companion module. It defaults to off. You can opt in separately to experimental QHS support for aptX Lossless.
 - **Snapdragon ADSP Hardware Offload Extensions**
   - You can enable ADSP hardware offload for **aptX HD / AAC / LDAC**. Over-the-air testing on SM8850 confirmed `session_type=2` for aptX HD / aptX / AAC / SBC and **LDAC (44.1 / 48 / 88.2 / 96 kHz · 16 / 24 / 32 bit)**.
   - **LDAC offload is off by default.** On the SM-S948Q, the stock HAL only allows `qualityIndex=HIGH` in `IsOffloadLdacConfigurationValid`. Other modes can cause session startup to fail, leaving playback silent. The Companion LDAC patch lets the HAL accept all four modes (HIGH / MID / LOW / ABR). Even before installation or reboot, supported Bluetooth builds automatically retry once on HAL rejection (`rc=-71`), setting the quality tag to HIGH while keeping the requested bitrate. This fallback disables adaptive bitrate control for that session. Turn off LDAC offload if audio skips or stays silent.
@@ -77,14 +77,27 @@ The action button changes with the state of the Companion module.
 2. Check the Adaptive hook status in **Diagnostics**. During playback, look for increases in the HAL configuration and offload start counters.
 3. If you hear no audio, turn the switch off and restart Bluetooth. To restore the stock HAL as well, disable or remove the Companion module and perform a full reboot.
 
-On first connection, Adaptive tries **48 kHz → 96 kHz → 44.1 kHz** and selects the first supported rate. A sample rate selected in Developer options takes priority if the headphones support it.
+By default, Adaptive tries **48 kHz → 96 kHz → 44.1 kHz** and selects the first supported rate. A sample rate selected in Developer options takes priority if the headphones support it.
 
 The ADSP receives **24-bit PCM** at every sample rate. It identifies 16-bit audio by checking that the lowest eight bits are zero.
 
-#### Unsupported features & limitations (aptX Lossless / QHS / aptX Adaptive)
+#### aptX Lossless (QHS / BT NVM, experimental)
 
-- **True aptX Lossless (`STATE_ENCLEVEL_5_LOSSLESS`, up to about 1.2 Mbps) is unsupported.** With the R2.2 HAL active and compatible headphones connected, you can select **44.1 kHz** in Developer options. Playback uses high-bitrate, lossy aptX Adaptive (R2.2/R3) over standard BR/EDR and never reaches the lossless stage. The 44.1 kHz counter in Diagnostics counts only HAL configurations at that rate.
-- **QHS (Qualcomm High Speed Link) is unsupported.** On the Galaxy tested, signed firmware and the SoftSKU license gate disable `QCM_HCI` and `QLE_HCI` in the WCN7881 Bluetooth controller. Neither sending the HCI vendor-specific command (`0xFC51`) from the host nor modifying unsigned NVM can enable QHS.
+Under **Unlock codecs**, install or update to Companion **v0.3.20** and turn on **aptX Lossless** (off by default). This release fixes Bluetooth NVM filename detection in the Android shell. Confirm, then use the banner to perform a full reboot. To restore the stock NVM, switch it off and reboot again. Your choice persists across Companion updates.
+
+After QHS (Qualcomm High Speed Link) verification, automatic selection prefers **44.1 kHz** for receivers advertising R2.2 Lossless and 44.1 kHz. Manual rate choices, active low latency and compatibility mode retain their usual behavior.
+
+During aptX Adaptive playback, open **Diagnostics** and tap **Capture live ADSP data (3 s)**. You can compare the QHS overlay status with the ADSP reading and check Bluetooth quality (`br_level`), encoder level and bitrate. Lossless indicates the encoder state at the time of capture. Actual transmission depends on the receiver and link conditions.
+
+Capture requires root and `diag_mdlog`. It runs only on demand and deletes temporary files when finished. Diagnostic reports include the latest result and up to eight log excerpts.
+
+Physical partitions remain unchanged, including with temporary root (temproot). KernelSU, APatch or Magisk overlays a copy of the device-reported unsigned Bluetooth NVM with just two bytes changed, the first byte of tags 161 and 162. Signed firmware and ADSP binaries remain untouched and are never bundled.
+
+1. The aptX Adaptive / LDAC audio HAL runs independently of QHS failures.
+2. Exact TLV length checks reject trailing signatures or extra bytes. Unknown structures and tag values are rejected. The stock hash and vendor build track OTA changes. A build change while the original is hidden invalidates the overlay.
+3. An incomplete boot turns QHS off automatically on the next boot.
+4. After startup, Companion checks the filename and mount in the init namespace, attempting a bind mount only if needed. Repeated Bluetooth HAL restarts or an immediate exit turn QHS off and remove the overlay.
+
 - **Other aptX Adaptive limitations**
   - HQ is the default and adaptive bitrate (ABR) is supported. **Low latency mode (experimental)** enables the Bluetooth `LOW_LATENCY` path and prefers LL (10–50 ms sink buffer) at 48 kHz. **Try aptX Adaptive ULL (ultra low latency, experimental)** prefers ULL (10–40 ms) when low latency mode is on. Both switches default to off. Playback at 44.1 or 96 kHz and compatibility mode use HQ. Mode rejections trigger an immediate fallback from ULL to LL, then HQ. Startup failures lower the mode on the next retry or reconfiguration.
   - Low latency mode also requests a 10 ms encoder interval instead of 20 ms on supported LHDC v5 devices. Standard A2DP offload tries a maximum latency of 60 ms when the original value is zero and retries once with zero if rejected. Actual playback latency varies by device. Turn this off if dropouts or noise increase.

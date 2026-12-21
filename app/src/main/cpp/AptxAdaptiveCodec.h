@@ -25,7 +25,7 @@ struct AdaptiveDiagSnapshot {
   int halTag{}, halChannelMode{};
   uint32_t halFeatures{};
   uint8_t halCapExtVer{};
-  bool peerHasExt{}, peerR22Cap{};
+  bool peerHasExt{}, peerR22Cap{}, qhsActive{};
   uint8_t compatLevel{};
   bool ullRequested{}, ullFallback{}, ullActive{};
   uint64_t ullFallbackHits{}, standardEpoch{1};
@@ -48,6 +48,7 @@ struct AdaptiveDiagSnapshot {
 };
 
 AdaptiveDiagSnapshot adaptiveDiagSnapshot();
+void setAptxAdaptiveQhsActive(bool enabled);
 void setAptxAdaptiveUltraLowLatency(bool enabled);
 void setAptxAdaptiveLowLatency(bool enabled);
 bool shouldUseAptxAdaptiveLowLatency(int rateHz, uint64_t *epoch = nullptr);

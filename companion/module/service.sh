@@ -55,24 +55,6 @@ verify_mount() {
         run_in_init_ns "$patcher" --verify-only "$stock" >/dev/null 2>&1
 }
 
-# 置換元を確認してから、サービスを起動する init と同じ名前空間で照合する。
-[ -f "$target" ] && "$patcher" --verify-only "$target" >/dev/null 2>&1 ||
-    fail_hal patch_failed "patched HAL missing or invalid"
-if command -v nsenter >/dev/null 2>&1 && nsenter -t 1 -m -- true >/dev/null 2>&1; then
-    use_ns=1
-fi
-if ! verify_mount; then
-    if ! cmp -s "$stock" "$target" && { [ -d /data/adb/ksu ] || [ -d /data/adb/ap ]; } &&
-       ! has_active_metamodule; then
-        fail_hal no_metamodule "no active mount metamodule"
-    fi
-    [ "$use_ns" = 1 ] && run_in_init_ns mount -o bind "$target" "$stock" && verify_mount ||
-        fail_hal mount_failed "HAL verification failed in init namespace"
-    bind_mounted=1
-fi
-resetprop persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support true ||
-    fail_hal mount_failed "R2.1 setup failed"
-
 # maps は候補の列挙にだけ使い、実際に読み込まれたファイルをリンク越しに検証する。
 check_mapping() {
     mapping=unreadable
@@ -124,42 +106,70 @@ scan_processes() {
     done
 }
 
-initial=
-scan_processes
-if [ -n "$unpatched" ]; then
-    initial=$pids
-    for pid in $unpatched; do
-        name=$(cat "$PROC_ROOT/$pid/comm" 2>/dev/null)
-        echo "HAL mapping mismatch: pid=$pid comm=$name"
-        kill "$pid" || true
-    done
-    # 再起動要求は各 PID に一度だけ。既存の別プロセスを後継と取り違えない。
-    attempt=0
-    while [ "$attempt" -lt 8 ]; do
-        attempt=$((attempt + 1))
-        [ "$SLEEP_SEC" = 0 ] || sleep "$SLEEP_SEC"
-        scan_processes
-        [ -n "$replacement" ] && [ -z "$unpatched$unreadable" ] && break
-    done
+verify_hal() (
+    # 置換元を確認してから、サービスを起動する init と同じ名前空間で照合する。
+    [ -f "$target" ] && "$patcher" --verify-only "$target" >/dev/null 2>&1 ||
+        fail_hal patch_failed "パッチ済み HAL が存在しないか不正です"
+    if ! verify_mount; then
+        if ! cmp -s "$stock" "$target" && { [ -d /data/adb/ksu ] || [ -d /data/adb/ap ]; } &&
+           ! has_active_metamodule; then
+            fail_hal no_metamodule "有効なマウント用メタモジュールがありません"
+        fi
+        [ "$use_ns" = 1 ] && run_in_init_ns mount -o bind "$target" "$stock" && verify_mount ||
+            fail_hal mount_failed "init 名前空間での HAL 検証に失敗しました"
+        bind_mounted=1
+    fi
+    resetprop persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support true ||
+        fail_hal mount_failed "R2.1 を設定できませんでした"
+
+    initial=
+    scan_processes
     if [ -n "$unpatched" ]; then
-        echo "proc_unpatched: pids=$unpatched"
-        fail_hal mount_failed "HAL mapping still unpatched" unpatched_in_proc
+        initial=$pids
+        for pid in $unpatched; do
+            name=$(cat "$PROC_ROOT/$pid/comm" 2>/dev/null)
+            echo "HAL のマッピングが一致しません（pid=$pid comm=$name）"
+            kill "$pid" || true
+        done
+        # 再起動要求は各 PID に一度だけ。既存の別プロセスを後継と取り違えない。
+        attempt=0
+        while [ "$attempt" -lt 8 ]; do
+            attempt=$((attempt + 1))
+            [ "$SLEEP_SEC" = 0 ] || sleep "$SLEEP_SEC"
+            scan_processes
+            [ -n "$replacement" ] && [ -z "$unpatched$unreadable" ] && break
+        done
+        if [ -n "$unpatched" ]; then
+            echo "proc_unpatched: pids=$unpatched"
+            fail_hal mount_failed "再起動後も未適用の HAL が読み込まれています" unpatched_in_proc
+        fi
+        if [ -z "$replacement$unreadable" ] && [ -n "$pids" ]; then
+            fail_hal mount_failed "再起動後の HAL プロセスを確認できません"
+        fi
+        proc_state=restarted_verified
+    else
+        proc_state=verified
     fi
-    if [ -z "$replacement$unreadable" ] && [ -n "$pids" ]; then
-        fail_hal mount_failed "no replacement HAL process"
+    if [ -z "$pids" ]; then
+        proc_state=not_running
+    elif [ -n "$unreadable" ]; then
+        proc_state=unreadable
+    elif [ "$bind_mounted" = 1 ]; then
+        proc_state=bind_$proc_state
     fi
-    proc_state=restarted_verified
-else
-    proc_state=verified
+    resetprop debug.galaxycodectools.aptx_ad_hal_proc "$proc_state" || true
+    resetprop persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support true || true
+    resetprop debug.galaxycodectools.aptx_ad_hal 1
+    resetprop debug.galaxycodectools.aptx_ad_hal_state active || true
+)
+
+verify_qhs() (
+    . "$MODDIR/qhs.sh"
+    qhs_service
+)
+
+if command -v nsenter >/dev/null 2>&1 && nsenter -t 1 -m -- true >/dev/null 2>&1; then
+    use_ns=1
 fi
-if [ -z "$pids" ]; then
-    proc_state=not_running
-elif [ -n "$unreadable" ]; then
-    proc_state=unreadable
-elif [ "$bind_mounted" = 1 ]; then
-    proc_state=bind_$proc_state
-fi
-resetprop debug.galaxycodectools.aptx_ad_hal_proc "$proc_state" || true
-resetprop persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support true || true
-resetprop debug.galaxycodectools.aptx_ad_hal 1
-resetprop debug.galaxycodectools.aptx_ad_hal_state active || true
+verify_hal || true
+verify_qhs || true

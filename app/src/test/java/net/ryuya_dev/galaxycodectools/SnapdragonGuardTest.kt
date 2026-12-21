@@ -6,6 +6,34 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SnapdragonGuardTest {
+    @Test fun nvmNameMustBeASingleSafeBasename() {
+        assertEquals("gngbtnv20.b3f", SnapdragonGuard.extractBtNvmFileName("WCN7881 | 20 | gngbtnv20.b3f \r\n"))
+        assertEquals("A_b-1.0", SnapdragonGuard.extractBtNvmFileName("A_b-1.0"))
+        for (raw in listOf(null, "", "x | ", "/vendor/firmware/nvm", "a..b", "../nvm", "x|.hidden",
+            "-n", "_bad", "bad file", "a'\n", "a\nb", "a;id", "x|日本語", "gngbtfw20.mbn",
+            "aptx_adaptive_enc_module.so.1")) {
+            assertEquals(null, SnapdragonGuard.extractBtNvmFileName(raw))
+        }
+    }
+
+    @Test fun qhsStateRequiresLiveVerificationAndKeepsFailureReasons() {
+        val key = SnapdragonGuard.QHS_NVM
+        val state = SnapdragonGuard.QHS_NVM_STATE
+        val file = SnapdragonGuard.QHS_NVM_FILE
+        val current = mapOf(key to "", state to "", file to "")
+        val props = SnapdragonGuard.deviceProperties(current, "$key=1\n$state=active\n$file=gngbtnv20.b3f")
+        assertEquals(current, props)
+        assertFalse(SnapdragonGuard.qhsNvmActive(props))
+        for (value in listOf("active", "pending_mount", "unknown", "disabled")) {
+            assertEquals(QhsNvmState.DISABLED, SnapdragonGuard.qhsNvmState(mapOf(key to "0", state to value)))
+        }
+        assertTrue(SnapdragonGuard.qhsNvmActive(mapOf(key to "1")))
+        assertEquals(QhsNvmState.ACTIVE, SnapdragonGuard.qhsNvmState(mapOf(key to "1", state to "active")))
+        for (failure in QhsNvmState.entries - setOf(QhsNvmState.ACTIVE, QhsNvmState.DISABLED)) {
+            assertEquals(failure, SnapdragonGuard.qhsNvmState(mapOf(key to "0", state to failure.name.lowercase())))
+        }
+    }
+
     @Test fun companionVersionAcceptsOnlyIntegerProperties() {
         val key = SnapdragonGuard.COMPANION_VERSION
         assertEquals(0, SnapdragonGuard.companionVersionCode(emptyMap()))

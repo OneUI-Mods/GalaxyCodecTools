@@ -219,6 +219,15 @@ MediaCodecId identifyCodec(Info p, size_t len, bool compact) {
   return len ? MediaCodecId{} : found;
 }
 
+// 起動時の設定後に Companion の検証が完了する場合も次の能力交渉に反映する。
+void refreshAdaptiveQhs() {
+#ifdef __ANDROID__
+  char value[PROP_VALUE_MAX]{};
+  __system_property_get("debug.galaxycodectools.qhs_nvm", value);
+  setAptxAdaptiveQhsActive(std::strcmp(value, "1") == 0);
+#endif
+}
+
 uint8_t avdtMsgPrsCfgHook(void *cfg, Info p, uint16_t len, uint8_t *elem, uint8_t sigId) {
   if (!enabled()) return delegate(originalAvdtPrs, cfg, p, len, elem, sigId);
   const auto codec = identifyCodec(p, len, false);
@@ -229,7 +238,10 @@ uint8_t avdtMsgPrsCfgHook(void *cfg, Info p, uint16_t len, uint8_t *elem, uint8_
   processingCodec = codec.id;
   if (codec.losc) {
     recordEvent("AVDT_PRS", "codec=%s losc=%u sig=%u", codec.name().data(), unsigned(codec.losc), unsigned(sigId));
-    if (codec.adaptive() && adaptiveEnabled()) captureAptxAdaptivePeerTlv(p, len, sigId);
+    if (codec.adaptive() && adaptiveEnabled()) {
+      refreshAdaptiveQhs();
+      captureAptxAdaptivePeerTlv(p, len, sigId);
+    }
   }
   return delegate(originalAvdtPrs, cfg, p, len, elem, sigId);
 }
@@ -1218,6 +1230,7 @@ extern "C" JNIEXPORT void JNICALL
 Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxAdaptive(
     JNIEnv *, jclass, jboolean enable) {
   unlockAptxAdaptive = enable;
+  refreshAdaptiveQhs();
   if (!enable) resetAptxAdaptiveNegotiation("disabled");
   if (enable && !adaptiveExamined) requestInstall();
 }
@@ -1251,6 +1264,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
   const auto update = halUpdateConfig.snapshot(), session = halStartSession.snapshot();
   const auto aac = aacSinkDiagSnapshot();
   const auto adRejection = adLastRejection.load();
+  refreshAdaptiveQhs();
   const auto diag = adaptiveDiagSnapshot();
   const auto rejection = avdtLastRejection.load();
   const auto peer = rawHex(diag.peerRawBytes, diag.peerRawLen);
@@ -1276,7 +1290,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "sink_opus_hits=%llu;sink_supported=%d;sink_codec_hits=%llu"
       ";sink_aac_hits=%llu;sink_decoder=%d;sink_aac_decoder_hits=%llu"
       ";sink_aac_ctor=%d;sink_aac_ctor_hits=%llu"
-      ";aptx_ad_lossless_hits=%llu;aptx_ad_rate=%d;"
+      ";aptx_ad_lossless_hits=%llu;aptx_ad_rate=%d;aptx_ad_qhs=%d;"
       "rva_avdt_prs=0x%llx;rva_avdt_bld=0x%llx;rva_avdt_rej=0x%llx;rva_avdt_rsp=0x%llx;"
       "aptx_ad_prs_hits=%llu;aptx_ad_bld_hits=%llu;aptx_ad_setpeer_ok=%llu;aptx_ad_setpeer_fail=%llu;"
       "aptx_ad_setcfg_ok=%llu;aptx_ad_setcfg_fail=%llu;"
@@ -1340,7 +1354,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       static_cast<unsigned long long>(sinkAacHits.load()), active && originalGetDecoder.load(),
       static_cast<unsigned long long>(sinkAacDecoderHits.load()), active && hasAacSinkCtor(),
       static_cast<unsigned long long>(sinkAacCtorHits.load()),
-      static_cast<unsigned long long>(aptxAdLosslessHits.load()), aptxAdRate.load(),
+      static_cast<unsigned long long>(aptxAdLosslessHits.load()), aptxAdRate.load(), diag.qhsActive,
       rva(scan.avdtMsgPrsCfg ? scan.avdtMsgPrsCfg : ad.avdtMsgPrsCfg),
       rva(scan.avdtMsgBldCfg ? scan.avdtMsgBldCfg : ad.avdtMsgBldCfg),
       rva(scan.avdtSetconfigRej ? scan.avdtSetconfigRej : ad.avdtSetconfigRej),

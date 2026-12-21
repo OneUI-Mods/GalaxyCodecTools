@@ -325,6 +325,40 @@ void checkCompatibility(uint8_t *obj) {
     assert(diag.halChannelMode == channel && diag.halFeatures == features && diag.halCapExtVer == version);
     ::operator delete(data);
   };
+  // 自動選択だけを変更し、明示されたレート、低遅延、互換モードは優先する。
+  tlv[19] = 1;
+  tlv[20] = 0x97;
+  capture(12);
+  assert(!adaptiveDiagSnapshot().qhsActive);
+  select(0, 0x10, 0x08);
+  info[9] = 0x60;
+  select(0, 0x20, 0x08);
+  setAptxAdaptiveQhsActive(true);
+  assert(adaptiveDiagSnapshot().qhsActive);
+  select(0, 0x40, 0x08);
+  info[9] = 0xf0;
+  assert(select(0, 0x40, 0x08)[19] == 0x97);
+  select(2, 0x10, 0x08);
+  select(8, 0x20, 0x08);
+  select(1, 0x40, 0x08);
+  info[9] = 0x30;
+  select(0, 0x10, 0x08);
+  info[9] = 0xf0;
+  setAptxAdaptiveLowLatency(true);
+  select(0, 0x10, 0x08);
+  assert(triggerAptxAdaptiveLlFallback("vsc_start", 1));
+  select(0, 0x40, 0x08);
+  setAptxAdaptiveLowLatency(false);
+  assert(noteAptxAdaptiveAvdtResult(true, 0xc1, 7, 3) == 1);
+  select(0, 0x10, 0x08);
+  resetPeer();
+  select(0, 0x10, 0x08);
+  for (uint8_t features : {0x87, 0x17}) {
+    tlv[20] = features;
+    capture(12);
+    select(0, 0x10, 0x08);
+  }
+  setAptxAdaptiveQhsActive(false);
   tlv[20] = 0x17;
   capture(12);
   assert(!adaptiveDiagSnapshot().peerR22Cap);

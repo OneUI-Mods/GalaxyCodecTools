@@ -21,11 +21,14 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 cp -R module "$stage/module"
 mkdir -p "$stage/module/bin" ../artifacts
-binary="$stage/module/bin/patch_bt_audio_hal"
-"$compiler" -std=c++20 -O2 -Wall -Wextra -Werror -static-libstdc++ -Wl,-z,max-page-size=16384 \
-    patcher/patch_bt_audio_hal.cpp -o "$binary"
-"$tools/llvm-strip" "$binary"
-chmod 0755 "$binary" "$stage"/module/*.sh
+for name in patch_bt_audio_hal patch_bt_nvm; do
+    binary="$stage/module/bin/$name"
+    "$compiler" -std=c++20 -O2 -Wall -Wextra -Werror -static-libstdc++ -Wl,-z,max-page-size=16384 \
+        "patcher/$name.cpp" -o "$binary"
+    "$tools/llvm-strip" "$binary"
+    chmod 0755 "$binary"
+done
+chmod 0755 "$stage"/module/*.sh
 version=$(sed -n 's/^version=//p' module/module.prop)
-(cd "$stage/module" && zip -Xq "$stage/companion.zip" module.prop *.sh bin/patch_bt_audio_hal)
+(cd "$stage/module" && zip -Xq "$stage/companion.zip" module.prop *.sh bin/patch_bt_audio_hal bin/patch_bt_nvm)
 mv "$stage/companion.zip" "../artifacts/GalaxyCodecTools-AptXAdaptive-Companion-$version.zip"

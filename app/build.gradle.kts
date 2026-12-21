@@ -34,8 +34,8 @@ android {
         applicationId = "net.ryuya_dev.galaxycodectools"
         minSdk = 34
         targetSdk = 37
-        versionCode = 30
-        versionName = "0.3.18"
+        versionCode = 32
+        versionName = "0.3.20"
         buildConfigField("String", "COMPANION_MODULE_ID", "\"${companionProperties.getProperty("id")}\"")
         buildConfigField("String", "COMPANION_VERSION_NAME", "\"${companionProperties.getProperty("version")}\"")
         buildConfigField("int", "COMPANION_VERSION_CODE", companionProperties.getProperty("versionCode").toInt().toString())
@@ -109,22 +109,26 @@ val companionTools = androidComponents.sdkComponents.ndkDirectory.map { ndk ->
         .firstOrNull { it.resolve("aarch64-linux-android34-clang++").canExecute() && it.resolve("llvm-strip").canExecute() }
         ?: error("NDK に arm64 用のコンパイラと llvm-strip が見つかりません")
 }
-val companionPatcher = layout.buildDirectory.file("intermediates/companion/patch_bt_audio_hal")
-val compileCompanionPatcher = tasks.register<Exec>("compileCompanionPatcher") {
-    val source = companionDir.resolve("patcher/patch_bt_audio_hal.cpp")
-    val compiler = companionTools.get().resolve("aarch64-linux-android34-clang++")
-    inputs.files(source, compiler)
-    outputs.file(companionPatcher)
-    commandLine(compiler, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-static-libstdc++",
-        "-Wl,-z,max-page-size=16384", source, "-o", companionPatcher.get().asFile)
+fun registerPatcher(taskSuffix: String, binaryName: String): TaskProvider<Exec> {
+    val unstripped = layout.buildDirectory.file("intermediates/companion/$binaryName")
+    val compile = tasks.register<Exec>("compile$taskSuffix") {
+        val source = companionDir.resolve("patcher/$binaryName.cpp")
+        val compiler = companionTools.get().resolve("aarch64-linux-android34-clang++")
+        inputs.files(source, compiler)
+        outputs.file(unstripped)
+        commandLine(compiler, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-static-libstdc++",
+            "-Wl,-z,max-page-size=16384", source, "-o", unstripped.get().asFile)
+    }
+    return tasks.register<Exec>("strip$taskSuffix") {
+        val strip = companionTools.get().resolve("llvm-strip")
+        val binary = layout.buildDirectory.file("intermediates/companion/stripped/$binaryName")
+        inputs.files(compile, strip)
+        outputs.file(binary)
+        commandLine(strip, "-o", binary.get().asFile, unstripped.get().asFile)
+    }
 }
-val stripCompanionPatcher = tasks.register<Exec>("stripCompanionPatcher") {
-    val strip = companionTools.get().resolve("llvm-strip")
-    val binary = layout.buildDirectory.file("intermediates/companion/stripped/patch_bt_audio_hal")
-    inputs.files(compileCompanionPatcher, strip)
-    outputs.file(binary)
-    commandLine(strip, "-o", binary.get().asFile, companionPatcher.get().asFile)
-}
+val stripCompanionPatcher = registerPatcher("CompanionPatcher", "patch_bt_audio_hal")
+val stripNvmPatcher = registerPatcher("NvmPatcher", "patch_bt_nvm")
 val packageCompanionAsset = tasks.register<Zip>("packageCompanionAsset") {
     archiveFileName.set("aptx_adaptive_companion.zip")
     destinationDirectory.set(companionAssets.map { it.dir("companion") })
@@ -133,10 +137,10 @@ val packageCompanionAsset = tasks.register<Zip>("packageCompanionAsset") {
         filePermissions { unix("0644") }
     }
     from(companionModule) {
-        include("customize.sh", "post-fs-data.sh", "service.sh", "uninstall.sh")
+        include("customize.sh", "post-fs-data.sh", "service.sh", "uninstall.sh", "qhs.sh")
         filePermissions { unix("0755") }
     }
-    from(stripCompanionPatcher) {
+    from(files(stripCompanionPatcher, stripNvmPatcher)) {
         into("bin")
         filePermissions { unix("0755") }
     }

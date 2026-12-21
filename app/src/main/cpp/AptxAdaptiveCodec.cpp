@@ -28,8 +28,8 @@ template<class T> void write(uint8_t *data, size_t offset, T value) {
 
 struct Rate { int flag, hz; uint8_t mask; };
 constexpr Rate defaultRate{2, 48000, 0x10};
-// 44.1 kHz は QHS リンクに依存するため、自動選択では最後に試す。
-constexpr Rate rates[]{defaultRate, {8, 96000, 0xa0}, {1, 44100, 0x40}};
+constexpr Rate losslessRate{1, 44100, 0x40};
+constexpr Rate rates[]{defaultRate, {8, 96000, 0xa0}, losslessRate};
 
 int rateFlags(uint8_t mask) {
   int flags = 0;
@@ -205,9 +205,14 @@ uint8_t setConfig(void *self, const uint8_t *info, bool isCapability, uint8_t *r
   peer.rates = effectivePeerRates(peer.rates, state);
   const auto available = rateFlags(peer.rates);
   const auto preferred = available & read<int>(obj, layout.userOff + 8);
+  // 低遅延や明示指定を優先し、双方が対応する自動選択時だけ 44.1 kHz を先に試す。
+  const bool preferLossless = preferred == 0 && state.qhsActive && !compat &&
+      (!state.llRequested || state.llFallback) && state.peerHasExt && state.peerR22Cap &&
+      (state.peerSupFeatures & 0x10u) != 0 && (available & losslessRate.flag);
+  const int candidates = preferLossless ? losslessRate.flag : (preferred ? preferred : available);
   int rateHz = 0;
   for (auto rate : rates) {
-    if (!((preferred ? preferred : available) & rate.flag)) continue;
+    if (!(candidates & rate.flag)) continue;
     const uint8_t selected = peer.rates & rate.mask;
     if (!selected) continue;
     // 96 kHz の二つの表現を同時に設定しない。
@@ -334,6 +339,11 @@ AdaptiveInfo buildAptxAdaptiveOta(const AdaptiveOta &ota) {
 AdaptiveDiagSnapshot adaptiveDiagSnapshot() {
   std::lock_guard lock(diagMutex);
   return diag;
+}
+
+void setAptxAdaptiveQhsActive(bool enabled) {
+  std::lock_guard lock(diagMutex);
+  diag.qhsActive = enabled;
 }
 
 void setAptxAdaptiveLowLatency(bool enabled) {

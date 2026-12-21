@@ -36,8 +36,25 @@ class DiagnosticReportBuilderTest {
         assertTrue("[Native Event Ring]\n1 0ms HOOK <MAC>\n2 3ms AVDT_RSP" in text)
         val snapshotLines = text.substringAfter("[Snapshot]").substringBefore("[Diagnostic Log]").lines()
         assertTrue("settingsState=crash_guard" in snapshotLines)
-        assertTrue("qhs_lossless_support=unsupported(fw_softsku_gate;44100hz_is_non_lossless_bredr)" in snapshotLines)
+        assertTrue("qhs_lossless_support=disabled(opt_in_off;44100hz_is_non_lossless_bredr)" in snapshotLines)
         assertEquals(400, text.lineSequence().count { it.startsWith("event=") })
+    }
+
+    @Test fun qhsUsesLivePropertiesBeforeSnapshotAndReportsFallback() {
+        val key = SnapdragonGuard.QHS_NVM
+        val state = SnapdragonGuard.QHS_NVM_STATE
+        val file = SnapdragonGuard.QHS_NVM_FILE
+        val snapshot = Snapshot(pid = 1, properties = "$key=1\n$state=active\n$file=gngbtnv20.b3f")
+        fun support(device: Map<String, String>) =
+            DiagnosticReportBuilder.build("0.3.19", 31, device, CodecSettings(), snapshot, emptyList())
+                .lineSequence().single { it.startsWith("qhs_lossless_support=") }.substringAfter('=')
+        assertEquals("enabled(bt_nvm_overlay;file=gngbtnv20.b3f)", support(emptyMap()))
+        assertEquals("enabled(bt_nvm_overlay;file=current.bin)", support(mapOf(key to "1", file to "current.bin")))
+        assertEquals("disabled(opt_in_off;44100hz_is_non_lossless_bredr)", support(mapOf(key to "")))
+        for (failure in listOf("patch_failed", "mount_failed", "no_metamodule", "unresolved_nvm",
+            "pending_mount", "bt_failed", "auto_rollback")) {
+            assertEquals("fallback($failure)", support(mapOf(key to "0", state to failure)))
+        }
     }
 
     @Test fun suggestedFileName() {
