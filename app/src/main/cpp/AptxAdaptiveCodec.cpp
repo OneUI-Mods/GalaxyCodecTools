@@ -586,6 +586,16 @@ const AdaptiveInfo &aptxAdaptiveSourceCaps() {
   return caps;
 }
 
+bool aptxAdaptiveCodecTypeEquals(const uint8_t *a, const uint8_t *b) {
+  if (!isAptxAdaptiveCodecInfo(a) || !isAptxAdaptiveCodecInfo(b)) return false;
+  const auto isCaps = [](const uint8_t *info) {
+    // SEP 照合では 96 kHz の両ビット（0xa0）だけを持つ場合も能力として扱う。
+    return isAptxAdaptiveCapabilityInfo(info) || std::popcount(unsigned(info[9] & rateMask)) > 1;
+  };
+  if (isCaps(a) || isCaps(b)) return true;
+  return aptxAdaptiveCodecEquals(a, b);
+}
+
 bool aptxAdaptiveCodecEquals(const uint8_t *a, const uint8_t *b) {
   // 呼び出し側で両方の IE を検証済み。再構成の判定には遅延情報を含めない。
   return a[9] == b[9] && a[10] == b[10];

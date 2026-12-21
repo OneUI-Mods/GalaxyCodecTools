@@ -688,10 +688,12 @@ bool usesRtp(bool protection, Info info) {
   return adaptiveInfo(info) || delegate(originalRtp, protection, info);
 }
 bool vendorCodecTypeEquals(Info a, Info b) {
-  // ローカル SEP の検索では送信能力と交渉済み設定を照合するため、種別だけを比較する。
+  // One UI は SEP 検索と再構成判定に同じ関数を使う。能力は種別だけで照合し、
+  // 交渉済み設定同士ではレートやチャンネルモードの変更を検出する。
   const bool left = adaptiveInfo(a);
   const bool right = adaptiveInfo(b);
-  if (left || right) return left && right;
+  if (left != right) return false;
+  if (left) return aptxAdaptiveCodecTypeEquals(a, b);
   return delegate(originalVendorCodecTypeEquals, a, b);
 }
 bool vendorInitCodecConfigHook(int index, uint8_t *config) {

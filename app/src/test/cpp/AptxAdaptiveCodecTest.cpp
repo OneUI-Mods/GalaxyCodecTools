@@ -77,15 +77,48 @@ void checkSourceCapsAndEquals() {
 
   const auto selected = buildAptxAdaptiveOta({0x10, 2});
   auto other = selected;
+  assert(aptxAdaptiveCodecTypeEquals(selected.data(), other.data()));
   other[0] = 41;
   other[11] ^= 1;
   other[19] = 0xff;
   assert(aptxAdaptiveCodecEquals(selected.data(), other.data()));
+  assert(aptxAdaptiveCodecTypeEquals(selected.data(), other.data()));
   for (auto i : {9, 10}) {
     other[i] ^= 0x80; // マスク後の値が同じでも、交渉済みのバイトが異なれば再構成する。
     assert(!aptxAdaptiveCodecEquals(selected.data(), other.data()));
     other[i] ^= 0x80;
   }
+}
+
+void checkCodecTypeEquals() {
+  const auto checkBothWays = [](const AdaptiveInfo &a, const AdaptiveInfo &b, bool expected) {
+    assert(aptxAdaptiveCodecTypeEquals(a.data(), b.data()) == expected);
+    assert(aptxAdaptiveCodecTypeEquals(b.data(), a.data()) == expected);
+  };
+  const auto &caps = aptxAdaptiveSourceCaps();
+  const auto config44100 = buildAptxAdaptiveOta({0x40, 0x08});
+  const auto config48000 = buildAptxAdaptiveOta({0x10, 0x08});
+  const auto caps96000 = buildAptxAdaptiveOta({0xa0, 0x08});
+  checkBothWays(caps, config44100, true);
+  checkBothWays(caps, config48000, true);
+  checkBothWays(buildAptxAdaptiveOta({0x40, 0x0c}), config44100, true);
+  checkBothWays(config44100, config48000, false);
+  checkBothWays(config44100, buildAptxAdaptiveOta({0x40, 0x04}), false);
+  for (uint8_t rate : {0x20, 0x80}) {
+    const auto config96000 = buildAptxAdaptiveOta({rate, 0x08});
+    checkBothWays(caps, config96000, true);
+    checkBothWays(caps96000, config96000, true);
+    checkBothWays(config44100, config96000, false);
+    checkBothWays(config48000, config96000, false);
+  }
+
+  auto aptxHd = config44100;
+  aptxHd[7] = 0x24;
+  checkBothWays(caps, aptxHd, false);
+  checkBothWays(config44100, aptxHd, false);
+  assert(!aptxAdaptiveCodecTypeEquals(nullptr, caps.data()));
+  assert(!aptxAdaptiveCodecTypeEquals(caps.data(), nullptr));
+  assert(!aptxAdaptiveCodecTypeEquals(nullptr, nullptr));
 }
 
 void checkWire() {
@@ -765,6 +798,7 @@ int main() {
   checkReconnect();
   checkOta();
   checkSourceCapsAndEquals();
+  checkCodecTypeEquals();
   checkWire();
   resetPeer();
   checkHal({197, 228, 228, 228, 228, 228}, 0);

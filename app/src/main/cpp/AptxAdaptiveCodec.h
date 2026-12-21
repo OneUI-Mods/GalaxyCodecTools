@@ -103,6 +103,7 @@ bool isAptxAdaptiveCodecInfo(const uint8_t *info);
 bool parseAptxAdaptiveOta(const uint8_t *info, AdaptiveOta &ota);
 AdaptiveInfo buildAptxAdaptiveOta(const AdaptiveOta &ota);
 const AdaptiveInfo &aptxAdaptiveSourceCaps();
+bool aptxAdaptiveCodecTypeEquals(const uint8_t *a, const uint8_t *b);
 bool aptxAdaptiveCodecEquals(const uint8_t *a, const uint8_t *b);
 int adaptiveSampleRate(const uint8_t *info);
 bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAllocator allocate);
