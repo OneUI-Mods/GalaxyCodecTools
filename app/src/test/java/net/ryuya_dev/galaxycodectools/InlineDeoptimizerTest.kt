@@ -1,5 +1,6 @@
 package net.ryuya_dev.galaxycodectools
 
+import dev.ryuya.xposedkit.InlineDeoptimizer as KitInlineDeoptimizer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -8,6 +9,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.lang.reflect.Method
 import java.util.function.Supplier
+
+// 0.1.0 の探索関数は internal のため、模擬グラフを渡すテストからだけ参照する。
+@Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
+private fun <T : Any> InlineDeoptimizer.Companion.collectCallers(
+    targetDescriptors: Set<String>, maxCallers: Int,
+    direct: (String) -> Iterable<T>, descriptor: (T) -> String?, transitive: (T) -> Iterable<T>,
+): List<String> = KitInlineDeoptimizer.collectCallers(targetDescriptors, maxCallers, direct, descriptor, transitive)
 
 class InlineDeoptimizerTest {
     private class Signatures {
