@@ -7,6 +7,7 @@
     public <init>();
     public void onModuleLoaded(io.github.libxposed.api.XposedModuleInterface$ModuleLoadedParam);
     public void onPackageReady(io.github.libxposed.api.XposedModuleInterface$PackageReadyParam);
+    public void onSystemServerStarting(io.github.libxposed.api.XposedModuleInterface$SystemServerStartingParam);
     public boolean onHotReloading(io.github.libxposed.api.XposedModuleInterface$HotReloadingParam);
     public void onHotReloaded(io.github.libxposed.api.XposedModuleInterface$HotReloadedParam);
 }

@@ -42,7 +42,8 @@ internal data class CodecEvidence(
                 value.toIntOrNull()?.let { key to it }
             }.toMap()
             val supported = pairs(snapshot.supportedCodecTypes).filter { (index, name) ->
-                index != 5 || SettingsCodecListPolicy.codecIndex(-1, name) == 5
+                (index != 5 || SettingsCodecListPolicy.codecIndex(-1, name) == 5) &&
+                    (index != 10 || SettingsCodecListPolicy.codecIndex(-1, name) == 10)
             }.map { it.first }.toSet()
             val priority = priorities(snapshot.prioritiesSummary)
             val offloaded = priorities(snapshot.offloadingSummary).filterValues { it > 0 }.keys
@@ -83,6 +84,8 @@ internal object CodecCatalog {
             R.string.stock_aac, R.string.change_aac),
         CodecEntry("aptX", 2, Category.STOCK_ENHANCEABLE, "352 / 384", "44.1 / 48", "16", "ADSP / SW",
             R.string.stock_aptx, R.string.change_aptx),
+        CodecEntry("aptX Low Latency", 10, Category.UNLOCKABLE, "352 / 384", "44.1 / 48", "16", "SW (Experimental)",
+            R.string.stock_aptx_ll, R.string.change_aptx_ll),
         CodecEntry("aptX HD", 3, Category.UNLOCKABLE, "576", "48", "24", "SW / ADSP",
             R.string.stock_hd, R.string.change_hd),
         CodecEntry("LDAC", 4, Category.STOCK_ENHANCEABLE, "330 / 660 / 990",
@@ -124,7 +127,7 @@ internal object CodecCatalog {
         val active = if (index == 8) listOf(8, 9) else listOf(index)
         val matches = active.filter { it in evidence.supported && (evidence.priorities[it] ?: -1) > 0 }
         if (matches.isEmpty()) return CodecState.DISABLED
-        val adsp = matches.any { it in evidence.offloaded }
+        val adsp = index != 10 && matches.any { it in evidence.offloaded }
         if (index == 5 && !adsp) return CodecState.DISABLED
         return when (entry.category) {
             Category.UNLOCKABLE -> if (adsp) CodecState.UNLOCKED_ADSP else CodecState.UNLOCKED_SW

@@ -36,6 +36,11 @@ struct Targets {
   Address avdtMsgPrsCfg{}, avdtMsgBldCfg{}, avdtSetconfigRej{}, avdtSetconfigRsp{};
   Address inlineAptxHdPatch{}, inlineLc3Patch{};
   uint32_t inlineAptxHdReplacement{}, inlineLc3Replacement{}, inlineAptxHdOriginal{}, inlineLc3Original{};
+  Address inlineSourceLoopPatch{};
+  uint32_t inlineSourceLoopOriginal{}, inlineSourceLoopReplacement{};
+  bool hasSourceLoopPatch() const {
+    return sinkSbcIndex > 10 && inlineSourceLoopPatch && inlineSourceLoopOriginal && inlineSourceLoopReplacement;
+  }
   bool inlineGates() const {
     return !supported && create && inlineAptxHdPatch && inlineLc3Patch &&
         inlineAptxHdReplacement && inlineLc3Replacement;
@@ -74,6 +79,11 @@ struct AptxAdaptiveTargets {
   uint32_t aptxAdFoundMask{}, aptxAdConflictMask{};
   static constexpr size_t hookCount = 19;
   static constexpr uint32_t required = (1u << (hookCount + 1)) - 1;
+  // ソフトウェア再生では HAL 変換、オフロード開始、AVDTP の展開を必要としない。
+  static constexpr uint32_t llRequired = ((1u << 13) - 1) | (7u << 15);
+  bool llComplete() const {
+    return (aptxAdFoundMask & llRequired) == llRequired && !(aptxAdConflictMask & llRequired) && layout.valid();
+  }
   bool complete() const { return aptxAdFoundMask == required && !aptxAdConflictMask && layout.valid(); }
 };
 

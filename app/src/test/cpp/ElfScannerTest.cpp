@@ -332,6 +332,12 @@ void checkSinkCtor(unsigned first = 13) {
   const auto source = f.next();
   f.source();
   f.emit(paciasp);
+  const auto loop = f.used;
+  for (unsigned i = 0; i < 2; ++i) {
+    f.emit(0x11000673); // w19 を 1 増やす。
+    f.emit(0x7100267f); // w19 と 9 を比較する。
+    f.emit(i == 0 ? 0x54000040 : 0xd503201f);
+  }
   f.reference("OPUS codec disabled, updated priority to {}");
   f.emit(call(f.next(), source));
   f.emit(call(f.next(), f.next() + 4));
@@ -383,6 +389,24 @@ void checkSinkCtor(unsigned first = 13) {
     f.code[at] = saved;
   };
   detected(0x1e0);
+  const auto unique = f.scan();
+  assert(unique.hasSourceLoopPatch() == (first > 10));
+  if (first > 10) {
+    assert(unique.inlineSourceLoopPatch == reinterpret_cast<Address>(f.code + loop + 1));
+    assert(unique.inlineSourceLoopOriginal == 0x7100267f && unique.inlineSourceLoopReplacement == 0x71002e7f);
+    f.code[loop + 5] = 0x54ffffa1;
+    const auto ambiguous = f.scan();
+    assert(!ambiguous.hasSourceLoopPatch() && !ambiguous.inlineSourceLoopPatch && !ambiguous.conflictMask);
+    f.code[loop + 5] = 0xd503201f;
+    for (auto limit : {7u, 8u, 10u, 11u}) {
+      f.code[loop + 1] = 0x7100027f | (limit << 10);
+      assert(f.scan().hasSourceLoopPatch() == (limit >= 8 && limit <= 10));
+    }
+    f.code[loop + 1] = unique.inlineSourceLoopOriginal;
+    f.code[loop] ^= 1;
+    assert(!f.scan().hasSourceLoopPatch());
+    f.code[loop] ^= 1;
+  } else assert(!unique.inlineSourceLoopPatch && !unique.inlineSourceLoopReplacement);
   // 同じ表にもう一組あるときも、誤ったコンストラクタを選ばない。
   table[first + 3] = table[first];
   ++f.bytes;
@@ -871,6 +895,37 @@ void checkAdaptive() {
   const auto scan = [&] { return resolveAptxAdaptive(image, core); };
   auto t = scan();
   assert(t.complete() && t.aptxAdFoundMask == 0xfffff && !t.aptxAdConflictMask);
+  // インライン判定の旧世代では、HAL と AVDTP の入口がなくても送信側を探索する。
+  auto legacyCore = core;
+  legacyCore.supported = 0;
+  legacyCore.sinkSbcIndex = 11;
+  legacyCore.inlineSourceLoopPatch = legacyCore.inlineAptxHdPatch = legacyCore.inlineLc3Patch = 1;
+  legacyCore.inlineSourceLoopOriginal = legacyCore.inlineSourceLoopReplacement = 1;
+  legacyCore.inlineAptxHdReplacement = legacyCore.inlineLc3Replacement = 1;
+  const auto end = image.executable[0].end;
+  image.executable[0].end = builder;
+  f.code[access] = f.code[sourceCall] = 0xd503201f;
+  const auto software = resolveAptxAdaptive(image, legacyCore);
+  assert(software.llComplete() && !software.complete() && !software.a2dpCodecToHalConfig);
+  assert(!software.avdtMsgBldCfg && !software.avdtMsgPrsCfg && !software.btaAvVendorOffloadStart);
+  image.executable[0].end = end;
+  f.code[access] = 0xb9402008;
+  f.code[sourceCall] = call(reinterpret_cast<Address>(f.code + sourceCall), caller);
+  auto ll = t;
+  ll.aptxAdFoundMask = AptxAdaptiveTargets::llRequired;
+  ll.aptxAdConflictMask = (3u << 13) | (3u << 18);
+  assert(ll.llComplete() && !ll.complete());
+  for (unsigned i = 0; i < 20; ++i) {
+    if (!(AptxAdaptiveTargets::llRequired & (1u << i))) continue;
+    auto missing = ll;
+    missing.aptxAdFoundMask ^= 1u << i;
+    assert(!missing.llComplete());
+    auto duplicate = ll;
+    duplicate.aptxAdConflictMask |= 1u << i;
+    assert(!duplicate.llComplete());
+  }
+  ll.layout = {};
+  assert(!ll.llComplete());
   assert(t.avdtMsgPrsCfg == parser && t.avdtMsgBldCfg == builder);
   assert(t.avdtSetconfigRej == rej && t.avdtSetconfigRsp == rsp);
   // コア登録で AVDTP の関数先頭が分岐に置き換わった後でも、同じ入口を再利用する。
@@ -1058,6 +1113,7 @@ int main() {
   checkPlaybackDiagnostics();
   checkSinkCtor();
   checkSinkCtor(11);
+  checkSinkCtor(10);
   for (auto first : {0xd503245fu, 0xd50324dfu, 0xf800865eu, paciasp, 0xd10103ffu, 0xa9bf7bfdu}) {
     Fixture f;
     f.emit(0xd65f03c0);

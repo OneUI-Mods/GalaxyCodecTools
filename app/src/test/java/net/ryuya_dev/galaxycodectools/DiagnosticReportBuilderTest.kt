@@ -10,6 +10,26 @@ import org.junit.Test
 class DiagnosticReportBuilderTest {
     private val time = ZonedDateTime.parse("2026-01-02T03:04:05+09:00")
 
+    @Test fun aptxLlDiagnosticsSeparateNativeFailureFromPendingBluetoothRestart() {
+        val enabled = CodecSettings(unlockAptxLl = true)
+        assertEquals(true, DiagnosticReportBuilder.settingsFields(enabled)["unlockAptxLl"])
+        val failed = Snapshot(pid = 1, updatedAt = 1, nativeStatus = "state=installed;aptx_ll_ready=0;ll_fail_step=loop_patch")
+        val ready = failed.copy(nativeStatus = "state=partial;aptx_ll_ready=1;ll_fail_step=none;rva_offload_rsp=0x0")
+        val active = ready.copy(supportedCodecTypes = "10=aptX LL")
+        fun hints(report: Snapshot) = DiagnosticReportBuilder.diagnosisHints(enabled, report)
+        assertEquals(listOf("native_aptx_ll_not_ready(fail=loop_patch)"), hints(failed))
+        assertEquals(listOf("aptx_ll_bt_toggle_required"), hints(ready))
+        assertEquals(listOf("ok"), hints(active))
+        assertTrue(needsBluetoothToggleForAptxLl(enabled, ready))
+        assertFalse(needsBluetoothToggleForAptxLl(enabled, failed))
+        assertFalse(needsBluetoothToggleForAptxLl(enabled, active))
+        assertFalse(needsBluetoothToggleForAptxLl(CodecSettings(), ready))
+        assertFalse(needsBluetoothToggleForAptxLl(enabled.copy(masterEnabled = false), ready))
+        assertTrue("aptx_ll_ready=1" in ready.nativeStatus.persistentStatus())
+        val signature = nativeStateSignature(failed.nativeStatus)
+        assertTrue(";aptx_ll_ready=0;ll_fail_step=loop_patch" in signature)
+    }
+
     @Test fun completeReportRedactsEverySection() {
         val mac = "Ab:CD:ef:01:02:03"
         val device = mapOf("Model" to "SM-S928", "One UI" to "6.1", "Fingerprint" to mac,
@@ -19,7 +39,7 @@ class DiagnosticReportBuilderTest {
             nativeStatus = "state=partial;scan_mask=0x3;rva_sup=0x100;opus_hits=2;peer=$mac",
             hooks = "codec.init", missingHooks = "codec.cleanup", properties = "radio=$mac",
             prioritiesSummary = "0=1001", offloadingSummary = "1=2001", supportedCodecTypes = "0=SBC",
-            profileDiag = "leActive=true;peer=$mac;",
+            profileDiag = "leActive=true;peer=$mac;", systemState = "installed;cfg=9;unmute=8",
             sinkMode = true, settingsState = "crash_guard", nativeEvents = "1 0ms HOOK $mac\n2 3ms AVDT_RSP")
         val logs = List(400) { "event=$it $mac" }
         val text = DiagnosticReportBuilder.build("0.3.0", 12, device, settings, snapshot, logs, time, Locale.JAPAN)
@@ -36,6 +56,10 @@ class DiagnosticReportBuilderTest {
         assertTrue("[Native Event Ring]\n1 0ms HOOK <MAC>\n2 3ms AVDT_RSP" in text)
         val snapshotLines = text.substringAfter("[Snapshot]").substringBefore("[Diagnostic Log]").lines()
         assertTrue("settingsState=crash_guard" in snapshotLines)
+        assertTrue("systemState=installed;cfg=9;unmute=8" in snapshotLines)
+        assertTrue("fastSampleRateSwitch=true" in text.substringAfter("[CodecSettings]").substringBefore("[Snapshot]").lines())
+        assertEquals(false, DiagnosticReportBuilder.settingsFields(
+            settings.copy(fastSampleRateSwitch = false))["fastSampleRateSwitch"])
         assertTrue("qhs_lossless_support=disabled(opt_in_off;44100hz_is_non_lossless_bredr)" in snapshotLines)
         assertEquals(400, text.lineSequence().count { it.startsWith("event=") })
     }

@@ -14,8 +14,10 @@ internal object DiagnosticReportBuilder {
         linkedMapOf(
             "masterEnabled" to masterEnabled, "lowLatencyMode" to lowLatencyMode,
             "ultraLowLatencyMode" to ultraLowLatencyMode,
+            "fastSampleRateSwitch" to fastSampleRateSwitch,
             "unlockAptxHd" to unlockAptxHd,
             "unlockAptxAdaptive" to unlockAptxAdaptive,
+            "unlockAptxLl" to unlockAptxLl,
             "unlockLhdcv5" to unlockLhdcv5, "unlockOpus" to unlockOpus,
             "offloadAptxHd" to offloadAptxHd, "offloadAac" to offloadAac, "offloadLdac" to offloadLdac,
             "preset" to preset.name, "custom" to custom.toSortedMap(),
@@ -32,6 +34,12 @@ internal object DiagnosticReportBuilder {
             add("native_adaptive_not_ready(fail=${status["ad_fail_step"] ?: "none"})")
         if (enabled && status["aptx_ad_ready"] == "1" && 5 !in CodecEvidence.from(snapshot).supported)
             add("bt_toggle_required")
+        if (settings.masterEnabled && settings.unlockAptxLl) {
+            if (status["aptx_ll_ready"] != "1")
+                add("native_aptx_ll_not_ready(fail=${status["ll_fail_step"] ?: "none"})")
+            else if (10 !in CodecEvidence.from(snapshot).supported)
+                add("aptx_ll_bt_toggle_required")
+        }
         val process = snapshot.properties.lineSequence()
             .firstOrNull { it.startsWith("${SnapdragonGuard.COMPANION_PROC}=") }
             ?.substringAfter('=')?.trim()?.ifBlank { null } ?: status["aptx_ad_hal_proc"]?.trim()
@@ -132,6 +140,7 @@ internal object DiagnosticReportBuilder {
             appendLine("snapdragonSupported=$snapdragonSupported")
             appendLine("hookReady=$hookReady")
             appendLine("settingsState=$settingsState")
+            appendLine("systemState=$systemState")
             appendLine("hooks=$hooks")
             appendLine("missingHooks=$missingHooks")
             appendLine("supportedCodecTypes=$supportedCodecTypes")

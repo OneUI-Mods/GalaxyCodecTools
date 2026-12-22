@@ -20,6 +20,21 @@ class SettingsCodecListPolicyTest {
         suffix: String = "（非対応）",
     ) = SettingsCodecListPolicy.buildPlan(local, selectable, active, hd, connected, suffix)
 
+    @Test fun aptxLlHasItsOwnIdBetweenClassicAndHd() {
+        val option = 33557247L to "aptX LL"
+        assertEquals(option.first, SettingsCodecListPolicy.CODEC_ID_APTX_LL)
+        assertEquals(option, SettingsCodecListPolicy.legacyOption(10))
+        assertEquals(10, SettingsCodecListPolicy.codecIndex(option.first, ""))
+        for (name in listOf("AptX-LL", "aptxll", "aptX LL", "aptX Low Latency"))
+            assertEquals(10, SettingsCodecListPolicy.codecIndex(-1, name))
+        val result = plan(standard + option, allIds + option.first, option)
+        assertEquals(listOf("aptX", "aptX LL", "aptX HD"), result.entries.subList(2, 5))
+        assertEquals("33557247", result.activeValue)
+        assertEquals("aptX LL", result.summary)
+        assertEquals(true, result.enabled[3])
+        assertEquals(false, plan(standard + option).enabled[3])
+    }
+
     @Test fun android14LegacyMapping() {
         val expected = mapOf(0 to (0L to "SBC"), 1 to (2L to "AAC"), 2 to (16797695L to "aptX"),
             3 to (604035071L to "aptX HD"), 4 to (2852204031L to "LDAC"), 6 to (16834815L to "Opus"),

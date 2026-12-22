@@ -7,6 +7,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CodecPolicyTest {
+    @Test fun fastSwitchDefaultsOnAndDoesNotChangeLatencyOrCodecPriorities() {
+        val settings = CodecSettings()
+        assertTrue(settings.fastSampleRateSwitch)
+        assertFalse(settings.lowLatencyEnabled)
+        val slow = settings.copy(fastSampleRateSwitch = false)
+        assertFalse(slow.fastSampleRateSwitch)
+        assertTrue(slow.copy(lowLatencyMode = true).lowLatencyEnabled)
+        for (index in CodecPolicy.order) {
+            assertEquals(CodecPolicy.priority(settings, index), CodecPolicy.priority(slow, index))
+        }
+    }
+
     @Test fun lhdcLatencyPreservesUnrelatedBitsAndLimitsAttempts() {
         val original = 0x12345678AA123456L
         val on = CodecPolicy.lhdcV5LowLatencySpecific2(original, true)
@@ -120,9 +132,31 @@ class CodecPolicyTest {
         }
     }
 
+    @Test fun aptxLlIsOptInAndAlwaysUsesSoftware() {
+        assertFalse(defaults.unlockAptxLl)
+        assertFalse(policy.unlock(defaults, 10))
+        assertEquals(-1, policy.priority(defaults, 10))
+        assertEquals(123, policy.priority(defaults, 10, 123))
+        for (supported in listOf(true, false)) {
+            val enabled = all.copy(unlockAptxLl = true, unlockAptxAdaptive = true, lhdcv5Supported = supported)
+            assertTrue(policy.unlock(enabled, 10))
+            assertEquals(3501, policy.priority(enabled, 10))
+            val low = enabled.copy(preset = PriorityPreset.LOW_LATENCY)
+            assertEquals(9005, policy.priority(low, 10))
+            assertEquals(9004, policy.priority(low, 5))
+            val custom = enabled.copy(preset = PriorityPreset.CUSTOM, custom = mapOf(10 to 12345))
+            assertEquals(12345, policy.priority(custom, 10))
+            assertEquals(false, policy.isOffloadAllowedForCodecIndex(enabled, 10))
+            assertFalse(policy.isOffloadSupportedCodec(enabled, policy.CODEC_APTX_ADAPTIVE, true, 10))
+            assertEquals(-1, policy.offloadPriority(enabled, 10, 3501))
+            assertFalse(10 in policy.offloadOrder(enabled, offloads))
+            assertEquals(policy.CODEC_UNKNOWN, policy.normalizeBigDataCodecId(10, 0, supported))
+        }
+    }
+
     @Test fun orderIsPartOfSamsungAbi() {
-        assertEquals(listOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9), policy.order)
-        assertEquals(listOf(1001, 2001, 3001, 4001, 5001, -1, -1, 5002, 8001, 0), policy.priorities(defaults))
+        assertEquals(listOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10), policy.order)
+        assertEquals(listOf(1001, 2001, 3001, 4001, 5001, -1, -1, 5002, 8001, 0, -1), policy.priorities(defaults))
         assertEquals(4501, policy.priority(all, 6))
         assertEquals(5012, policy.priority(defaults, 4, 5012))
         assertEquals(5002, policy.priority(defaults, 7, -1))
@@ -133,7 +167,7 @@ class CodecPolicyTest {
     @Test fun lowLatencyPresetPreservesUnlockAndLegacyGates() {
         val s = all.copy(unlockAptxAdaptive = true, preset = PriorityPreset.LOW_LATENCY)
         assertFalse(s.lowLatencyMode)
-        assertEquals(listOf(8501, 2001, 9001, 4001, 1501, 9004, 4501, 9002, 8001, 0), policy.priorities(s))
+        assertEquals(listOf(8501, 2001, 9001, 4001, 1501, 9004, 4501, 9002, 8001, 0, -1), policy.priorities(s))
         assertEquals(listOf(5, 7, 2, 0, 8, 6, 3, 1, 4), (0..8).sortedByDescending { policy.priority(s, it) })
         val locked = s.copy(unlockAptxAdaptive = false, unlockAptxHd = false, unlockLhdcv5 = false, unlockOpus = false)
         for (index in listOf(3, 5, 6, 7)) assertEquals(-1, policy.priority(locked, index))
@@ -143,11 +177,11 @@ class CodecPolicyTest {
 
     @Test fun presetsAndBounds() {
         val hq = all.copy(preset = PriorityPreset.UNIVERSAL_HQ)
-        assertEquals(listOf(1001, 2001, 3001, 9001, 9003, -1, 4501, 9002, 8001, 0), policy.priorities(hq))
+        assertEquals(listOf(1001, 2001, 3001, 9001, 9003, -1, 4501, 9002, 8001, 0, -1), policy.priorities(hq))
         val custom = all.copy(preset = PriorityPreset.CUSTOM, custom = mapOf(
             0 to Int.MIN_VALUE, 1 to Int.MAX_VALUE, 6 to 4222, 8 to 0, 9 to 4000,
         ))
-        assertEquals(listOf(1, 999999, 3001, 4001, 5001, -1, 4222, 5002, 1, 0), policy.priorities(custom))
+        assertEquals(listOf(1, 999999, 3001, 4001, 5001, -1, 4222, 5002, 1, 0, -1), policy.priorities(custom))
         assertEquals(-1, policy.priority(custom.copy(unlockOpus = false), 6))
         assertEquals(1, policy.clamp(1))
         assertEquals(999999, policy.clamp(1000000))
@@ -160,7 +194,7 @@ class CodecPolicyTest {
             assertEquals(offloads, policy.offloadOrder(s, offloads))
             for (index in 0..15) {
                 assertFalse(policy.unlock(s, index))
-                assertNull(policy.isOffloadAllowedForCodecIndex(s, index))
+                assertEquals(if (index == 10) false else null, policy.isOffloadAllowedForCodecIndex(s, index))
             }
             for (bit in listOf(0, 2, 8, 16, 32, 64, 128, 256, 16384)) {
                 for (original in listOf(true, false)) {
@@ -203,7 +237,7 @@ class CodecPolicyTest {
                 assertEquals(false, policy.isOffloadAllowedForCodecIndex(s, index))
             }
             for (index in listOf(0, 2, 8, -1, 99)) {
-                assertNull(policy.isOffloadAllowedForCodecIndex(s, index))
+                assertEquals(if (index == 10) false else null, policy.isOffloadAllowedForCodecIndex(s, index))
             }
         }
     }

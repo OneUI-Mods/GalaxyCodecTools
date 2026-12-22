@@ -49,6 +49,8 @@ class A2dpSymbolsTest {
     }
 
     private abstract class SourceHelper : AudioUpdate<String> {
+        private fun setReconfigA2dp(delay: Int) = Unit
+        fun setReconfigA2dp(delay: Long) = Unit
         override fun updateBtDevToAudio(device: String) = Unit
         abstract fun updateBtDevToAudio(index: Int)
 
@@ -246,6 +248,8 @@ class A2dpSymbolsTest {
         val helper = SourceHelper::class.java
         assertTrue(helper.declaredMethods.any { it.isBridge && it.name == "updateBtDevToAudio" })
         val expected = listOf(helper.getDeclaredMethod("updateBtDevToAudio", String::class.java))
+        assertEquals(helper.getDeclaredMethod("setReconfigA2dp", Integer.TYPE), symbols.setReconfigA2dp())
+        assertEquals(expected, symbols.setReconfigA2dpCallers())
         for (target in listOf(A2dpTarget.SUPPORTED, A2dpTarget.NEXT, A2dpTarget.HQ)) {
             assertEquals(expected, symbols.inlineCallers(target, Service::class.java))
         }
@@ -289,6 +293,8 @@ class A2dpSymbolsTest {
 
     @Test fun missingServicesAndUnknownTargetsAreOptional() {
         val missing = A2dpSymbols(javaClass.classLoader!!)
+        assertEquals(null, missing.setReconfigA2dp())
+        assertTrue(missing.setReconfigA2dpCallers().isEmpty())
         for (target in A2dpTarget.entries) assertTrue(missing.inlineCallers(target).isEmpty())
         assertTrue(missing.inlineCallers("A2dpNativeInterface", "init").isEmpty())
         assertTrue(missing.inlineCallers("A2dpSinkNativeInterface", "cleanup").isEmpty())

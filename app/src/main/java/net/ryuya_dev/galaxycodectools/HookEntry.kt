@@ -15,6 +15,7 @@ import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
 import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
+import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam
 import java.io.File
 import java.security.MessageDigest
 import java.util.WeakHashMap
@@ -101,6 +102,9 @@ internal class NativeBridge(val loader: ClassLoader) {
             Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
             Boolean::class.javaPrimitiveType, Int::class.javaPrimitiveType)
     } else null
+    private val configureAptxLl = runCatching {
+        bindings.getMethod("configureAptxLl", Boolean::class.javaPrimitiveType)
+    }.getOrNull()
     private val configureAdaptive = runCatching {
         bindings.getMethod("configureAptxAdaptive", Boolean::class.javaPrimitiveType)
     }.getOrNull()
@@ -139,6 +143,8 @@ internal class NativeBridge(val loader: ClassLoader) {
         // ホット更新前のライブラリに追加の JNI 入口がなくても従来の設定を適用する。
         runCatching { configureAdaptive?.invoke(null, s.masterEnabled && s.unlockAptxAdaptive) }
             .onFailure { hookWarning("configureAptxAdaptive", it) }
+        runCatching { configureAptxLl?.invoke(null, s.masterEnabled && s.unlockAptxLl) }
+            .onFailure { hookWarning("configureAptxLl", it) }
         runCatching { configureLowLatency?.invoke(null, s.lowLatencyEnabled) }
             .onFailure { hookWarning("configureLowLatency", it) }
         runCatching { configureUltraLowLatency?.invoke(null, s.ultraLowLatencyEnabled) }
@@ -162,10 +168,35 @@ class HookEntry : XposedModule() {
     @Volatile private var processName: String? = null
     @Volatile private var current: A2dpHooks? = null
     @Volatile private var settingsHooks: SettingsCodecDialogHooks? = null
+    @Volatile private var systemHooks: SystemAudioHooks? = null
+    @Volatile private var systemLoader: ClassLoader? = null
     private val main by lazy { Handler(Looper.getMainLooper()) }
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
+    }
+
+    override fun onSystemServerStarting(param: SystemServerStartingParam) {
+        runCatching {
+            if (systemLoader == null) startSystem(param.classLoader)
+        }.onFailure { hookWarning("system_start", it) }
+    }
+
+    private fun startSystem(loader: ClassLoader, previous: Bundle? = null) {
+        if (!SnapdragonGuard.supported(SnapdragonGuard.properties())) return
+        systemLoader = loader
+        // 同一バージョンのホット更新は同じ起動の続きとして扱う。
+        val continuing = previous?.getInt("version") == BuildConfig.VERSION_CODE &&
+            previous.getBoolean("installed")
+        val allowed = continuing || SystemServerCrashGuard.beginAttempt()
+        val hooks = SystemAudioHooks(this, loader)
+        systemHooks = hooks
+        if (!allowed) {
+            runCatching { Log.w(TAG, "SYSTEM_GUARD_BLOCKED") }
+            hooks.reportBlocked()
+            return
+        }
+        hooks.install(previous)
     }
 
     // モジュール読み込み時点では Context がないため、取得できた時点で開始を記録する。
@@ -299,6 +330,14 @@ class HookEntry : XposedModule() {
     }
 
     override fun onHotReloading(param: HotReloadingParam): Boolean = runCatching {
+        systemLoader?.let { loader ->
+            val host = systemHooks
+            param.setSavedInstanceState(arrayOf(loader, host?.reloadState()))
+            host?.retire()
+            systemHooks = null
+            systemLoader = null
+            return true
+        }
         settingsHooks?.let { host ->
             host.context.diagnostic("hot_reload", "start")
             // 一覧を表示したまま更新しても、次の状態更新まで選択制限を引き継ぐ。
@@ -324,11 +363,20 @@ class HookEntry : XposedModule() {
         true
     }.onFailure { error ->
         (current?.context ?: settingsHooks?.context)?.hookError("hot_reload", error)
+            ?: hookWarning("hot_reload", error)
     }.getOrDefault(false)
 
     override fun onHotReloaded(param: HotReloadedParam) {
+        runCatching { reload(param) }.onFailure { hookWarning("reload", it) }
+    }
+
+    private fun reload(param: HotReloadedParam) {
         val done = AtomicBoolean()
         val handles = param.oldHookHandles.toList()
+        fun logReady() {
+            log(Log.INFO, TAG, "ONEUI_MODS_HOT_RELOAD " +
+                "package=${BuildConfig.APPLICATION_ID} version=${BuildConfig.VERSION_CODE} pid=${Process.myPid()}")
+        }
         fun cleanup(context: Context?, ids: Set<String>) {
             unhookStale(handles, ids, done, { it.id }, { it.unhook() }) {
                 context?.hookError("unhook", it) ?: hookWarning("unhook", it)
@@ -336,6 +384,13 @@ class HookEntry : XposedModule() {
         }
         runCatching {
             val saved = param.savedInstanceState as Array<*>
+            if (saved.firstOrNull() is ClassLoader || param.isSystemServer) {
+                onModuleLoaded(param)
+                startSystem(saved[0] as ClassLoader, saved.getOrNull(1) as? Bundle)
+                cleanup(null, systemHooks?.ids ?: emptySet())
+                if (systemHooks?.ids?.isNotEmpty() == true) logReady()
+                return
+            }
             val context = saved[0] as Context
             check(context.packageName == param.processName)
             onModuleLoaded(param)
@@ -343,8 +398,7 @@ class HookEntry : XposedModule() {
             val loader = saved[1] as ClassLoader
             fun ready() {
                 context.diagnostic("hot_reload", "ready version=${BuildConfig.VERSION_CODE}")
-                log(Log.INFO, TAG, "ONEUI_MODS_HOT_RELOAD " +
-                    "package=${BuildConfig.APPLICATION_ID} version=${BuildConfig.VERSION_CODE} pid=${Process.myPid()}")
+                logReady()
             }
             when (param.processName) {
                 SETTINGS -> {
@@ -363,8 +417,11 @@ class HookEntry : XposedModule() {
             }
         }.onFailure { error ->
             // 旧世代は停止済み。同期登録の途中で失敗した場合も登録済みの ID は残す。
-            cleanup(current?.context ?: settingsHooks?.context, current?.ids ?: settingsHooks?.ids ?: emptySet())
-            withApplication(param.processName) { it.diagnostic("hot_reload", error.diagnosticSummary(), "E") }
+            cleanup(current?.context ?: settingsHooks?.context,
+                systemHooks?.ids ?: current?.ids ?: settingsHooks?.ids ?: emptySet())
+            if (param.processName == HOST || param.processName == SETTINGS) {
+                withApplication(param.processName) { it.diagnostic("hot_reload", error.diagnosticSummary(), "E") }
+            }
             hookWarning("reload", error)
         }
     }

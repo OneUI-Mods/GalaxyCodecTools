@@ -1,5 +1,6 @@
 #include "ElfScanner.h"
 #include "AptxAdaptiveCodec.h"
+#include "AptxLlCodec.h"
 #include "NativeHookApi.h"
 #include "NativeEvents.h"
 #include <cinttypes>
@@ -58,6 +59,10 @@ std::atomic<bool> unlockAptxAdaptive{false}, aptxAdReady{false}, adaptiveExamine
 std::atomic<uint64_t> aptxAdHits{}, aptxAdHalHits{}, aptxAdOffloadHits{};
 std::atomic<uint64_t> aptxAdInitHits{}, aptxAdEqualsHits{}, aptxAdLosslessHits{};
 std::atomic<int> aptxAdRate{0};
+std::atomic<bool> unlockAptxLl{}, aptxLlReady{}, aptxLlExamined{}, sourceLoopPatched{};
+std::atomic<uint64_t> aptxLlHits{}, aptxLlInitHits{}, aptxLlEqualsHits{}, aptxLlEncoderHits{}, llCreateFail{};
+std::atomic<const char *> llFailStep{"none"}, sourceLoopPatchError{"none"};
+std::atomic<int> llFailRc{};
 AptxAdaptiveTargets adaptive{};
 using Info = const uint8_t *;
 using IntQuery = int (*)(Info);
@@ -148,6 +153,8 @@ std::atomic<uint64_t> lastTxCodec{unknownCodec};
 thread_local uint64_t processingCodec = unknownCodec;
 thread_local bool g_inOffloadStart{}, g_adaptiveOffloadMatched{};
 
+bool llEnabled() { return enabled() && unlockAptxLl && aptxLlReady; }
+bool llInfo(Info info) { return llEnabled() && isAptxLlCodecInfo(info); }
 bool adaptiveEnabled() { return enabled() && unlockAptxAdaptive && aptxAdReady; }
 bool adaptiveInfo(Info info) { return adaptiveEnabled() && isAptxAdaptiveCodecInfo(info); }
 
@@ -182,6 +189,7 @@ struct MediaCodecId {
       case 0: label = "SBC"; break;
       case 2: label = "AAC"; break;
       case vendorCodec(0x4f, 0x01): label = "aptX"; break;
+      case vendorCodec(0x0a, 0x02): label = "aptX-LL"; break;
       case vendorCodec(0xd7, 0x24): label = "aptX-HD"; break;
       case vendorCodec(0xd7, 0xad): label = "aptX-AD"; break;
       case vendorCodec(0x12d, 0xaa): label = "LDAC"; break;
@@ -211,6 +219,8 @@ MediaCodecId identifyCodec(Info p, size_t len, bool compact) {
       if (p[3] == 0xff) {
         if (size < 8) return {};
         for (unsigned i = 0; i < 6; ++i) found.id |= uint64_t(p[4 + i]) << (8 * (i + 1));
+        // 能力広告で直前の送信設定を上書きしない。LL は展開せずにそのまま判別できる。
+        if (compact && found.id == vendorCodec(0x0a, 0x02)) found.isCap = isAptxLlCapabilityInfo(p + 1);
       }
     }
     len -= size + 2;
@@ -674,6 +684,7 @@ void btaAvVendorOffloadStartHook(void *control, void *data) {
 }
 
 int vendorSourceCodecIndexHook(Info info) {
+  if (llInfo(info)) return aptxLlCodecIndex;
   if (!adaptiveInfo(info)) return delegate(originalIndex, info);
   if (!g_inOffloadStart) return 5;
   // コントローラに渡すフレーム形式の選択時だけ aptX HD と同じ番号を使う。
@@ -682,12 +693,14 @@ int vendorSourceCodecIndexHook(Info info) {
   return 3;
 }
 
-bool sourceValid(Info info) { return adaptiveInfo(info) || delegate(originalSourceValid, info); }
-bool peerValid(Info info) { return adaptiveInfo(info) || delegate(originalPeerValid, info); }
+bool sourceValid(Info info) { return llInfo(info) || adaptiveInfo(info) || delegate(originalSourceValid, info); }
+bool peerValid(Info info) { return llInfo(info) || adaptiveInfo(info) || delegate(originalPeerValid, info); }
 bool usesRtp(bool protection, Info info) {
+  if (llInfo(info)) return protection;
   return adaptiveInfo(info) || delegate(originalRtp, protection, info);
 }
 bool vendorCodecTypeEquals(Info a, Info b) {
+  if (llInfo(a) || llInfo(b)) return aptxLlCodecTypeEquals(a, b);
   // One UI は SEP 検索と再構成判定に同じ関数を使う。能力は種別だけで照合し、
   // 交渉済み設定同士ではレートやチャンネルモードの変更を検出する。
   const bool left = adaptiveInfo(a);
@@ -697,6 +710,13 @@ bool vendorCodecTypeEquals(Info a, Info b) {
   return delegate(originalVendorCodecTypeEquals, a, b);
 }
 bool vendorInitCodecConfigHook(int index, uint8_t *config) {
+  if (index == aptxLlCodecIndex && llEnabled()) {
+    if (!config) return false;
+    const auto &caps = aptxLlSourceCaps();
+    std::memcpy(config, caps.data(), caps.size());
+    ++aptxLlInitHits;
+    return true;
+  }
   if (!adaptiveEnabled() || index != 5) return delegate(originalVendorInitCodecConfig, index, config);
   if (!config) return false;
   // AvdtpSepConfig の先頭にある codec_info だけを書き換える。
@@ -706,26 +726,57 @@ bool vendorInitCodecConfigHook(int index, uint8_t *config) {
   return true;
 }
 bool a2dpCodecEqualsHook(Info a, Info b) {
+  const bool left = llInfo(a), right = llInfo(b);
+  if (left != right) return false;
+  if (left) {
+    ++aptxLlEqualsHits;
+    return aptxLlCodecEquals(a, b);
+  }
   if (!adaptiveInfo(a) || !isAptxAdaptiveCodecInfo(b)) return delegate(originalA2dpCodecEquals, a, b);
   ++aptxAdEqualsHits;
   return aptxAdaptiveCodecEquals(a, b);
 }
 bool buildHeader(Info info, void *buffer, uint16_t frames) {
-  return adaptiveInfo(info) || delegate(originalHeader, info, buffer, frames);
+  return llInfo(info) || adaptiveInfo(info) || delegate(originalHeader, info, buffer, frames);
 }
 const void *getEncoder(Info info) {
+  if (llInfo(info)) {
+    static const auto kAptxClassicProbeInfo = buildAptxLlLegacyAptxInfo(0x12);
+    const auto stock = delegate(originalEncoder, kAptxClassicProbeInfo.data());
+    AptxEncoderSlots slots{};
+    if (!stock || !image.canRead(reinterpret_cast<Address>(stock), sizeof(slots))) return nullptr;
+    std::memcpy(slots.data(), stock, sizeof(slots));
+    for (size_t i = 0; i < slots.size(); ++i) {
+      if (i == 7 && !slots[i]) continue;
+      if (!image.isCode(slots[i])) return nullptr;
+    }
+    const auto encoder = aptxLlEncoder(slots.data(), adaptive.layout);
+    if (encoder) ++aptxLlEncoderHits;
+    return encoder;
+  }
   return adaptiveInfo(info) ? adaptiveEncoder() : delegate(originalEncoder, info);
 }
-bool adjust(uint8_t *info) { return adaptiveInfo(info) || delegate(originalAdjust, info); }
-int bigDataBit(Info info) { return adaptiveInfo(info) ? 2048 : delegate(originalBit, info); }
+bool adjust(uint8_t *info) { return llInfo(info) || adaptiveInfo(info) || delegate(originalAdjust, info); }
+int bigDataBit(Info info) {
+  if (llInfo(info)) return 16384;
+  return adaptiveInfo(info) ? 2048 : delegate(originalBit, info);
+}
 const char *codecName(Info info) {
+  if (llInfo(info)) return aptxLlName;
   return adaptiveInfo(info) ? adaptiveName : delegate(originalName, info);
 }
 int trackRate(Info info) {
+  if (llInfo(info)) return aptxLlSampleRate(info);
   return adaptiveInfo(info) ? adaptiveSampleRate(info) : delegate(originalRate, info);
 }
-int trackDepth(Info info) { return adaptiveInfo(info) ? adaptivePcmBits : delegate(originalDepth, info); }
-int trackChannels(Info info) { return adaptiveInfo(info) ? 2 : delegate(originalChannels, info); }
+int trackDepth(Info info) {
+  if (llInfo(info)) return aptxLlPcmBits;
+  return adaptiveInfo(info) ? adaptivePcmBits : delegate(originalDepth, info);
+}
+int trackChannels(Info info) {
+  if (llInfo(info)) return aptxLlChannelCount(info);
+  return adaptiveInfo(info) ? 2 : delegate(originalChannels, info);
+}
 
 bool a2dpCodecToHalConfigHook(Info config, uint8_t *hal) {
   if (adaptiveEnabled() && config && hal) {
@@ -755,6 +806,10 @@ bool hasAacSinkPath() {
 }
 
 bool supported(int index) noexcept {
+  if (index == aptxLlCodecIndex && llEnabled()) {
+    ++aptxLlHits;
+    return true;
+  }
   if (enabled()) {
     if (index == 5 && unlockAptxAdaptive && aptxAdReady) {
       ++aptxAdHits;
@@ -826,6 +881,7 @@ void *createCodec(int index, int priority) noexcept {
     ++priorityHits;
   }
   const bool useAdaptive = index == 5 && adaptiveEnabled();
+  const bool useLl = index == aptxLlCodecIndex && llEnabled();
   bool constructingAac = false;
   try {
     // インラインの拒否分岐を通過した場合も、無効な番号を純正の生成処理に渡さない。
@@ -835,18 +891,19 @@ void *createCodec(int index, int priority) noexcept {
       ++hdHits;
     }
     if (inlined && index == 5 && !useAdaptive) return nullptr;
-    if (useAdaptive) {
-      if (inlined) ++aptxAdHits;
+    if (useAdaptive || useLl) {
+      if (inlined) ++(useLl ? aptxLlHits : aptxAdHits);
 #ifdef __ANDROID__
       // 実行端末の API レベルで setCodecConfig の戻り値を切り替える。
       const bool setConfigReturnsStatus = android_get_device_api_level() >= 35;
 #else
       constexpr bool setConfigReturnsStatus = true;
 #endif
-      auto result = createAptxAdaptive(priority, reinterpret_cast<Alloc>(adaptive.aptxAlloc),
-                                adaptive.a2dpCodecConfigCtor, adaptive.aptxHdVtable,
-                                setConfigReturnsStatus, adaptive.layout);
-      if (!result) ++adCreateFail;
+      const auto create = useLl ? createAptxLl : createAptxAdaptive;
+      auto result = create(priority, reinterpret_cast<Alloc>(adaptive.aptxAlloc),
+                           adaptive.a2dpCodecConfigCtor, adaptive.aptxHdVtable,
+                           setConfigReturnsStatus, adaptive.layout);
+      if (!result) ++(useLl ? llCreateFail : adCreateFail);
       return result;
     }
     auto original = loadOriginal(originalCreate);
@@ -876,6 +933,7 @@ void *createCodec(int index, int priority) noexcept {
     return obj;
   } catch (...) {
     if (useAdaptive) ++adCreateFail;
+    if (useLl) ++llCreateFail;
     if (constructingAac) ++sinkAacCtorFail;
     // libbluetooth_jni.so 側の確保領域は別アロケータの ::operator delete で解放しない。
     // 例外時はヒープ破壊を避けるためリークを許容する。
@@ -912,7 +970,12 @@ void updateHal(void *info) noexcept {
 }
 
 struct Transaction {
-  void *installed[AptxAdaptiveTargets::hookCount]{};
+  static constexpr size_t capacity = AptxAdaptiveTargets::hookCount + 4;
+  void *installed[capacity]{};
+  struct SharedSlot {
+    void *slot{};
+    void (*clear)(void *){};
+  } shared[capacity]{};
   size_t count{}, reused{};
   const char *step{"none"};
   int rc{};
@@ -935,6 +998,22 @@ struct Transaction {
     return true;
   }
 
+  template<class F> bool ensure(const char *name, Address address, F hook, std::atomic<F> &original) {
+    if (original.load()) {
+      ++reused;
+      return true;
+    }
+    if (!address) {
+      step = name;
+      rc = -1;
+      return false;
+    }
+    if (!add(name, address, hook, original)) return false;
+    // この登録を解除したときだけ、後続の機能が古い退避先を再利用しないようにする。
+    shared[count - 1] = {&original, [](void *slot) { static_cast<std::atomic<F> *>(slot)->store(nullptr); }};
+    return true;
+  }
+
   template<class F> bool share(const char *name, Address address, Address core, F hook, std::atomic<F> &original) {
     // 既存の診断フックを再利用した場合は、失敗時の解除対象に含めない。
     if (!core || !original.load()) return add(name, address, hook, original);
@@ -952,7 +1031,8 @@ struct Transaction {
     while (count) {
       auto entry = installed[--count];
       try {
-        removeHook.load()(entry);
+        if (removeHook.load()(entry) == 0 && shared[count].clear)
+          shared[count].clear(shared[count].slot);
       } catch (...) {
       }
     }
@@ -977,6 +1057,26 @@ void installDiagnostic(const char *name, Address address, F hook, std::atomic<F>
   recordEvent("HOOK", "optional=%s rc=%d", name, tx.rc);
 }
 
+bool installVendorHooks(Transaction &tx, const AptxAdaptiveTargets &t, bool withAdaptive) {
+  return tx.ensure("vendorSourceCodecIndex", t.vendorSourceCodecIndex, vendorSourceCodecIndexHook, originalIndex) &&
+      tx.ensure("vendorIsSourceCodecValid", t.vendorIsSourceCodecValid, sourceValid, originalSourceValid) &&
+      tx.ensure("vendorIsPeerSinkCodecValid", t.vendorIsPeerSinkCodecValid, peerValid, originalPeerValid) &&
+      tx.ensure("vendorUsesRtpHeader", t.vendorUsesRtpHeader, usesRtp, originalRtp) &&
+      tx.ensure("vendorCodecEquals", t.vendorCodecEquals, vendorCodecTypeEquals, originalVendorCodecTypeEquals) &&
+      tx.ensure("vendorBuildCodecHeader", t.vendorBuildCodecHeader, buildHeader, originalHeader) &&
+      tx.ensure("vendorGetEncoderInterface", t.vendorGetEncoderInterface, getEncoder, originalEncoder) &&
+      tx.ensure("vendorAdjustCodec", t.vendorAdjustCodec, adjust, originalAdjust) &&
+      tx.ensure("vendorGetCodecBitForBigdata", t.vendorGetCodecBitForBigdata, bigDataBit, originalBit) &&
+      tx.ensure("codecName", t.codecName, codecName, originalName) &&
+      tx.ensure("getTrackSampleRate", t.getTrackSampleRate, trackRate, originalRate) &&
+      tx.ensure("getTrackBitsPerSample", t.getTrackBitsPerSample, trackDepth, originalDepth) &&
+      tx.ensure("getTrackChannelCount", t.getTrackChannelCount, trackChannels, originalChannels) &&
+      (!withAdaptive || (tx.add("a2dpCodecToHalConfig", t.a2dpCodecToHalConfig, a2dpCodecToHalConfigHook, originalHalConfig) &&
+          tx.add("btaAvVendorOffloadStart", t.btaAvVendorOffloadStart, btaAvVendorOffloadStartHook, originalOffload))) &&
+      tx.ensure("vendorInitCodecConfig", t.vendorInitCodecConfig, vendorInitCodecConfigHook, originalVendorInitCodecConfig) &&
+      tx.ensure("a2dpCodecEquals", t.a2dpCodecEquals, a2dpCodecEqualsHook, originalA2dpCodecEquals);
+}
+
 void installAdaptiveHooks(const AptxAdaptiveTargets &t) noexcept {
   if (!t.complete()) {
     adFailStep = "resolve";
@@ -986,23 +1086,7 @@ void installAdaptiveHooks(const AptxAdaptiveTargets &t) noexcept {
   }
   Transaction tx{};
   try {
-    if (tx.add("vendorSourceCodecIndex", t.vendorSourceCodecIndex, vendorSourceCodecIndexHook, originalIndex) &&
-        tx.add("vendorIsSourceCodecValid", t.vendorIsSourceCodecValid, sourceValid, originalSourceValid) &&
-        tx.add("vendorIsPeerSinkCodecValid", t.vendorIsPeerSinkCodecValid, peerValid, originalPeerValid) &&
-        tx.add("vendorUsesRtpHeader", t.vendorUsesRtpHeader, usesRtp, originalRtp) &&
-        tx.add("vendorCodecEquals", t.vendorCodecEquals, vendorCodecTypeEquals, originalVendorCodecTypeEquals) &&
-        tx.add("vendorBuildCodecHeader", t.vendorBuildCodecHeader, buildHeader, originalHeader) &&
-        tx.add("vendorGetEncoderInterface", t.vendorGetEncoderInterface, getEncoder, originalEncoder) &&
-        tx.add("vendorAdjustCodec", t.vendorAdjustCodec, adjust, originalAdjust) &&
-        tx.add("vendorGetCodecBitForBigdata", t.vendorGetCodecBitForBigdata, bigDataBit, originalBit) &&
-        tx.add("codecName", t.codecName, codecName, originalName) &&
-        tx.add("getTrackSampleRate", t.getTrackSampleRate, trackRate, originalRate) &&
-        tx.add("getTrackBitsPerSample", t.getTrackBitsPerSample, trackDepth, originalDepth) &&
-        tx.add("getTrackChannelCount", t.getTrackChannelCount, trackChannels, originalChannels) &&
-        tx.add("a2dpCodecToHalConfig", t.a2dpCodecToHalConfig, a2dpCodecToHalConfigHook, originalHalConfig) &&
-        tx.add("btaAvVendorOffloadStart", t.btaAvVendorOffloadStart, btaAvVendorOffloadStartHook, originalOffload) &&
-        tx.add("vendorInitCodecConfig", t.vendorInitCodecConfig, vendorInitCodecConfigHook, originalVendorInitCodecConfig) &&
-        tx.add("a2dpCodecEquals", t.a2dpCodecEquals, a2dpCodecEqualsHook, originalA2dpCodecEquals) &&
+    if (installVendorHooks(tx, t, true) &&
         tx.share("avdtMsgPrsCfg", t.avdtMsgPrsCfg, targets.avdtMsgPrsCfg, avdtMsgPrsCfgHook, originalAvdtPrs) &&
         tx.share("avdtMsgBldCfg", t.avdtMsgBldCfg, targets.avdtMsgBldCfg, avdtMsgBldCfgHook, originalAvdtBld) &&
         tx.count + tx.reused == AptxAdaptiveTargets::hookCount) {
@@ -1034,13 +1118,74 @@ void installAdaptiveHooks(const AptxAdaptiveTargets &t) noexcept {
   recordEvent("HOOK", "ad=%s rc=%d", tx.step, tx.rc);
 }
 
-// LDAC が先に有効になっても、フック前の探索結果を後から Adaptive で再利用する。
+using Protect = int (*)(void *, size_t, int);
+bool patchSourceLoop(const Image &im, const Targets &t, Protect protect = mprotect) noexcept {
+  if (sourceLoopPatched) return true;
+  sourceLoopPatchError = "invalid_target";
+  const auto pc = t.inlineSourceLoopPatch;
+  const auto pageSize = sysconf(_SC_PAGESIZE);
+  if (!t.hasSourceLoopPatch() || pageSize <= 0 || !im.isCode(pc)) return false;
+  auto page = reinterpret_cast<void *>(pc - pc % pageSize);
+  auto instruction = reinterpret_cast<uint32_t *>(pc);
+  const auto rx = PROT_READ | PROT_EXEC;
+  sourceLoopPatchError = "protect_write";
+  if (protect(page, pageSize, rx | PROT_WRITE) != 0) return false;
+  const auto swap = [&](uint32_t before, uint32_t after) {
+    if (!__atomic_compare_exchange_n(instruction, &before, after, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+      return false;
+    __builtin___clear_cache(reinterpret_cast<char *>(pc), reinterpret_cast<char *>(pc + 4));
+    return true;
+  };
+  sourceLoopPatchError = "changed";
+  if (swap(t.inlineSourceLoopOriginal, t.inlineSourceLoopReplacement)) {
+    if (protect(page, pageSize, rx) == 0) {
+      sourceLoopPatched = true;
+      sourceLoopPatchError = "none";
+      return true;
+    }
+    sourceLoopPatchError = "restore_rx";
+    swap(t.inlineSourceLoopReplacement, t.inlineSourceLoopOriginal);
+  }
+  if (protect(page, pageSize, rx) != 0) sourceLoopPatchError = "restore_rx";
+  return false;
+}
+
+void installAptxLlHooks(const AptxAdaptiveTargets &t) noexcept {
+  if (!targets.hasSourceLoopPatch() || !t.llComplete()) {
+    llFailStep = targets.hasSourceLoopPatch() ? "resolve" : "loop_patch";
+    llFailRc = -1;
+    recordEvent("HOOK", "ll=%s mask=%x conflicts=%x", llFailStep.load(), t.aptxAdFoundMask, t.aptxAdConflictMask);
+    return;
+  }
+  Transaction tx{};
+  try {
+    if (installVendorHooks(tx, t, false) && tx.count + tx.reused == 15) {
+      tx.step = "loop_patch";
+      tx.rc = -1;
+      if (enabled() && unlockAptxLl && patchSourceLoop(image, targets)) {
+        llFailStep = "none";
+        llFailRc = 0;
+        aptxLlReady = true;
+        recordEvent("HOOK", "ll=installed");
+        return;
+      }
+    }
+  } catch (...) {
+  }
+  tx.rollback();
+  llFailStep = tx.step;
+  llFailRc = tx.rc;
+  recordEvent("HOOK", "ll=%s rc=%d patch=%s", tx.step, tx.rc, sourceLoopPatchError.load());
+}
+
+// どの機能を先に有効にしても、フック前の探索結果を再利用する。
 void attemptPlaybackHooks() noexcept {
   if (!enabled()) return;
   const bool wantAdaptive = targets.create && unlockAptxAdaptive && !adaptiveExamined;
+  const bool wantLl = targets.create && unlockAptxLl && !aptxLlExamined;
   const bool wantLdac = offloadLdac && !ldacExamined;
   const bool wantStandard = !standardExamined && adaptiveDiagSnapshot().llRequested;
-  if (!wantAdaptive && !wantLdac && !wantStandard) return;
+  if (!wantAdaptive && !wantLl && !wantLdac && !wantStandard) return;
   if (!playbackScanned) {
     adaptive = resolveAptxAdaptive(image, targets, true);
     playbackScanned = true;
@@ -1048,6 +1193,10 @@ void attemptPlaybackHooks() noexcept {
   if (wantAdaptive) {
     adaptiveExamined = true;
     installAdaptiveHooks(adaptive);
+  }
+  if (wantLl) {
+    aptxLlExamined = true;
+    installAptxLlHooks(adaptive);
   }
   if (wantStandard) {
     standardExamined = true;
@@ -1065,7 +1214,6 @@ void attemptPlaybackHooks() noexcept {
 }
 
 // 二つの分岐を同じ保護範囲で処理し、途中で失敗した場合は両方とも元に戻す。
-using Protect = int (*)(void *, size_t, int);
 bool patchInlineGates(const Image &im, const Targets &t, Protect protect = mprotect) noexcept {
   inlinePatchError = "invalid_target";
   const auto hd = t.inlineAptxHdPatch, lc3 = t.inlineLc3Patch;
@@ -1238,6 +1386,13 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxAd
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxLl(
+    JNIEnv *, jclass, jboolean enable) {
+  unlockAptxLl = enable;
+  if (enable && !aptxLlExamined) requestInstall();
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureLowLatency(
     JNIEnv *, jclass, jboolean enable) {
   setAptxAdaptiveLowLatency(enable);
@@ -1268,6 +1423,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
   const auto adRejection = adLastRejection.load();
   refreshAdaptiveQhs();
   const auto diag = adaptiveDiagSnapshot();
+  const auto ll = aptxLlDiagSnapshot();
   const auto rejection = avdtLastRejection.load();
   const auto peer = rawHex(diag.peerRawBytes, diag.peerRawLen);
   const auto tx = rawHex(diag.txRawBytes, diag.txRawLen);
@@ -1313,6 +1469,10 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "aptx_ad_compat_level=%u;aptx_ad_r22_peer_cap=%d;"
       "aptx_ad_avdt_rej_hits=%llu;aptx_ad_last_rej_err=0x%x;aptx_ad_last_rej_param=0x%x;aptx_ad_avdt_rsp_hits=%llu;"
       "aptx_ad_peer_losc=%u;aptx_ad_peer_raw=%s;aptx_ad_tx_raw=%s;"
+      "aptx_ll_ready=%d;aptx_ll_hits=%llu;aptx_ll_init_hits=%llu;aptx_ll_equals_hits=%llu;aptx_ll_enc_hits=%llu;"
+      "ll_create_fail=%" PRIu64 ";ll_fail_step=%s;ll_fail_rc=%d;loop_patch=%d;rva_loop_patch=0x%llx;"
+      "aptx_ll_setpeer_ok=%llu;aptx_ll_setpeer_fail=%llu;aptx_ll_setcfg_ok=%llu;aptx_ll_setcfg_fail=%llu;"
+      "aptx_ll_rate=%d;aptx_ll_new_caps=%d;loop_patch_err=%s;"
       "rva_offload_rsp=0x%llx;rva_a2dp_started=0x%llx;rva_hal_start_req=0x%llx;"
       "rva_hal_upd_cfg=0x%llx;rva_hal_start_ses=0x%llx;"
       "rva_btm_vsc=0x%llx;qti_offload_start_hits=%" PRIu64 ";qti_offload_start_fail=%" PRIu64 ";"
@@ -1377,6 +1537,13 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       unsigned(diag.negotiatedMode), unsigned(diag.peerRawSigId), unsigned(diag.compatLevel), diag.peerR22Cap,
       static_cast<unsigned long long>(adRejHits.load()), unsigned(adRejection & 255), unsigned((adRejection >> 8) & 255),
       static_cast<unsigned long long>(adRspHits.load()), unsigned(diag.peerRawLosc), peer.data(), tx.data(),
+      aptxLlReady.load(), static_cast<unsigned long long>(aptxLlHits.load()),
+      static_cast<unsigned long long>(aptxLlInitHits.load()), static_cast<unsigned long long>(aptxLlEqualsHits.load()),
+      static_cast<unsigned long long>(aptxLlEncoderHits.load()), llCreateFail.load(), llFailStep.load(), llFailRc.load(),
+      sourceLoopPatched.load(), rva(scan.inlineSourceLoopPatch),
+      static_cast<unsigned long long>(ll.setPeerOk), static_cast<unsigned long long>(ll.setPeerFail),
+      static_cast<unsigned long long>(ll.setConfigOk), static_cast<unsigned long long>(ll.setConfigFail),
+      ll.negotiatedRateHz, ll.hasNewCaps, sourceLoopPatchError.load(),
       // 登録失敗を未到達と誤診しないよう、実際に観測できる入口だけを公開する。
       rva(originalOffloadRsp ? ad.btaAvOffloadRsp : 0), rva(originalA2dpStarted ? ad.btifA2dpOnStarted : 0),
       rva(originalStartRequest ? ad.a2dpTransportStartRequest : 0),

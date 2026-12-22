@@ -27,6 +27,7 @@ internal class SettingsCodecDialogHooks(
     val ids = java.util.concurrent.CopyOnWriteArraySet<String>()
     @Volatile private var retired = false
     @Volatile private var adaptiveTypeEnabled = false
+    @Volatile private var aptxLlTypeEnabled = false
     private val cache = DexFeatureCache(context, DexFeatureCache.SETTINGS) {
         if (!retired) context.reportSettings("startup_error")
     }
@@ -86,7 +87,8 @@ internal class SettingsCodecDialogHooks(
         if (Build.VERSION.SDK_INT >= 35) {
             val resolver = A2dpSymbols(loader)
             val installed = CodecApi35.installAdaptiveFactories(module, resolver, "codec.Settings", ids,
-                { id, error -> context.hookError(id, error) }) { !retired && adaptiveTypeEnabled }
+                { id, error -> context.hookError(id, error) },
+                aptxLlEnabled = { !retired && aptxLlTypeEnabled }) { !retired && adaptiveTypeEnabled }
             if (installed) resolver.codecTypeCallers().forEach { caller ->
                 runCatching { module.deoptimize(caller) }
                     .onFailure { context.hookError("deopt.Settings.Builder.setCodecType", it) }
@@ -112,25 +114,30 @@ internal class SettingsCodecDialogHooks(
         // 純正表示に戻った場合や取得失敗時に、直前の選択可否を流用しない。
         synchronized(flags) { flags.remove(pref) }
         adaptiveTypeEnabled = false
+        aptxLlTypeEnabled = false
         val settings = context.exchange("read") ?: return skip("updateState", "no_settings")
         if (!settings.getBoolean("masterEnabled")) return resumed("updateState")
         val adaptive = settings.getBoolean("unlockAptxAdaptive") && settings.getBoolean("adaptiveReady")
+        val aptxLl = settings.getBoolean("unlockAptxLl") && settings.getBoolean("aptxLlReady")
         adaptiveTypeEnabled = adaptive
+        aptxLlTypeEnabled = aptxLl
         val a2dp = symbols.a2dp.get(controller) as? BluetoothA2dp ?: return skip("updateState", "no_a2dp")
         val status = symbols.status.invoke(controller) as BluetoothCodecStatus?
-        val local = status?.codecsLocalCapabilities.orEmpty().mapNotNull { CodecCompat.option(it, adaptive) }
+        val local = status?.codecsLocalCapabilities.orEmpty().mapNotNull { CodecCompat.option(it, adaptive, aptxLl) }
         // 接続中の能力一覧から省かれた端末側のコーデックも末尾に補い、重複時は前者を優先する。
         val supported = runCatching { CodecCompat.supported(a2dp) }
             .onFailure { context.hookError("Settings.getSupportedCodecTypes", it) }.getOrDefault(emptyList())
         val selectable = status?.codecsSelectableCapabilities.orEmpty()
-            .mapNotNull { CodecCompat.option(it, adaptive)?.first }.toSet()
+            .mapNotNull { CodecCompat.option(it, adaptive, aptxLl)?.first }.toSet()
         val hd = status != null && symbols.hd.invoke(controller) == true
         val ui = symbols.uiContext(pref) ?: context
         val japanese = ui.resources.configuration.locales[0]?.language == "ja"
         val plan = SettingsCodecListPolicy.buildPlan(
-            localCodecs = local + supported,
+            localCodecs = local + supported.filterNot { (id, _) ->
+                !aptxLl && id == SettingsCodecListPolicy.CODEC_ID_APTX_LL
+            },
             selectableCodecIds = selectable,
-            activeCodec = status?.codecConfig?.let { CodecCompat.option(it, adaptive) },
+            activeCodec = status?.codecConfig?.let { CodecCompat.option(it, adaptive, aptxLl) },
             hdAudioEnabled = hd,
             deviceConnected = status != null,
             unsupportedSuffix = if (japanese) "（非対応）" else "(Unsupported)",

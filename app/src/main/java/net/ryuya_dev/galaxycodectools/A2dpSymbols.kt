@@ -74,6 +74,12 @@ internal class A2dpSymbols(private val loader: ClassLoader) {
     fun allowLowLatencyAudio() = optionalMethod(ADAPTER, "allowLowLatencyAudio",
         java.lang.Boolean.TYPE, java.lang.Boolean.TYPE, BluetoothDevice::class.java)
 
+    fun setReconfigA2dp(): Method? =
+        optionalMethod(A2dpTarget.EVENT.className, "setReconfigA2dp", Void.TYPE, Integer.TYPE)
+
+    fun setReconfigA2dpCallers(): List<Executable> =
+        load(A2dpTarget.EVENT.className)?.instanceMethods { it.name == "updateBtDevToAudio" }.orEmpty()
+
     fun updateLowLatencyAudioSupportCallers(): List<Executable> = listOfNotNull(optionalMethod(
         A2dpTarget.STATUS.className, "updateLowLatencyAudioSupport", Void.TYPE, BluetoothDevice::class.java))
 
@@ -166,7 +172,7 @@ internal class A2dpSymbols(private val loader: ClassLoader) {
         return when (target) {
             // 判定メソッドを宣言するサービスとは別のクラスから呼ばれる。
             A2dpTarget.SUPPORTED, A2dpTarget.NEXT, A2dpTarget.HQ ->
-                load(A2dpTarget.EVENT.className)?.instanceMethods { it.name == "updateBtDevToAudio" }.orEmpty()
+                setReconfigA2dpCallers()
             A2dpTarget.EVENT, A2dpTarget.AUTO_OFF -> {
                 val helper = host ?: load(target.className)
                 val callers = linkedSetOf<Executable>()

@@ -26,6 +26,14 @@ class ConfigProvider : ContentProvider() {
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         val uid = Binder.getCallingUid()
+        if (method == "report_system") {
+            if (uid != Process.myUid() && !(uid == Process.SYSTEM_UID && isSystemCaller())) {
+                throw SecurityException("UID $uid")
+            }
+            val state = extras?.getString("state") ?: return null
+            store.reportSystem(DiagnosticText.clean(state).take(96))
+            return Bundle.EMPTY
+        }
         if (method == "report_settings") {
             if (uid != Process.myUid() && !(uid == Process.SYSTEM_UID && callingPackage == "com.android.settings")) {
                 throw SecurityException("UID $uid")
@@ -39,6 +47,7 @@ class ConfigProvider : ContentProvider() {
                 uid == Process.myUid() -> "APP"
                 uid == Process.BLUETOOTH_UID && callingPackage == "com.android.bluetooth" -> "BT"
                 uid == Process.SYSTEM_UID && callingPackage == "com.android.settings" -> "SETTINGS"
+                uid == Process.SYSTEM_UID && isSystemCaller() -> "SYSTEM"
                 else -> throw SecurityException("UID $uid")
             }
             if (extras == null || extras.getString("source") != source) return null
@@ -79,22 +88,24 @@ class ConfigProvider : ContentProvider() {
                 if (uid == Process.SYSTEM_UID) {
                     val report = store.snapshot()
                     val status = report.status
+                    putBoolean("aptxLlReady", status["aptx_ll_ready"] == "1" &&
+                        status["state"] in setOf("installed", "partial"))
                     putBoolean("adaptiveReady", status["aptx_ad_ready"] == "1" &&
                         status["state"] in setOf("installed", "partial") &&
                         SnapdragonGuard.aptxAdaptiveCompanionActive())
                 }
             }
             "report" -> {
-                // 外部からの Bluetooth 報告では設定アプリの状態を変更させない。
+                // 外部からの Bluetooth 報告では他プロセスの状態を変更させない。
                 val report = Snapshot.from(extras ?: return null)
-                store.report(if (report.settingsState.isNotEmpty() && uid != Process.myUid()) {
-                    report.copy(settingsState = "")
-                } else report)
+                store.report(if (uid == Process.myUid()) report else report.copy(settingsState = "", systemState = ""))
                 Bundle.EMPTY
             }
             else -> null
         }
     }
+
+    private fun isSystemCaller() = callingPackage.let { it == null || it == "android" }
 
     @Synchronized private fun writeCache(key: String, entry: DexFeatureCache.Entry): Boolean {
         val ages = dexCache.all.mapValues { (_, value) ->

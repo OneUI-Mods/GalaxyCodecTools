@@ -732,6 +732,31 @@ void checkLdacFallback() {
   unlockAptxAdaptive = true;
 }
 
+// 各試行を独立したプロセスとして再現し、共有済みのフックは別の試験で検証する。
+void clearVendorHooks() {
+  originalIndex = originalBit = originalRate = originalDepth = originalChannels = nullptr;
+  originalSourceValid = originalPeerValid = nullptr;
+  originalRtp = nullptr;
+  originalVendorCodecTypeEquals = originalA2dpCodecEquals = nullptr;
+  originalHeader = nullptr;
+  originalEncoder = nullptr;
+  originalAdjust = nullptr;
+  originalName = nullptr;
+  originalVendorInitCodecConfig = nullptr;
+}
+
+AptxAdaptiveTargets playbackTargets() {
+  return {
+      .layout = {0x1b8, 0x38, 0x58, 0x60, 0x98, 0xd0, 0x108, 0x178, 0x18c, 0x1a0, 10, 4, 7, 8, 9, true},
+      .vendorSourceCodecIndex = 1, .vendorIsSourceCodecValid = 2, .vendorIsPeerSinkCodecValid = 3,
+      .vendorUsesRtpHeader = 4, .vendorCodecEquals = 5, .vendorBuildCodecHeader = 6,
+      .vendorGetEncoderInterface = 7, .vendorAdjustCodec = 8, .vendorGetCodecBitForBigdata = 9,
+      .codecName = 10, .getTrackSampleRate = 11, .getTrackBitsPerSample = 12,
+      .getTrackChannelCount = 13, .a2dpCodecToHalConfig = 14, .btaAvVendorOffloadStart = 15,
+      .vendorInitCodecConfig = 16, .a2dpCodecEquals = 17,
+      .avdtMsgPrsCfg = 18, .avdtMsgBldCfg = 19};
+}
+
 void checkAdaptiveHooks() {
   const auto info = buildAptxAdaptiveOta({0x10, 2});
   originalSupport = stockSupport;
@@ -784,15 +809,7 @@ void checkAdaptiveHooks() {
     assert(reinterpret_cast<Address>(entry) == Address(count--));
     return 0;
   };
-  AptxAdaptiveTargets t{
-      .layout = {0x1b8, 0x38, 0x58, 0x60, 0x98, 0xd0, 0x108, 0x178, 0x18c, 0x1a0, 10, 4, 7, 8, 9, true},
-      .vendorSourceCodecIndex = 1, .vendorIsSourceCodecValid = 2, .vendorIsPeerSinkCodecValid = 3,
-      .vendorUsesRtpHeader = 4, .vendorCodecEquals = 5, .vendorBuildCodecHeader = 6,
-      .vendorGetEncoderInterface = 7, .vendorAdjustCodec = 8, .vendorGetCodecBitForBigdata = 9,
-      .codecName = 10, .getTrackSampleRate = 11, .getTrackBitsPerSample = 12,
-      .getTrackChannelCount = 13, .a2dpCodecToHalConfig = 14, .btaAvVendorOffloadStart = 15,
-      .vendorInitCodecConfig = 16, .a2dpCodecEquals = 17,
-      .avdtMsgPrsCfg = 18, .avdtMsgBldCfg = 19};
+  auto t = playbackTargets();
   unlockAptxAdaptive = true;
   installAdaptiveHooks(t);
   assert(!count && !aptxAdReady);
@@ -819,6 +836,7 @@ void checkAdaptiveHooks() {
   for (auto conflict : {1, 18, 19, 21}) {
     count = 0;
     aptxAdReady = false;
+    clearVendorHooks();
     t.avdtSetconfigRej = conflict;
     t.avdtSetconfigRsp = conflict == 21 ? 21 : 0;
     installAdaptiveHooks(t);
@@ -830,6 +848,7 @@ void checkAdaptiveHooks() {
     count = optionalCalls = 0;
     failure = fail;
     aptxAdReady = false;
+    clearVendorHooks();
     originalAvdtRej = originalAvdtRsp = nullptr;
     installAdaptiveHooks(t);
     assert(count == 19 && aptxAdReady && optionalCalls == 2);
@@ -842,6 +861,7 @@ void checkAdaptiveHooks() {
   targets.avdtSetconfigRsp = 21;
   count = optionalCalls = 0;
   aptxAdReady = false;
+  clearVendorHooks();
   installAdaptiveHooks(t);
   assert(count == 17 && !optionalCalls && aptxAdReady);
   t.btaAvOffloadRsp = 22;
@@ -854,6 +874,7 @@ void checkAdaptiveHooks() {
     count = optionalCalls = 0;
     failure = fail;
     aptxAdReady = false;
+    clearVendorHooks();
     originalVsc = nullptr;
     originalOffloadRsp = nullptr;
     originalA2dpStarted = nullptr;
@@ -872,6 +893,7 @@ void checkAdaptiveHooks() {
   // LDAC 単独の有効化では開始フックだけを登録し、後から Adaptive が同じ入口を再利用する。
   count = optionalCalls = 0;
   unlockAptxAdaptive = aptxAdReady = false;
+  clearVendorHooks();
   originalStartSession = nullptr;
   adaptive = t;
   adaptive.halTransportOff = 0x20;
@@ -940,7 +962,7 @@ void checkAdaptiveHooks() {
   assert(status.find("aptx_ad_hits=1;aptx_ad_hal_hits=1;aptx_ad_offload_hits=2;") != status.npos);
   assert(status.find(";aptx_ad_lossless_hits=0;aptx_ad_rate=48000;") != status.npos);
   assert(status.find("rva_avdt_prs=0x11;rva_avdt_bld=0x12;rva_avdt_rej=0x13;rva_avdt_rsp=0x14;") != status.npos);
-  assert(status.find("aptx_ad_peer_losc=0;aptx_ad_peer_raw=;aptx_ad_tx_raw=;rva_offload_rsp=") != status.npos);
+  assert(status.find("aptx_ad_peer_losc=0;aptx_ad_peer_raw=;aptx_ad_tx_raw=;aptx_ll_ready=0;") != status.npos);
   assert(status.find("rva_btm_vsc=0x1a;") != status.npos);
   assert(status.ends_with("aptx_ad_hal_ch_mode=0;aptx_ad_hal_features=0xf000007"));
   checkPlaybackHooks();
@@ -959,6 +981,163 @@ void checkAdaptiveHooks() {
     ::operator delete(data);
   }
   assert(aptxAdHalHits == 3);
+}
+
+void checkAptxLlHooks() {
+  static std::array<bool, 20> hooked{};
+  static Address failAt{};
+  installHook = [](void *entry, void *, void **backup) {
+    auto address = reinterpret_cast<Address>(entry);
+    assert(address && address < hooked.size() && !hooked[address]);
+    if (address == failAt) return -7;
+    hooked[address] = true;
+    *backup = reinterpret_cast<void *>(stockSupport);
+    return 0;
+  };
+  removeHook = [](void *entry) {
+    auto address = reinterpret_cast<Address>(entry);
+    assert(hooked.at(address));
+    hooked[address] = false;
+    return 0;
+  };
+  auto count = [] { return std::count(hooked.begin(), hooked.end(), true); };
+  auto configure = [](bool enable) {
+    Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxLl(nullptr, nullptr, enable);
+  };
+  static unsigned protects{}, failProtect{};
+  auto protect = +[](void *, size_t, int mode) {
+    ++protects;
+    assert(mode == (PROT_READ | PROT_EXEC | (protects == 1 ? PROT_WRITE : 0)));
+    return protects == failProtect ? -1 : 0;
+  };
+  uint32_t code = 0x7100267f;
+  const auto pc = reinterpret_cast<Address>(&code);
+  image = {};
+  image.baseAddress = pc - 16;
+  image.executable[0] = {pc, pc + 4};
+  targets = {.create = 1, .inlineSourceLoopPatch = pc, .inlineSourceLoopOriginal = code,
+             .inlineSourceLoopReplacement = 0x71002e7f, .sinkSbcIndex = 11};
+  masterEnabled = ready = playbackScanned = examined = true;
+  aptxAdReady = adaptiveExamined = unlockAptxAdaptive = false;
+  offloadLdac = false;
+  standardExamined = true;
+  clearVendorHooks();
+  adaptive = playbackTargets();
+  adaptive.aptxAdFoundMask = AptxAdaptiveTargets::llRequired;
+  originalSupport = stockSupport;
+  originalCreate = stockCreate;
+  stockResult = nullptr;
+  configure(false);
+  assert(!llEnabled() && !sourceLoopPatched && !aptxLlExamined && !supported(10));
+  assert(!createCodec(10, 3501) && lastIndex == 10 && !count());
+  readStatus();
+  assert(status.find("aptx_ll_ready=0;") != status.npos && status.find(";loop_patch=0;") != status.npos);
+  targets.sinkSbcIndex = 10;
+  configure(true);
+  assert(!aptxLlReady && !count() && std::string_view(llFailStep.load()) == "loop_patch");
+  targets.sinkSbcIndex = 11;
+  installAptxLlHooks({});
+  assert(!aptxLlReady && !count() && std::string_view(llFailStep.load()) == "resolve");
+  for (failProtect = 1; failProtect <= 2; ++failProtect) {
+    protects = 0;
+    assert(!patchSourceLoop(image, targets, protect));
+    assert(!sourceLoopPatched && code == targets.inlineSourceLoopOriginal);
+  }
+  protects = failProtect = 0;
+  code ^= 1;
+  assert(!patchSourceLoop(image, targets, protect) && code == (targets.inlineSourceLoopOriginal ^ 1));
+  code ^= 1;
+  failAt = 17;
+  installAptxLlHooks(adaptive);
+  assert(!count() && !originalIndex && !originalVendorInitCodecConfig && llFailRc == -7);
+  failAt = 0;
+  image.executable[0] = {};
+  installAptxLlHooks(adaptive);
+  assert(!count() && !originalIndex && !aptxLlReady && !sourceLoopPatched);
+  image.executable[0] = {pc, pc + 4};
+  protects = 0;
+  assert(patchSourceLoop(image, targets, protect) && code == targets.inlineSourceLoopReplacement);
+  assert(patchSourceLoop(image, targets, protect) && protects == 2);
+  aptxLlExamined = false;
+  configure(true);
+  assert(llEnabled() && aptxLlExamined && count() == 15 && !hooked[14] && !hooked[15]);
+  assert(supported(10) && !supported(5));
+  // 先に LL を登録した場合、Adaptive の途中失敗で共通の入口を解除しない。
+  adaptive.aptxAdFoundMask = AptxAdaptiveTargets::required;
+  unlockAptxAdaptive = true;
+  failAt = 15;
+  installAdaptiveHooks(adaptive);
+  assert(!aptxAdReady && llEnabled() && count() == 15 && originalIndex && !hooked[14]);
+  failAt = 0;
+  installAdaptiveHooks(adaptive);
+  assert(aptxAdReady && llEnabled() && count() == 19);
+  AptxLlInfo caps{};
+  assert(vendorInitCodecConfigHook(10, caps.data()) && caps == aptxLlSourceCaps());
+  std::array<uint8_t, 1 + avdtCodecSize> tlv{7};
+  std::copy(caps.begin(), caps.end(), tlv.begin() + 1);
+  const auto identified = identifyCodec(tlv.data(), tlv.size(), true);
+  assert(identified.isCap && std::string_view(identified.name().data()) == "aptX-LL");
+  auto selected = buildAptxLlOta({0x10, 2, false, true});
+  const auto info = selected.data();
+  assert(sourceValid(info) && peerValid(info) && adjust(info) && buildHeader(info, nullptr, 0));
+  assert(!usesRtp(false, info) && usesRtp(true, info));
+  g_inOffloadStart = true;
+  assert(vendorSourceCodecIndexHook(info) == 10 && bigDataBit(info) == 16384);
+  g_inOffloadStart = false;
+  assert(std::string_view(codecName(info)) == "AptX-LL" && trackRate(info) == 48000);
+  assert(trackDepth(info) == 16 && trackChannels(info) == 2);
+  assert(vendorCodecTypeEquals(caps.data(), info) && a2dpCodecEqualsHook(info, info));
+  const auto ad = aptxAdaptiveSourceCaps().data();
+  assert(!vendorCodecTypeEquals(ad, info) && !vendorCodecTypeEquals(info, ad));
+  assert(!a2dpCodecEqualsHook(info, ad) && !a2dpCodecEqualsHook(ad, info));
+  static AptxEncoderSlots slots{};
+  slots.fill(pc);
+  slots[7] = 0;
+  originalEncoder = [](Info probe) -> const void * {
+    assert(!std::memcmp(probe, buildAptxLlLegacyAptxInfo(0x12).data(), 10));
+    return slots.data();
+  };
+  assert(!getEncoder(info));
+  image.readable[0] = {reinterpret_cast<Address>(slots.data()), reinterpret_cast<Address>(slots.data() + 8)};
+  slots[6] = pc + 4;
+  assert(!getEncoder(info));
+  slots[6] = pc;
+  assert(getEncoder(info));
+  uintptr_t methods[10]{};
+  adaptive.aptxHdVtable = reinterpret_cast<Address>(methods);
+  adaptive.aptxAlloc = reinterpret_cast<Address>(+[](size_t n) { return ::operator new(n); });
+  adaptive.a2dpCodecConfigCtor = reinterpret_cast<Address>(+[](void *, int index, uint64_t id,
+                                                               const std::string &name, int priority) {
+    assert(index == 10 && id == aptxLlCodecId && name == aptxLlName && priority == 3501);
+  });
+  auto object = createCodec(10, 3501);
+  assert(object);
+  ::operator delete(object);
+  readStatus();
+  assert(status.find("aptx_ll_ready=1;aptx_ll_hits=1;aptx_ll_init_hits=1;aptx_ll_equals_hits=1;aptx_ll_enc_hits=1;") != status.npos);
+  assert(status.find("ll_create_fail=0;ll_fail_step=none;ll_fail_rc=0;loop_patch=1;rva_loop_patch=0x10;") != status.npos);
+  assert(status.find("aptx_ll_new_caps=") < status.find("rva_offload_rsp="));
+  configure(false);
+  assert(!supported(10) && !createCodec(10, 3501) && supported(5) && !llInfo(info));
+  // Adaptive が先の場合や同時に有効にした場合も、登録回数は一つの入口につき一回。
+  for (bool together : {false, true}) {
+    clearVendorHooks();
+    hooked.fill(false);
+    aptxLlExamined = adaptiveExamined = aptxAdReady = aptxLlReady = false;
+    unlockAptxLl = together;
+    attemptPlaybackHooks();
+    assert(aptxAdReady && count() == 19);
+    if (!together) {
+      sourceLoopPatched = false;
+      image.executable[0] = {};
+      configure(true);
+      assert(!aptxLlReady && aptxAdReady && count() == 19 && originalIndex);
+      sourceLoopPatched = true;
+      aptxLlExamined = false;
+      configure(true);
+    }
+    assert(llEnabled() && count() == 19);
+  }
 }
 
 void checkQtiCommands() {
@@ -1341,4 +1520,5 @@ int main() {
   assert(nativeEvents.read() == after);
   checkCoreDiagnostics();
   checkQtiCommands();
+  checkAptxLlHooks();
 }

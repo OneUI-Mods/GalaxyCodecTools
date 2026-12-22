@@ -236,6 +236,24 @@ uint32_t jump(Address from, Address to) {
 Address directTarget(Address pc);
 Range functionRange(const Image &image, Address start, size_t limit);
 
+// Opus の優先度ログがある初期化関数だけを調べる。複数一致でも他の機能には影響させない。
+void findSourceLoopPatch(const Image &image, Address start, Targets &out) {
+  const auto fn = functionRange(image, start, 0x600);
+  Candidate candidate{};
+  for (auto pc = fn.start; fn.contains(pc, 12); pc += 4) {
+    const auto add = word(pc), reg = add & 31;
+    if ((add & 0xfffffc00) != 0x11000400 || reg == 31 || ((add >> 5) & 31) != reg) continue;
+    const auto cmp = word(pc + 4), limit = (cmp >> 10) & 0xfff;
+    if ((cmp & 0xffc003ff) != (0x7100001fu | (reg << 5)) || limit < 8 || limit > 10) continue;
+    if ((word(pc + 8) & 0xff00001e) == 0x54000000) candidate.record(pc + 4);
+  }
+  if (const auto address = candidate.unique()) {
+    out.inlineSourceLoopPatch = address;
+    out.inlineSourceLoopOriginal = word(address);
+    out.inlineSourceLoopReplacement = (out.inlineSourceLoopOriginal & ~(0xfffu << 10)) | (11u << 10);
+  }
+}
+
 void findInline(const Image &image, Address start, Address ref, Targets &out) {
   const auto fn = functionRange(image, start, 0x800);
   if (!fn.contains(ref, 4)) return;
@@ -658,6 +676,8 @@ Targets resolve(const Image &image) {
       findAacSinkCtor(image, result.create, result);
     findHal(image, update.unique(), result);
   }
+  if (opus.unique() && opusStart && result.sinkSbcIndex > 10)
+    findSourceLoopPatch(image, opusStart, result);
   const auto sink = sinkSupported.unique();
   if (sink && sink != result.supported && sink != result.create && sink != result.update &&
       sink != result.getInterface && sink != result.halInfo)
@@ -704,6 +724,8 @@ enum AdaptiveBit : size_t {
   OffloadFailure, StartBusy, TransportUpdate, UnsupportedCodec
 };
 static_assert(UnsupportedCodec < 64);
+static_assert(AptxAdaptiveTargets::llRequired == (AptxAdaptiveTargets::required &
+    ~((1u << HalConfig) | (1u << Offload) | (1u << AvdtPrs) | (1u << AvdtBld))));
 static_assert(Factory == 17 && Count == AptxAdaptiveTargets::hookCount + 1);
 constexpr std::array<Address AptxAdaptiveTargets::*, Count> fields{
     &AptxAdaptiveTargets::vendorSourceCodecIndex, &AptxAdaptiveTargets::vendorIsSourceCodecValid,
@@ -1290,7 +1312,7 @@ AptxAdaptiveTargets resolveAptxAdaptive(const Image &image, const Targets &core,
     if (segment.start) scan.scan(segment);
   // 個別の HAL 変換しかない旧版でも、独立して照合できるセッション開始は探索する。
   const bool sessionOnly = core.inlineGates() && !scan.matches[HalConfig].value;
-  if (sessionOnly && !scan.matches[StartSession].unique()) return out;
+  if (sessionOnly && !core.hasSourceLoopPatch() && !scan.matches[StartSession].unique()) return out;
   const auto factory = out;
   scan.finish();
   // コア登録後はフックされた先頭命令から関数境界を再検出できない。
@@ -1346,7 +1368,7 @@ AptxAdaptiveTargets resolveAptxAdaptive(const Image &image, const Targets &core,
   out.halClientUpdateAudioConfig = playback(UpdateConfig);
   out.halClientStartSession = playback(StartSession);
   resolveHalOffsets(image, out);
-  if (sessionOnly) {
+  if (sessionOnly && !out.llComplete()) {
     // 従来どおり Adaptive の部分一致は公開しない。
     auto session = factory;
     session.halClientStartSession = out.halClientStartSession;

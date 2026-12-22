@@ -6,6 +6,35 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConfigStoreTest {
+    @Test fun bluetoothSnapshotsKeepSystemReportsAcrossProcessRestarts() {
+        val previous = Snapshot(pid = 100, systemState = "installed;cfg=4;unmute=3")
+        val bluetooth = Snapshot(pid = 101, nativeStatus = "state=installed")
+        assertEquals("", bluetooth.systemState)
+        assertEquals(previous.systemState, bluetooth.forStorage(previous).systemState)
+        val blocked = previous.copy(systemState = "crash_guard")
+        assertEquals("crash_guard", bluetooth.forStorage(blocked).systemState)
+        assertEquals("crash_guard", blocked.forStorage(previous).systemState)
+        assertTrue(blocked.needsWrite(previous))
+        assertEquals(96, bluetooth.copy(systemState = "x".repeat(100)).forStorage(previous).systemState.length)
+    }
+
+    @Test fun aptxLlDefaultsToOffAndRetainsItsOwnPriority() {
+        val values = mutableMapOf<String, Any>()
+        fun read() = readCodecSettings(
+            { key, default -> values[key] as? Boolean ?: default }, null,
+            { key, default -> values[key] as? Int ?: default },
+        )
+        assertFalse(read().unlockAptxLl)
+        assertEquals(3501, read().custom[10])
+        read().copy(unlockAptxLl = true, custom = read().custom + (10 to 6789))
+            .writeSettings(values::set, values::set, values::set)
+        assertEquals(true, values["unlockAptxLl"])
+        assertTrue(read().unlockAptxLl)
+        assertEquals(6789, read().custom[10])
+        assertFalse(read().unlockAptxAdaptive)
+        assertFalse(read().lowLatencyMode)
+    }
+
     @Test fun lowLatencySurvivesStorageAndBundleRoundTrip() {
         val values = mutableMapOf<String, Any>()
         fun read() = readCodecSettings(
@@ -16,6 +45,10 @@ class ConfigStoreTest {
 
         assertFalse(read().lowLatencyMode)
         assertFalse(read().ultraLowLatencyMode)
+        assertTrue(read().fastSampleRateSwitch)
+        save(read().copy(fastSampleRateSwitch = false))
+        assertEquals(false, values["fastSampleRateSwitch"])
+        assertFalse(read().fastSampleRateSwitch)
         val enabled = read().copy(lowLatencyMode = true, ultraLowLatencyMode = true, preset = PriorityPreset.LOW_LATENCY)
         assertFalse(enabled.copy(lowLatencyMode = false).ultraLowLatencyEnabled)
         save(enabled)
@@ -29,7 +62,9 @@ class ConfigStoreTest {
         assertTrue(read().lowLatencyMode)
         assertFalse(read().lowLatencyEnabled)
         assertFalse(read().ultraLowLatencyEnabled)
-        save(read().copy(lowLatencyMode = false))
+        assertFalse(read().fastSampleRateSwitch)
+        save(read().copy(lowLatencyMode = false, fastSampleRateSwitch = true))
+        assertTrue(read().fastSampleRateSwitch)
         assertFalse(read().lowLatencyMode)
     }
 }

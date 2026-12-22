@@ -9,8 +9,11 @@ import androidx.annotation.RequiresApi
 
 @Suppress("DEPRECATION")
 internal object CodecCompat {
-    fun option(config: BluetoothCodecConfig, adaptive: Boolean): Pair<Long, String>? {
-        if (adaptive && index(config) == 5) return SettingsCodecListPolicy.legacyOption(5)
+    fun option(config: BluetoothCodecConfig, adaptive: Boolean, aptxLl: Boolean = false): Pair<Long, String>? {
+        val index = index(config)
+        if (aptxLl && index == 10) return SettingsCodecListPolicy.legacyOption(10)
+        if (!aptxLl && (config.codecType == 10 || index == 10)) return null
+        if (adaptive && index == 5) return SettingsCodecListPolicy.legacyOption(5)
         if (Build.VERSION.SDK_INT >= 35) CodecApi35.option(config)?.let { return it }
         if (config.codecType == 5) return null
         // 設定アプリではネイティブ探索結果を参照できない。旧世代の番号 7 は SSC。
@@ -26,7 +29,9 @@ internal object CodecCompat {
         builder: BluetoothCodecConfig.Builder, index: Int, source: BluetoothCodecConfig?,
         lhdcv5Supported: Boolean,
     ) {
-        if (Build.VERSION.SDK_INT >= 35 && source != null &&
+        if (Build.VERSION.SDK_INT >= 35 && index == 10) {
+            CodecApi35.setAptxLlType(builder)
+        } else if (Build.VERSION.SDK_INT >= 35 && source != null &&
             CodecApi35.matchesSource(source, index, lhdcv5Supported)) {
             CodecApi35.copyExtended(builder, source)
         } else if (Build.VERSION.SDK_INT >= 35 && index == 5) {
@@ -45,40 +50,49 @@ internal object CodecCompat {
 @RequiresApi(35)
 internal object CodecApi35 {
     private const val LHDC_ID = 327307049727L
-    private val adaptiveType by lazy { createAdaptiveType() }
+    private val adaptiveType by lazy { createType(5, SettingsCodecListPolicy.CODEC_ID_APTX_ADAPTIVE, "AptX-Adaptive") }
+    private val aptxLlType by lazy { createType(10, SettingsCodecListPolicy.CODEC_ID_APTX_LL, "AptX-LL") }
+
+    fun aptxLlCodecType(): BluetoothCodecType? = aptxLlType
 
     fun adaptiveCodecType(): BluetoothCodecType? = adaptiveType
 
     // 設定プロセスでも共用するため、呼び出し時はキャッシュ済みのフラグだけを参照する。
     fun installAdaptiveFactories(
         module: HookEntry, resolver: A2dpSymbols, prefix: String, ids: MutableSet<String>,
-        onError: (String, Throwable) -> Unit, enabled: () -> Boolean,
+        onError: (String, Throwable) -> Unit, aptxLlEnabled: () -> Boolean = { false }, enabled: () -> Boolean,
     ): Boolean {
         var installed = false
-        fun register(method: java.lang.reflect.Method?, expected: Any) {
+        fun register(method: java.lang.reflect.Method?, adaptiveKey: Any, llKey: Any) {
             if (method == null) return
             val id = "$prefix.BluetoothCodecType.${method.name}"
             runCatching {
                 module.hook(method).setId(id).intercept { chain ->
                     val original = chain.proceed()
-                    if (original != null || chain.args[0] != expected || !enabled()) original
-                    else runCatching { adaptiveCodecType() }.getOrNull()
+                    val key = chain.args[0]
+                    when {
+                        original != null -> original
+                        key == llKey && aptxLlEnabled() -> aptxLlCodecType()
+                        key == adaptiveKey && enabled() -> adaptiveCodecType()
+                        else -> null
+                    }
                 }
                 ids.add(id)
                 installed = true
             }.onFailure { onError(id, it) }
         }
-        register(resolver.codecTypeCreateFromType(), 5)
-        register(resolver.codecTypeCreateFromId(), SettingsCodecListPolicy.CODEC_ID_APTX_ADAPTIVE)
+        register(resolver.codecTypeCreateFromType(), 5, 10)
+        register(resolver.codecTypeCreateFromId(), SettingsCodecListPolicy.CODEC_ID_APTX_ADAPTIVE,
+            SettingsCodecListPolicy.CODEC_ID_APTX_LL)
         return installed
     }
 
-    // Android 15 以降では setCodecType(5) から aptX Adaptive の拡張型を復元できない。
+    // Android 15 以降では番号 5 と 10 だけから追加コーデックの拡張型を復元できない。
     // 優先度・オフロード設定でコピー元がない場合は、実機の公開コンストラクタで生成する。
-    private fun createAdaptiveType(): BluetoothCodecType? = runCatching {
+    private fun createType(index: Int, id: Long, name: String): BluetoothCodecType? = runCatching {
         BluetoothCodecType::class.java.getConstructor(
             Int::class.javaPrimitiveType, Long::class.javaPrimitiveType, String::class.java,
-        ).newInstance(5, SettingsCodecListPolicy.CODEC_ID_APTX_ADAPTIVE, "AptX-Adaptive")
+        ).newInstance(index, id, name)
     }.getOrNull()
 
     @Suppress("DEPRECATION")
@@ -87,11 +101,19 @@ internal object CodecApi35 {
         if (type != null) builder.setExtendedCodecType(type) else builder.setCodecType(BluetoothCodecConfig.SOURCE_CODEC_TYPE_LC3)
     }
 
+    @Suppress("DEPRECATION")
+    @SuppressLint("WrongConstant")
+    fun setAptxLlType(builder: BluetoothCodecConfig.Builder) {
+        val type = aptxLlType
+        if (type != null) builder.setExtendedCodecType(type) else builder.setCodecType(10)
+    }
+
     fun extendedIndex(config: BluetoothCodecConfig, lhdcv5Supported: Boolean) =
         config.extendedCodecType?.let { type ->
             when (type.codecId) {
                 LHDC_ID -> if (lhdcv5Supported) 7 else null
                 SettingsCodecListPolicy.CODEC_ID_APTX_ADAPTIVE -> 5
+                SettingsCodecListPolicy.CODEC_ID_APTX_LL -> 10
                 else -> samsungIndex(type, lhdcv5Supported)
             }
         }

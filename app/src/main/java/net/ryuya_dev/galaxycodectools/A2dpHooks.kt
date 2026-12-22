@@ -71,7 +71,7 @@ internal data class CodecDiagnostic(
 
 internal fun nativeStateSignature(status: String): String = buildString {
     append(status.substringBefore(';'))
-    for (key in listOf(";aptx_ad_ready=", ";ad_fail_step=")) {
+    for (key in listOf(";aptx_ad_ready=", ";ad_fail_step=", ";aptx_ll_ready=", ";ll_fail_step=")) {
         append(key).append(status.substringAfter(key, "").substringBefore(';'))
     }
 }
@@ -257,6 +257,7 @@ internal class A2dpHooks(
     @Volatile private var retired = false
     @Volatile private var serviceRef = WeakReference<Any>(null)
     private val latencyOverrideLogged = AtomicBoolean()
+    private val fastReconfigLogged = AtomicBoolean()
     private val resolver = A2dpSymbols(loader)
     private val lhdcAttempts = LhdcLatencyAttempts<BluetoothDevice>()
     private val preferenceMethod = resolver.codecPreference()
@@ -476,13 +477,15 @@ internal class A2dpHooks(
             lhdcv5Supported = hasLhdcv5,
             unlockLhdcv5 = next.unlockLhdcv5 && hasLhdcv5,
             unlockAptxAdaptive = next.unlockAptxAdaptive && status.contains("aptx_ad_ready=1"),
+            unlockAptxLl = next.unlockAptxLl && status.contains("aptx_ll_ready=1"),
             unlockOpus = next.unlockOpus && status.contains("create_codec=1"),
             offloadAptxHd = next.offloadAptxHd && status.contains("update_hal=1"),
         )
         applySettings(effectiveSettings)
         if (!settings.masterEnabled || !settings.unlockAptxAdaptive) cancelRetry()
         pendingActivate.get()?.let {
-            if (!settings.masterEnabled || (it.type == 5 && !settings.unlockAptxAdaptive)) cancelActivation(it)
+            if (!settings.masterEnabled || (it.type == 5 && !settings.unlockAptxAdaptive) ||
+                (it.type == 10 && !settings.unlockAptxLl)) cancelActivation(it)
         }
         val ready = if (status.contains("aptx_ad_ready=1")) 1 else 0
         fun flag(request: Boolean, active: Boolean) = if (request == active) "$active" else "$active(requested=$request)"
@@ -491,6 +494,7 @@ internal class A2dpHooks(
                 "lowLatency=${flag(requested.lowLatencyMode, lowLatencyEnabled)} " +
                 "ull=${flag(requested.ultraLowLatencyMode, ultraLowLatencyEnabled)} " +
                 "ad=${flag(requested.unlockAptxAdaptive, masterEnabled && unlockAptxAdaptive)}(companion=$companion,ready=$ready) " +
+                "ll=${flag(requested.unlockAptxLl, masterEnabled && unlockAptxLl)} " +
                 "hd=${flag(requested.unlockAptxHd, masterEnabled && unlockAptxHd)}" +
                 "(offload=${flag(requested.offloadAptxHd, masterEnabled && unlockAptxHd && offloadAptxHd)}) " +
                 "lhdc=${flag(requested.unlockLhdcv5, masterEnabled && unlockLhdcv5)} " +
@@ -615,7 +619,10 @@ internal class A2dpHooks(
     private fun installPreferenceChecks(resolver: A2dpSymbols) {
         if (Build.VERSION.SDK_INT >= 35) {
             val installed = CodecApi35.installAdaptiveFactories(module, resolver, "codec", ids,
-                { id, error -> context.hookError(id, error) }) {
+                { id, error -> context.hookError(id, error) }, aptxLlEnabled = {
+                    val s = settings
+                    !retired && s.masterEnabled && s.unlockAptxLl
+                }) {
                 val s = settings
                 !retired && s.masterEnabled && s.unlockAptxAdaptive
             }
@@ -660,6 +667,19 @@ internal class A2dpHooks(
             resolver.lookup(target)?.let { target to it }
         }.toMap()
         attach(resolver, direct)
+        resolver.setReconfigA2dp()?.let { method ->
+            val installed = registerAround("codec.A2dpServiceHelper.setReconfigA2dp", method) { chain ->
+                val delay = chain.args[0] as? Int ?: return@registerAround chain.proceed()
+                val current = settings
+                val next = FastSwitchPolicy.shortenReconfigDelay(
+                    !retired && current.masterEnabled && current.fastSampleRateSwitch, delay)
+                if (next == delay) return@registerAround chain.proceed()
+                if (fastReconfigLogged.compareAndSet(false, true))
+                    context.diagnostic("fast_reconfig_a2dp", "from=$delay to=$next")
+                chain.proceed(arrayOf(next))
+            }
+            if (installed) deoptimizeCallers("deopt.A2dpServiceHelper.setReconfigA2dp", resolver.setReconfigA2dpCallers())
+        }
         allowLatency?.let { method ->
             val installed = registerAround("codec.AdapterService.allowLowLatencyAudio", method) { chain ->
                 if (retired || !settings.lowLatencyEnabled || chain.args[0] != false) return@registerAround chain.proceed()
@@ -802,7 +822,8 @@ internal class A2dpHooks(
             val codecId = chain.args[0] as Int
             val activeIndex = if (s.lhdcv5Supported && codecId == CodecPolicy.CODEC_UNKNOWN) null
                 else activeCodecIndex(chain.thisObject!!)
-            if (!s.unlockAptxAdaptive && (activeIndex == 5 || codecId == CodecPolicy.CODEC_APTX_ADAPTIVE))
+            if (activeIndex != 10 && !s.unlockAptxAdaptive &&
+                (activeIndex == 5 || codecId == CodecPolicy.CODEC_APTX_ADAPTIVE))
                 return@hook result
             CodecPolicy.isOffloadSupportedCodec(s, codecId, result as Boolean, activeIndex)
         }
@@ -826,6 +847,7 @@ internal class A2dpHooks(
 
     private fun fallbackName(type: Int) = when (type) {
         5 -> if (settings.unlockAptxAdaptive) "aptX Adaptive" else "LC3"
+        10 -> "aptX LL"
         settings.sscIndex -> "SSC"
         settings.sscIndex + 1 -> "SSC UHQ"
         else -> SettingsCodecListPolicy.legacyOption(type)?.second ?: "unknown"
@@ -842,6 +864,15 @@ internal class A2dpHooks(
     private fun activeDevice(service: Any?) = runCatching {
         val getter = bindings[A2dpTarget.ACTIVE]?.method ?: requireNotNull(service).javaClass.getMethod("getActiveDevice")
         getter.invoke(service) as BluetoothDevice?
+    }
+
+    // フックのチェーンやイベント本体を保持せず、診断の問い合わせと報告だけを直列に実行する。
+    private fun reportAsync(action: () -> Unit) {
+        runCatching {
+            diagnosticWorker.execute {
+                if (!retired) runCatching(action).onFailure { context.hookError("codec_report", it) }
+            }
+        }.onFailure { hookWarning("codec_report", it) }
     }
 
     private fun updateProfiles(
@@ -1023,8 +1054,10 @@ internal class A2dpHooks(
         val detail = describe(effectiveConfig).preference(
             config.codecSpecific1, config.codecSpecific2, config.codecSpecific3, config.codecSpecific4)
         if (lastPreference.getAndSet(detail) != detail) context.diagnostic("codec_preference", detail)
-        if (updateProfiles(service, service.profileField("mA2dpServiceHelper"), device, active, counters?.second))
-            publish(status = native)
+        reportAsync {
+            if (updateProfiles(service, service.profileField("mA2dpServiceHelper"), device, active, counters?.second))
+                publish(status = native)
+        }
         if (!activate || retired || pendingActivate.get() !== request) {
             lastActivation.set(null)
             return replacement
@@ -1086,7 +1119,8 @@ internal class A2dpHooks(
                 val original = value.getInt(event)
                 val config = (status.get(event) as? BluetoothCodecStatus)?.codecConfig
                 val type = config?.let(::index)
-                if (type != null && (type != 5 || settings.unlockAptxAdaptive)) {
+                if (type != null && (type != 5 || settings.unlockAptxAdaptive) &&
+                    (type != 10 || settings.unlockAptxLl)) {
                     val normalized = CodecPolicy.normalizeBigDataCodecId(type, original, settings.lhdcv5Supported)
                     if (original != normalized) value.setInt(event, normalized)
                 }
@@ -1102,10 +1136,12 @@ internal class A2dpHooks(
                 val device = event.profileField("device") as? BluetoothDevice ?: active.getOrNull()
                 val current = codecStatus.codecConfig?.let(::describe)
                 if (settings.unlockAptxAdaptive) retryIfRejected(device, current?.index, counters)
-                val profilesChanged = updateProfiles(service, helper, device, active, counters?.second)
                 val change = codecStatusChanges.changed(current,
                     codecStatus.codecsSelectableCapabilities.orEmpty().map(::describe), raw, value.getInt(event), native)
-                if (change != null || profilesChanged) publish(change, native)
+                reportAsync {
+                    val profilesChanged = updateProfiles(service, helper, device, active, counters?.second)
+                    if (change != null || profilesChanged) publish(change, native)
+                }
                 if (service != null && device != null) codecStatus.codecConfig?.let {
                     applyLhdcLatency(service, device, it, false)
                 }
@@ -1168,17 +1204,18 @@ internal class A2dpHooks(
         for ((slot, source) in original.withIndex()) {
             if (source == null) continue
             val type = index(source)
-            if (!s.lhdcv5Supported && type >= 7) continue
-            if (type !in fields && !(type == 5 && s.unlockAptxAdaptive)) continue
+            if (!s.lhdcv5Supported && type in 7..9) continue
+            if (type !in fields && !CodecPolicy.unlock(s, type)) continue
             val priority = CodecPolicy.priority(s, type, source.codecPriority)
             if (source.codecPriority != priority || type == 4) {
                 result[slot] = runCatching { build(type, priority, source) }
                     .onFailure { context.hookError("priority $type", it) }.getOrDefault(source)
             }
         }
-        if (s.unlockAptxAdaptive && result.none { it != null && index(it) == 5 }) {
-            val added = runCatching { build(5, CodecPolicy.priority(s, 5, -1)) }
-                .onFailure { context.hookError("priority 5", it) }.getOrNull()
+        for (type in intArrayOf(5, 10)) {
+            if (!CodecPolicy.unlock(s, type) || result.any { it != null && index(it) == type }) continue
+            val added = runCatching { build(type, CodecPolicy.priority(s, type, -1)) }
+                .onFailure { context.hookError("priority $type", it) }.getOrNull()
             if (added != null) {
                 val slot = result.indexOf(null)
                 if (slot < 0) result = result + added else result[slot] = added
@@ -1187,7 +1224,7 @@ internal class A2dpHooks(
         // 未知の番号と SSC UHQ はフィールドもオブジェクトも純正のまま保持する。
         for (config in result.filterNotNull()) {
             val type = index(config)
-            if (!s.lhdcv5Supported && type >= 7) continue
+            if (!s.lhdcv5Supported && type in 7..9) continue
             if (type in fields) runCatching { field(host, type)?.setInt(host, config.codecPriority) }
                 .onFailure { context.hookError("priority $type", it) }
         }

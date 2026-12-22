@@ -37,6 +37,7 @@ internal data class Snapshot(
     val settingsState: String = "",
     val nativeEvents: String = "",
     val profileDiag: String = "",
+    val systemState: String = "",
 ) {
     fun needsWrite(previous: Snapshot) = previous.updatedAt == 0L || copy(updatedAt = previous.updatedAt) != previous
 
@@ -46,6 +47,7 @@ internal data class Snapshot(
         val unchanged = pid == previous.pid && events != nativeEvents &&
             (events.isEmpty() || previous.nativeEvents.endsWith(events))
         return copy(nativeStatus = nativeStatus.persistentStatus(),
+            systemState = DiagnosticText.clean(systemState).take(96).ifEmpty { previous.systemState },
             nativeEvents = if (unchanged) previous.nativeEvents else events)
     }
 
@@ -64,6 +66,7 @@ internal data class Snapshot(
         putString("hooks", DiagnosticText.clean(hooks))
         putString("missingHooks", DiagnosticText.clean(missingHooks))
         putString("settingsState", DiagnosticText.clean(settingsState))
+        putString("systemState", DiagnosticText.clean(systemState).take(96))
         putLong("sinkOpusBaseline", sinkOpusBaseline)
         putLong("sinkAacBaseline", sinkAacBaseline)
         sinkMode?.let { putBoolean("sinkMode", it) }
@@ -81,6 +84,7 @@ internal data class Snapshot(
                 data.getInt("pid"), data.getLong("updatedAt"), field("properties"), field("hooks"),
                 data.sinkMode(), data.getLong("sinkOpusBaseline", -1L), data.getLong("sinkAacBaseline", -1L),
                 field("missingHooks"), field("settingsState").take(64), field("nativeEvents"), field("profileDiag", 2048),
+                field("systemState", 96),
             )
         }
     }
@@ -97,6 +101,8 @@ internal fun readCodecSettings(
     ultraLowLatencyMode = getBoolean("ultraLowLatencyMode", false),
     lowLatencyMode = getBoolean("lowLatencyMode", false),
     masterEnabled = getBoolean("masterEnabled", true),
+    fastSampleRateSwitch = getBoolean("fastSampleRateSwitch", true),
+    unlockAptxLl = getBoolean("unlockAptxLl", false),
     unlockAptxAdaptive = getBoolean("unlockAptxAdaptive", false),
     unlockAptxHd = getBoolean("unlockAptxHd", true),
     unlockLhdcv5 = getBoolean("unlockLhdcv5", true),
@@ -120,7 +126,9 @@ internal fun CodecSettings.writeSettings(
     putBoolean("ultraLowLatencyMode", ultraLowLatencyMode)
     putBoolean("lowLatencyMode", lowLatencyMode)
     putBoolean("masterEnabled", masterEnabled)
+    putBoolean("fastSampleRateSwitch", fastSampleRateSwitch)
     putBoolean("unlockAptxHd", unlockAptxHd)
+    putBoolean("unlockAptxLl", unlockAptxLl)
     putBoolean("unlockAptxAdaptive", unlockAptxAdaptive)
     putBoolean("unlockLhdcv5", unlockLhdcv5)
     putBoolean("unlockOpus", unlockOpus)
@@ -158,6 +166,9 @@ internal class ConfigStore(context: Context) {
         if (reports.getString("settingsState", "") == "crash_guard") {
             reports.edit().remove("settingsState").apply()
         }
+        if (reports.getString("systemState", "") == "crash_guard") {
+            reports.edit().remove("systemState").apply()
+        }
     }
 
     // プロバイダーと画面は同一プロセス。直近の再生診断はメモリからだけ画面と手動出力に渡す。
@@ -176,6 +187,10 @@ internal class ConfigStore(context: Context) {
 
     fun reportSettings(state: String) = synchronized(reports) {
         if (reports.getString("settingsState", "") != state) reports.edit().putString("settingsState", state).apply()
+    }
+
+    fun reportSystem(state: String) = synchronized(reports) {
+        if (reports.getString("systemState", "") != state) reports.edit().putString("systemState", state).apply()
     }
 
     fun report(report: Snapshot) = synchronized(reports) {
@@ -211,6 +226,7 @@ internal class ConfigStore(context: Context) {
             .putString("missingHooks", s.missingHooks)
             .apply {
                 if (s.settingsState.isNotEmpty()) putString("settingsState", s.settingsState)
+                if (s.systemState.isNotEmpty()) putString("systemState", s.systemState)
                 if (s.sinkMode == null) remove("sinkMode") else putBoolean("sinkMode", s.sinkMode)
             }
             .putLong("sinkOpusBaseline", s.sinkOpusBaseline)

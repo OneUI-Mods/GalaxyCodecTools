@@ -14,6 +14,7 @@ object NativeBindings {
         offloadLdac: Boolean,
     )
 
+    @JvmStatic external fun configureAptxLl(enableAptxLl: Boolean)
     @JvmStatic external fun configureAptxAdaptive(enableAptxAdaptive: Boolean)
 
     @JvmStatic external fun configureUltraLowLatency(enabled: Boolean)

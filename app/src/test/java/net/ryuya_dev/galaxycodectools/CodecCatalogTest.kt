@@ -7,9 +7,9 @@ class CodecCatalogTest {
     private val entries = CodecCatalog.entries
 
     @Test fun completeCatalog() {
-        assertEquals(10, entries.size)
+        assertEquals(11, entries.size)
         fun names(category: Category) = entries.filter { it.category == category }.map { it.name }.toSet()
-        assertEquals(setOf("aptX HD", "LHDC v5", "Opus", "aptX Adaptive", "aptX Lossless"), names(Category.UNLOCKABLE))
+        assertEquals(setOf("aptX Low Latency", "aptX HD", "LHDC v5", "Opus", "aptX Adaptive", "aptX Lossless"), names(Category.UNLOCKABLE))
         assertEquals(setOf("SBC", "AAC", "aptX", "LDAC", "SSC / SSC UHQ"), names(Category.STOCK_ENHANCEABLE))
         assertEquals(emptySet<String>(), names(Category.UNSUPPORTED))
         assertEquals(setOf(Category.UNLOCKABLE, Category.STOCK_ENHANCEABLE), CodecCatalog.categories)
@@ -24,6 +24,17 @@ class CodecCatalogTest {
         assertEquals("24", adaptive.depth)
         assertEquals("up to 1200", lossless.bitrate)
         assertEquals("最大 1200 kbps  ·  44.1 kHz  ·  24 bit\nADSP + QHS (opt-in)", lossless.specs { "最大 $it" })
+    }
+
+    @Test fun aptxLlRequiresItsOwnNameAndPositivePriority() {
+        val entry = entries.single { it.index == 10 }
+        assertEquals("SW (Experimental)", entry.path)
+        val report = Snapshot(pid = 1, supportedCodecTypes = "10=AptX-LL", prioritiesSummary = "10=3501",
+            nativeStatus = "gates=0x9", offloadingSummary = "10=3501")
+        assertEquals(CodecState.UNLOCKED_SW, CodecCatalog.state(entry, CodecEvidence.from(report)))
+        assertEquals(listOf("aptX Low Latency"), CodecCatalog.sourceCodecs(report))
+        assertEquals(emptyList<String>(), CodecCatalog.sourceCodecs(report.copy(supportedCodecTypes = "10=SSC")))
+        assertEquals(emptyList<String>(), CodecCatalog.sourceCodecs(report.copy(prioritiesSummary = "10=-1")))
     }
 
     @Test fun requireSupportAndPositivePriority() {
@@ -54,7 +65,7 @@ class CodecCatalogTest {
             pid = 1, updatedAt = 1L,
         ))
         assertEquals(listOf(CodecState.ACTIVE_ADSP, CodecState.ACTIVE_SW, CodecState.ACTIVE_ADSP,
-            CodecState.UNLOCKED_ADSP, CodecState.ACTIVE_SW, CodecState.UNLOCKED_SW, CodecState.DISABLED,
+            CodecState.DISABLED, CodecState.UNLOCKED_ADSP, CodecState.ACTIVE_SW, CodecState.UNLOCKED_SW, CodecState.DISABLED,
             CodecState.ACTIVE_ADSP, CodecState.DISABLED, CodecState.DISABLED),
             entries.map { CodecCatalog.state(it, evidence) })
         assertEquals(CodecState.ACTIVE_ADSP, CodecCatalog.state(entries.single { it.index == 4 },

@@ -59,6 +59,10 @@ internal fun needsBluetoothToggleForAdaptive(
 ): Boolean = report.updatedAt > 0 && settings.masterEnabled && settings.unlockAptxAdaptive && companionActive &&
     report.status["aptx_ad_ready"] == "1" && 5 !in CodecEvidence.from(report).supported
 
+internal fun needsBluetoothToggleForAptxLl(settings: CodecSettings, report: Snapshot): Boolean =
+    report.updatedAt > 0 && settings.masterEnabled && settings.unlockAptxLl &&
+        report.status["aptx_ll_ready"] == "1" && 10 !in CodecEvidence.from(report).supported
+
 class MainActivity : AppCompatActivity() {
     private val bundledVersion = BuildConfig.COMPANION_VERSION_NAME
     private val pendingStage get() = CompanionModuleInstaller.pendingStage(this)
@@ -90,7 +94,7 @@ class MainActivity : AppCompatActivity() {
     private var filter: Category? = null
     private var update: (Snapshot) -> Unit = {}
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == "updatedAt" || key == "settingsState") update(store.snapshot())
+        if (key == "updatedAt" || key == "settingsState" || key == "systemState") update(store.snapshot())
     }
 
     override fun onCreate(state: Bundle?) {
@@ -245,6 +249,7 @@ class MainActivity : AppCompatActivity() {
         val summary = status.label("")
         val reset = status.button(R.string.reset) {
             store.reset()
+            requestRefresh()
             update(store.snapshot())
             appEvent("crash_guard_reset")
             message(R.string.reset_done)
@@ -257,6 +262,10 @@ class MainActivity : AppCompatActivity() {
             save(settings.copy(masterEnabled = it))
         }
         val latency = card()
+        latency.toggle(getString(R.string.fast_sample_rate_switch), R.string.fast_sample_rate_hint,
+            settings.fastSampleRateSwitch) {
+            save(settings.copy(fastSampleRateSwitch = it))
+        }
         val lowLatency = latency.toggle(getString(R.string.low_latency_mode), R.string.low_latency_hint, settings.lowLatencyMode) {
             save(settings.copy(lowLatencyMode = it))
         }
@@ -278,6 +287,9 @@ class MainActivity : AppCompatActivity() {
         val unlock = card(R.string.unlock)
         val hd = unlock.toggle("aptX HD", R.string.unlock_hd, settings.unlockAptxHd) {
             save(settings.copy(unlockAptxHd = it))
+        }
+        unlock.toggle("aptX Low Latency", R.string.unlock_aptx_ll, settings.unlockAptxLl) {
+            save(settings.copy(unlockAptxLl = it))
         }
         val adaptive = unlock.toggle(getString(R.string.adaptive_experimental), R.string.unlock_adaptive, settings.unlockAptxAdaptive)
         val companion = unlock.label("")
@@ -386,7 +398,8 @@ class MainActivity : AppCompatActivity() {
             val state = report.status["state"]
             val btBlocked = state == "crash_guard"
             val settingsBlocked = report.settingsState == "crash_guard"
-            reset.isVisible = btBlocked || settingsBlocked
+            val systemBlocked = report.systemState == "crash_guard"
+            reset.isVisible = btBlocked || settingsBlocked || systemBlocked
             val title = when {
                 !supported -> R.string.unsupported
                 !known -> R.string.awaiting
@@ -413,7 +426,20 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (needsBluetoothToggleForAdaptive(settings, report, SnapdragonGuard.aptxAdaptiveCompanionActive(props)))
                     append("\n${getString(R.string.adaptive_bt_toggle_required)}")
+                if (needsBluetoothToggleForAptxLl(settings, report))
+                    append("\n${getString(R.string.aptx_ll_bt_toggle_required)}")
                 if (settingsBlocked) append("\n${getString(R.string.settings_blocked)}")
+                if (systemBlocked) {
+                    append("\n${getString(R.string.system_blocked)}")
+                } else if (supported && settings.masterEnabled && settings.fastSampleRateSwitch) {
+                    val systemStatus = when (report.systemState.substringBefore(';')) {
+                        "installed" -> R.string.system_running
+                        "partial" -> R.string.system_partial
+                        "unmatched" -> R.string.system_unmatched
+                        else -> R.string.system_awaiting
+                    }
+                    append("\n${getString(systemStatus)}")
+                }
             }
             master.isEnabled = supported
             listOf(latency, sink, unlock, offload, priority).forEach { panel ->
@@ -507,6 +533,7 @@ class MainActivity : AppCompatActivity() {
         if (requestRefresh().isFailure) return
         if (showMessage) {
             message(when {
+                changes.keys == setOf("fastSampleRateSwitch") -> R.string.fast_sample_rate_saved
                 latencyChanged -> R.string.low_latency_saved
                 sinkChanged -> R.string.sink_saved
                 else -> R.string.restart
@@ -1104,6 +1131,7 @@ class MainActivity : AppCompatActivity() {
                 appendLine("state  ${data["state"] ?: "—"}")
                 for ((key, name) in listOf("is_supported" to "isSupportedCodecSs",
                     "aptx_ad_ready" to "aptX Adaptive",
+                    "aptx_ll_ready" to "aptX Low Latency",
                     "create_codec" to "createCodec", "update_hal" to "updateHalCodecInfo",
                     "sink_supported" to "A2DP_IsSinkCodecSupported",
                     "sink_decoder" to "A2DP_GetDecoderInterface")) {
@@ -1143,6 +1171,7 @@ class MainActivity : AppCompatActivity() {
                 appendLine(updated(report))
                 appendLine("hookReady=${report.hookReady}")
                 appendLine("settingsState=${report.settingsState}")
+                appendLine("systemState=${report.systemState}")
                 appendLine("snapdragonSupported=${report.snapdragonSupported}")
                 appendLine("nativeStatus=${report.nativeStatus}")
                 appendLine("\n[Adaptive Diagnosis]")
