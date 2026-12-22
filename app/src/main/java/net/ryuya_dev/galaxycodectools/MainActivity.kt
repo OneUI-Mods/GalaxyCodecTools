@@ -39,6 +39,7 @@ import androidx.lifecycle.MutableLiveData
 import com.google.android.material.R as M
 import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipGroup
@@ -245,8 +246,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun preferences() {
         val updateBanner = companionBanner()
-        val status = card(R.string.status_title)
-        val badge = status.label("")
+        val status = sectionCard(R.string.status_title)
+        val badges = status.row()
+        val badge = badges.badge()
+        val module = badges.badge()
         val summary = status.label("")
         val reset = status.button(R.string.reset) {
             store.reset()
@@ -255,59 +258,71 @@ class MainActivity : AppCompatActivity() {
             appEvent("crash_guard_reset")
             message(R.string.reset_done)
         }
-        status.label(getString(R.string.restart))
-        status.button(R.string.open_bt) { open(Settings.ACTION_BLUETOOTH_SETTINGS) }
-        status.button(R.string.open_dev) { open(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS) }
-
-        val master = card().toggle(getString(R.string.master), R.string.master_hint, settings.masterEnabled) {
+        status.divider()
+        val master = status.toggle(getString(R.string.master), R.string.master_hint,
+            settings.masterEnabled, singleLineHint = true) {
             save(settings.copy(masterEnabled = it))
         }
-        val latency = card()
-        latency.toggle(getString(R.string.fast_sample_rate_switch), R.string.fast_sample_rate_hint,
-            settings.fastSampleRateSwitch) {
-            save(settings.copy(fastSampleRateSwitch = it))
-        }
-        val lowLatency = latency.toggle(getString(R.string.low_latency_mode), R.string.low_latency_hint, settings.lowLatencyMode) {
-            save(settings.copy(lowLatencyMode = it))
-        }
-        val ultraLowLatency = latency.toggle(getString(R.string.ultra_low_latency_mode),
-            R.string.ultra_low_latency_hint, settings.ultraLowLatencyMode) {
-            save(settings.copy(ultraLowLatencyMode = it))
-        }
+        status.divider()
+        val shortcuts = status.row()
+        shortcuts.rowButton(R.string.open_bt) { open(Settings.ACTION_BLUETOOTH_SETTINGS) }
+        shortcuts.rowButton(R.string.open_dev) { open(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS) }
+
         val updateLeAudio = leAudioCard()
-        val sink = card(R.string.sink_title)
-        val sinkMode = sink.toggle(getString(R.string.sink_mode), R.string.sink_mode_hint, settings.a2dpSinkMode) {
-            save(settings.copy(a2dpSinkMode = it))
-        }
-        val sinkAac = sink.toggle(getString(R.string.sink_aac), R.string.sink_aac_hint, settings.unlockSinkAac) {
-            save(settings.copy(unlockSinkAac = it))
-        }
-        val sinkOpus = sink.toggle(getString(R.string.sink_opus), R.string.sink_opus_hint, settings.unlockSinkOpus) {
-            save(settings.copy(unlockSinkOpus = it))
-        }
-        sink.label(getString(R.string.sink_avdtp_hint))
-        val unlock = card(R.string.unlock)
-        val hd = unlock.toggle("aptX HD", R.string.unlock_hd, settings.unlockAptxHd) {
+
+        val codecs = sectionCard(R.string.section_a2dp, R.string.unlock)
+        val unlock = codecs.childColumn()
+        val hd = unlock.toggle("aptX HD", R.string.unlock_hd, settings.unlockAptxHd, singleLineHint = true) {
             save(settings.copy(unlockAptxHd = it))
         }
-        unlock.toggle("aptX Low Latency", R.string.unlock_aptx_ll, settings.unlockAptxLl) {
+        unlock.divider()
+        val adaptive = unlock.toggle(getString(R.string.adaptive_experimental), R.string.adaptive_summary,
+            settings.unlockAptxAdaptive)
+        unlock.divider()
+        val qhs = unlock.toggle(getString(R.string.qhs_switch), R.string.qhs_summary, false)
+        unlock.divider()
+        unlock.toggle("LHDC v5", R.string.unlock_lhdc, settings.unlockLhdcv5, singleLineHint = true) {
+            save(settings.copy(unlockLhdcv5 = it))
+        }
+        unlock.divider()
+        unlock.toggle("Opus (A2DP)", R.string.unlock_opus, settings.unlockOpus, singleLineHint = true) {
+            save(settings.copy(unlockOpus = it))
+        }
+        unlock.divider()
+        val aptxLl = unlock.toggle("aptX Low Latency", R.string.aptx_ll_summary, settings.unlockAptxLl) {
             save(settings.copy(unlockAptxLl = it))
         }
-        val adaptive = unlock.toggle(getString(R.string.adaptive_experimental), R.string.unlock_adaptive, settings.unlockAptxAdaptive)
-        val companion = unlock.label("")
-        val check = unlock.button(R.string.check_companion_update) { checkCompanionUpdate(automatic = false) }
-        val action = unlock.button(R.string.companion_install) { installCompanion() }
-        val qhs = unlock.toggle(getString(R.string.qhs_title), R.string.qhs_hint, false)
-        val qhsState = unlock.label("")
-        val measured = unlock.label("", attr = androidx.appcompat.R.attr.colorPrimary).apply {
+        codecs.expandableDetails(R.string.details_show, listOf(
+            adaptive.text to R.string.unlock_adaptive,
+            qhs.text to R.string.qhs_hint,
+            aptxLl.text to R.string.unlock_aptx_ll,
+        ))
+        val updateCodecs = codecs.bindControls(unlock)
+        val updateTuning = playbackTuningCard(hd)
+        val updatePriority = priorityCard()
+
+        val companionPanel = sectionCard(R.string.section_companion)
+        val statusColor = color(M.attr.colorOnSurfaceVariant)
+        val errorColor = color(androidx.appcompat.R.attr.colorError)
+        val companion = companionPanel.label("")
+        val qhsState = companionPanel.label("")
+        val measured = companionPanel.label("", attr = androidx.appcompat.R.attr.colorPrimary).apply {
             layoutParams.width = LayoutParams.MATCH_PARENT
-            maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setAutoSizeTextTypeUniformWithConfiguration(11, 14, 1, TypedValue.COMPLEX_UNIT_SP)
+            fitSingleLine()
         }
-        val openDiagnostics = unlock.button(R.string.adsp_open_diagnostics) {
+        val actions = companionPanel.row()
+        val action = actions.rowButton(R.string.companion_install, M.attr.materialButtonTonalStyle) {
+            installCompanion()
+        }
+        val check = actions.rowButton(R.string.check_companion_update) { checkCompanionUpdate(automatic = false) }
+        val openDiagnostics = companionPanel.button(R.string.adsp_open_diagnostics) {
             navigation.selectedItemId = R.id.nav_diagnostics
         }
+
+        val updateSink = sinkCard()
+        appearanceCard()
+
         var requestedQhs = false
         qhs.setOnCheckedChangeListener { button, enable ->
             if (enable == requestedQhs) return@setOnCheckedChangeListener
@@ -321,33 +336,31 @@ class MainActivity : AppCompatActivity() {
             val state = companionInstallState(props, pending)
             val operation = CompanionSession.operation.value
             updateBanner(operation, stage)
-            companion.text = if (pending) getString(R.string.companion_pending) else companionStatus(props)
+            // 再起動待ちはバナーで案内し、ここには現在の適用状態を表示する。
+            companion.text = companionStatus(props)
             val failed = when (SnapdragonGuard.companionState(props)) {
                 CompanionState.NO_METAMODULE, CompanionState.MOUNT_FAILED, CompanionState.PATCH_FAILED -> true
                 else -> false
             }
-            val attr = if (failed && !pending && operation == null) androidx.appcompat.R.attr.colorError
-                else M.attr.colorOnSurfaceVariant
-            companion.setTextColor(color(attr))
-            check.isEnabled = supported && operation == null
-            action.isEnabled = supported && operation == null
+            companion.setTextColor(if (failed) errorColor else statusColor)
+            val canManage = supported && operation == null
+            check.isEnabled = canManage
+            action.isEnabled = canManage
+            openDiagnostics.isEnabled = canManage
             action.text = getString(state.actionLabel, bundledVersion)
             requestedQhs = CompanionModuleInstaller.qhsRequested(this, props, stage)
             qhs.isChecked = requestedQhs
-            qhs.isEnabled = (supported || qhs.isChecked) && operation == null
+            qhs.isEnabled = master.isChecked && (supported || qhs.isChecked) && operation == null
             qhsState.text = qhsStatus(props)
             val qhsFailed = when (SnapdragonGuard.qhsNvmState(props)) {
                 QhsNvmState.PATCH_FAILED, QhsNvmState.UNRESOLVED_NVM, QhsNvmState.NO_METAMODULE,
                 QhsNvmState.MOUNT_FAILED, QhsNvmState.AUTO_ROLLBACK, QhsNvmState.BT_FAILED -> true
                 QhsNvmState.ACTIVE, QhsNvmState.DISABLED -> false
             }
-            val qhsAttr = if (qhsFailed && stage?.qhsEnabled == null && operation == null)
-                androidx.appcompat.R.attr.colorError else M.attr.colorOnSurfaceVariant
-            qhsState.setTextColor(color(qhsAttr))
+            qhsState.setTextColor(if (qhsFailed) errorColor else statusColor)
             val last = CompanionSession.lastAdspTelemetry
             measured.isVisible = last != null
             measured.text = last?.let { adspSummary(it) }
-            openDiagnostics.isEnabled = true
             adaptive.isEnabled = supported && master.isChecked && operation == null
         }
         adaptive.setOnCheckedChangeListener { button, on ->
@@ -362,53 +375,27 @@ class MainActivity : AppCompatActivity() {
             }
             save(settings.copy(unlockAptxAdaptive = on))
         }
-        unlock.toggle("LHDC v5", R.string.unlock_lhdc, settings.unlockLhdcv5) {
-            save(settings.copy(unlockLhdcv5 = it))
-        }
-        unlock.toggle("Opus (A2DP)", R.string.unlock_opus, settings.unlockOpus) {
-            save(settings.copy(unlockOpus = it))
-        }
-        val offload = card(R.string.offload)
-        offload.label(getString(R.string.offload_hint))
-        val hdOffload = offload.toggle("aptX HD", R.string.offload_hd, settings.offloadAptxHd) {
-            save(settings.copy(offloadAptxHd = it))
-        }
-        offload.toggle("AAC", R.string.offload_aac, settings.offloadAac) {
-            save(settings.copy(offloadAac = it))
-        }
-        offload.toggle("LDAC", R.string.offload_ldac, settings.offloadLdac) {
-            save(settings.copy(offloadLdac = it))
-        }
-        val priority = priorityCard()
-        val info = card(R.string.appearance)
-        val dynamic = isMaterialYouSupported()
-        info.toggle(getString(R.string.dynamic_ui),
-            if (dynamic) R.string.material_you_summary else R.string.material_you_unavailable,
-            dynamic && isMaterialYouEnabled(this)) {
-            setMaterialYouEnabled(this, it)
-            appEvent("settings", "dynamic=$it")
-            recreate()
-        }.isEnabled = dynamic
-        info.button(R.string.license_documents_title) { startActivity(Intent(this, LicensesActivity::class.java)) }
-        info.label(getString(R.string.version, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE))
+
         val local = SnapdragonGuard.supported(SnapdragonGuard.properties())
         update = { report ->
             val known = report.updatedAt > 0
             val supported = if (known) report.snapdragonSupported else local
-            badge.pill(if (supported) R.string.supported else R.string.unsupported,
+            badge.pill(if (supported) R.string.supported else R.string.status_unsupported,
                 if (supported) Tone.PRIMARY else Tone.ERROR)
             val state = report.status["state"]
             val btBlocked = state == "crash_guard"
             val settingsBlocked = report.settingsState == "crash_guard"
             val systemBlocked = report.systemState == "crash_guard"
-            reset.isVisible = btBlocked || settingsBlocked || systemBlocked
-            val title = when {
-                !supported -> R.string.unsupported
-                !known -> R.string.awaiting
-                btBlocked -> R.string.blocked
-                state == "disabled" -> R.string.inactive
-                report.hookReady && state == "installed" -> R.string.running
-                else -> R.string.partial
+            val crashGuard = btBlocked || settingsBlocked || systemBlocked
+            reset.isVisible = crashGuard
+            when {
+                crashGuard -> module.pill(R.string.status_protected, Tone.ERROR)
+                !supported -> module.pill(R.string.status_stopped, Tone.ERROR)
+                !master.isChecked || state == "disabled" -> module.pill(R.string.status_stopped, Tone.NEUTRAL)
+                !known || state == "waiting_api" || state == "waiting_library" ->
+                    module.pill(R.string.status_waiting, Tone.NEUTRAL)
+                report.hookReady && state == "installed" -> module.pill(R.string.running, Tone.SECONDARY)
+                else -> module.pill(R.string.status_partial, Tone.ERROR)
             }
             val nativeState = when (state) {
                 "installed" -> R.string.installed
@@ -420,41 +407,39 @@ class MainActivity : AppCompatActivity() {
                 else -> R.string.missing
             }
             val props = deviceProperties(report)
-            summary.text = buildString {
-                append(getString(title))
+            summary.text = buildList {
                 if (known) {
-                    append("\n${getString(R.string.native_hooks)} · ${getString(nativeState)}")
-                    append("\n${updated(report)}")
+                    add("${getString(R.string.native_hooks)} · ${getString(nativeState)}")
+                    add(updated(report))
                 }
-                if (needsBluetoothToggleForAdaptive(settings, report, SnapdragonGuard.aptxAdaptiveCompanionActive(props)))
-                    append("\n${getString(R.string.adaptive_bt_toggle_required)}")
-                if (needsBluetoothToggleForAptxLl(settings, report))
-                    append("\n${getString(R.string.aptx_ll_bt_toggle_required)}")
-                if (settingsBlocked) append("\n${getString(R.string.settings_blocked)}")
                 if (systemBlocked) {
-                    append("\n${getString(R.string.system_blocked)}")
+                    add(getString(R.string.system_blocked))
                 } else if (supported && settings.masterEnabled && settings.fastSampleRateSwitch) {
                     val systemStatus = when (report.systemState.substringBefore(';')) {
                         "installed" -> R.string.system_running
                         "partial" -> R.string.system_partial
                         "unmatched" -> R.string.system_unmatched
-                        else -> R.string.system_awaiting
+                        else -> R.string.status_system_waiting
                     }
-                    append("\n${getString(systemStatus)}")
+                    add(getString(systemStatus))
                 }
-            }
+                if (needsBluetoothToggleForAdaptive(settings, report, SnapdragonGuard.aptxAdaptiveCompanionActive(props)))
+                    add(getString(R.string.adaptive_bt_toggle_required))
+                if (needsBluetoothToggleForAptxLl(settings, report))
+                    add(getString(R.string.aptx_ll_bt_toggle_required))
+                if (btBlocked) add(getString(R.string.blocked))
+                if (settingsBlocked) add(getString(R.string.settings_blocked))
+            }.joinToString("\n")
+            summary.isVisible = summary.text.isNotEmpty()
             master.isEnabled = supported
-            listOf(latency, sink, unlock, offload, priority).forEach { panel ->
-                panel.enableTree(supported && master.isChecked)
-            }
-            updateLeAudio(supported && master.isChecked)
-            // 一括設定の後で、主スイッチに依存しない追加モジュールの操作可否を反映する。
+            val available = supported && master.isChecked
+            updateLeAudio(available)
+            updateCodecs(available)
+            updateTuning(available)
+            updatePriority(available)
+            updateSink(available)
+            // 一括設定の後で、処理中のスイッチと主スイッチに依存しない追加モジュールの操作可否を反映する。
             updateCompanion(props, supported)
-            ultraLowLatency.isEnabled = supported && master.isChecked && lowLatency.isChecked
-            val sinkEnabled = supported && master.isChecked && sinkMode.isChecked
-            sinkAac.isEnabled = sinkEnabled
-            sinkOpus.isEnabled = sinkEnabled
-            hdOffload.isEnabled = supported && master.isChecked && hd.isChecked
         }
     }
 
@@ -463,66 +448,157 @@ class MainActivity : AppCompatActivity() {
         if (this is android.view.ViewGroup) for (i in 0 until childCount) getChildAt(i).enableTree(enabled)
     }
 
+    private fun LinearLayout.bindControls(
+        controls: LinearLayout, updateChildren: (Boolean) -> Unit = {},
+    ): (Boolean) -> Unit {
+        val card = parent as MaterialCardView
+        return { enabled ->
+            // 補足パネルは設定を無効にしている間も開閉できるようにする。
+            card.alpha = if (enabled) 1f else 0.55f
+            controls.enableTree(enabled)
+            updateChildren(enabled)
+        }
+    }
+
     private fun leAudioCard(): (Boolean) -> Unit {
-        val panel = card(R.string.le_audio_title)
-        val enabled = panel.toggle(getString(R.string.le_audio_enable), R.string.le_audio_hint, settings.leAudioEnabled) {
+        val panel = sectionCard(R.string.section_le_audio)
+        val controls = panel.childColumn()
+        val enabled = controls.toggle(getString(R.string.le_audio_enable), R.string.le_audio_summary,
+            settings.leAudioEnabled) {
             save(settings.copy(leAudioEnabled = it))
         }
-        val options = column()
-        panel.addView(options, -1, -2)
-        options.toggle(getString(R.string.le_audio_opus), R.string.le_audio_opus_hint, settings.leAudioUnlockOpus) {
-            save(settings.copy(leAudioUnlockOpus = it))
+        val leAudioOptions = controls.childColumn()
+        leAudioOptions.divider()
+        val profile = leAudioOptions.subheading(R.string.le_audio_mode)
+        val group = MaterialButtonToggleGroup(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            isSingleSelection = true
+            isSelectionRequired = true
         }
-        options.section(R.string.le_audio_mode, R.string.le_audio_mode_hint)
-        val group = RadioGroup(this)
-        options.addView(group, -1, -2)
+        leAudioOptions.addView(group, -1, -2)
         for (mode in LeAudioMode.entries) {
-            group.addView(MaterialRadioButton(this).apply {
+            val button = MaterialButton(this, null, M.attr.materialButtonOutlinedStyle).apply {
                 id = View.generateViewId()
                 setText(when (mode) {
                     LeAudioMode.AUTO -> R.string.le_audio_auto
                     LeAudioMode.HIGH_QUALITY -> R.string.le_audio_quality
                     LeAudioMode.LOW_LATENCY -> R.string.le_audio_latency
                 })
-                minHeight = dp(52)
-                isChecked = settings.leAudioMode == mode
-                setOnClickListener { save(settings.copy(leAudioMode = mode)) }
-            }, -1, -2)
+                setPaddingRelative(dp(4), paddingTop, dp(4), paddingBottom)
+                fitSingleLine()
+            }
+            group.addView(button, LayoutParams(0, -2, 1f))
+            if (settings.leAudioMode == mode) group.check(button.id)
+            button.addOnCheckedChangeListener { _, checked ->
+                if (checked) save(settings.copy(leAudioMode = mode))
+            }
         }
-        options.label(getString(R.string.le_audio_probe_hint))
-        options.button(R.string.le_audio_probe) {
-            appEvent("leaudio_probe", "request")
-            ConfigProvider.requestLeAudioProbe {
-                contentResolver.notifyChange(ConfigProvider.LE_AUDIO_PROBE, null, 0)
-            }.onSuccess { message(R.string.le_audio_probe_sent) }
-                .onFailure { message(R.string.le_audio_probe_failed) }
+        val probe = MaterialButton(this, null, M.attr.materialButtonTonalStyle).apply {
+            setText(R.string.le_audio_probe)
+            setOnClickListener {
+                appEvent("leaudio_probe", "request")
+                ConfigProvider.requestLeAudioProbe {
+                    contentResolver.notifyChange(ConfigProvider.LE_AUDIO_PROBE, null, 0)
+                }.onSuccess { message(R.string.le_audio_probe_sent) }
+                    .onFailure { message(R.string.le_audio_probe_failed) }
+            }
         }
-        return { available ->
-            panel.enableTree(available)
-            options.enableTree(available && enabled.isChecked)
+        leAudioOptions.addView(probe, LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        leAudioOptions.divider()
+        val opus = leAudioOptions.toggle(getString(R.string.le_audio_opus), R.string.le_audio_opus_summary,
+            settings.leAudioUnlockOpus) {
+            save(settings.copy(leAudioUnlockOpus = it))
+        }
+        panel.expandableDetails(R.string.details_show, listOf(
+            enabled.text to R.string.le_audio_hint,
+            profile.text to R.string.le_audio_mode_hint,
+            probe.text to R.string.le_audio_probe_hint,
+            opus.text to R.string.le_audio_opus_hint,
+        ))
+        return panel.bindControls(controls) {
+            leAudioOptions.isVisible = enabled.isChecked
         }
     }
 
-    private fun priorityCard(): LinearLayout {
+    private fun playbackTuningCard(hd: MaterialSwitch): (Boolean) -> Unit {
+        val panel = card(R.string.playback_tuning)
+        val controls = panel.childColumn()
+        val fast = controls.toggle(getString(R.string.fast_sample_rate_switch), R.string.fast_sample_rate_summary,
+            settings.fastSampleRateSwitch) {
+            save(settings.copy(fastSampleRateSwitch = it))
+        }
+        controls.divider()
+        val lowLatency = controls.toggle(getString(R.string.low_latency_mode), R.string.low_latency_summary,
+            settings.lowLatencyMode) {
+            save(settings.copy(lowLatencyMode = it))
+        }
+        val ullContainer = controls.childColumn().apply { setPaddingRelative(dp(12), 0, 0, 0) }
+        val ultraLowLatency = ullContainer.toggle(getString(R.string.ultra_low_latency_mode),
+            R.string.ultra_low_latency_hint, settings.ultraLowLatencyMode) {
+            save(settings.copy(ultraLowLatencyMode = it))
+        }
+        controls.divider()
+        controls.subheading(R.string.offload)
+        controls.label(getString(R.string.offload_hint)).apply {
+            layoutParams.width = LayoutParams.MATCH_PARENT
+            fitSingleLine()
+        }
+        val hdOffload = controls.toggle("aptX HD", R.string.offload_hd, settings.offloadAptxHd) {
+            save(settings.copy(offloadAptxHd = it))
+        }
+        controls.toggle("AAC", R.string.offload_aac, settings.offloadAac) {
+            save(settings.copy(offloadAac = it))
+        }
+        val ldac = controls.toggle("LDAC", R.string.offload_ldac_summary, settings.offloadLdac) {
+            save(settings.copy(offloadLdac = it))
+        }
+        panel.expandableDetails(R.string.details_show, listOf(
+            fast.text to R.string.fast_sample_rate_hint,
+            lowLatency.text to R.string.low_latency_hint,
+            ultraLowLatency.text to R.string.ultra_low_latency_hint,
+            ldac.text to R.string.offload_ldac,
+        ))
+        return panel.bindControls(controls) { available ->
+            ullContainer.isVisible = lowLatency.isChecked
+            hdOffload.isEnabled = available && hd.isChecked
+        }
+    }
+
+    private fun priorityCard(): (Boolean) -> Unit {
         val panel = card(R.string.preset)
+        val controls = panel.childColumn()
         val group = RadioGroup(this)
-        panel.addView(group, -1, -2)
+        controls.addView(group, -1, -2)
         val custom = column()
-        val options = listOf(R.string.stock_order, R.string.universal, R.string.low_latency_preset, R.string.custom)
-        PriorityPreset.entries.forEach { preset ->
-            group.addView(MaterialRadioButton(this).apply {
+        for (preset in PriorityPreset.entries) {
+            val (title, hint) = when (preset) {
+                PriorityPreset.STOCK_ORDER -> R.string.stock_order to null
+                PriorityPreset.UNIVERSAL_HQ -> R.string.priority_quality to R.string.priority_quality_summary
+                PriorityPreset.LOW_LATENCY -> R.string.priority_latency to R.string.priority_latency_summary
+                PriorityPreset.CUSTOM -> R.string.custom to null
+            }
+            val radio = MaterialRadioButton(this).apply {
                 id = View.generateViewId()
-                setText(options[preset.ordinal])
-                minHeight = dp(52)
+                setText(title)
+                minHeight = dp(48)
                 isChecked = preset == settings.preset
                 setOnClickListener {
                     customEdits.flush()
                     custom.isVisible = preset == PriorityPreset.CUSTOM
                     save(settings.copy(preset = preset))
                 }
-            }, -1, -2)
+            }
+            group.addView(radio, -1, -2)
+            if (hint != null) {
+                group.label(getString(hint), M.style.TextAppearance_Material3_BodySmall).apply {
+                    layoutParams.width = LayoutParams.MATCH_PARENT
+                    setPadding(dp(4), 0, 0, dp(8))
+                    fitSingleLine()
+                    setOnClickListener { radio.performClick() }
+                }
+            }
         }
-        panel.addView(custom, -1, -2)
+        controls.addView(custom, -1, -2)
         custom.isVisible = settings.preset == PriorityPreset.CUSTOM
         custom.label(getString(R.string.custom_hint))
         for (entry in CodecCatalog.entries) {
@@ -553,7 +629,50 @@ class MainActivity : AppCompatActivity() {
             field.addView(input, -1, -2)
             custom.addView(field, LayoutParams(-1, -2).apply { topMargin = dp(10) })
         }
-        return panel
+        return panel.bindControls(controls)
+    }
+
+    private fun sinkCard(): (Boolean) -> Unit {
+        val panel = sectionCard(R.string.section_sink)
+        val controls = panel.childColumn()
+        val sinkMode = controls.toggle(getString(R.string.sink_mode), R.string.sink_mode_summary, settings.a2dpSinkMode) {
+            save(settings.copy(a2dpSinkMode = it))
+        }
+        val sinkOptions = controls.childColumn()
+        sinkOptions.divider()
+        val sinkAac = sinkOptions.toggle(getString(R.string.sink_aac), R.string.sink_aac_summary,
+            settings.unlockSinkAac) {
+            save(settings.copy(unlockSinkAac = it))
+        }
+        sinkOptions.divider()
+        val sinkOpus = sinkOptions.toggle(getString(R.string.sink_opus), R.string.sink_opus_summary,
+            settings.unlockSinkOpus) {
+            save(settings.copy(unlockSinkOpus = it))
+        }
+        panel.expandableDetails(R.string.sink_details_show, listOf(
+            sinkMode.text to R.string.sink_mode_hint,
+            sinkAac.text to R.string.sink_aac_hint,
+            sinkOpus.text to R.string.sink_opus_hint,
+            getString(R.string.sink_avdtp_title) to R.string.sink_avdtp_hint,
+        ))
+        return panel.bindControls(controls) {
+            sinkOptions.isVisible = sinkMode.isChecked
+        }
+    }
+
+    private fun appearanceCard() {
+        val info = sectionCard(R.string.appearance)
+        val dynamic = isMaterialYouSupported()
+        info.toggle(getString(R.string.dynamic_color),
+            if (dynamic) R.string.material_you_summary else R.string.material_you_unavailable,
+            dynamic && isMaterialYouEnabled(this)) {
+            setMaterialYouEnabled(this, it)
+            appEvent("settings", "dynamic=$it")
+            recreate()
+        }.isEnabled = dynamic
+        info.divider()
+        info.button(R.string.credits_licenses) { startActivity(Intent(this, LicensesActivity::class.java)) }
+        info.label(getString(R.string.version, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE))
     }
 
     private fun requestRefresh() = runCatching {
@@ -1259,14 +1378,28 @@ class MainActivity : AppCompatActivity() {
     private fun color(attr: Int) = MaterialColors.getColor(this, attr, "GalaxyCodecTools")
     private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-    private fun card(title: Int = 0): LinearLayout {
+    private fun sectionCard(heading: Int, title: Int = 0): LinearLayout {
+        content.label(getString(heading), M.style.TextAppearance_Material3_LabelLarge,
+            androidx.appcompat.R.attr.colorPrimary).apply {
+            isAccessibilityHeading = true
+            setPadding(0, 0, 0, 0)
+            layoutParams = LayoutParams(-1, -2).apply {
+                topMargin = dp(18)
+                bottomMargin = dp(4)
+                marginStart = dp(6)
+            }
+        }
+        return card(title, spacing = 0)
+    }
+
+    private fun card(title: Int = 0, spacing: Int = 10): LinearLayout {
         val card = MaterialCardView(this).apply {
             radius = dp(22).toFloat()
             strokeWidth = 0
             cardElevation = 0f
             setCardBackgroundColor(color(M.attr.colorSurfaceContainerLow))
         }
-        content.addView(card, LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        content.addView(card, LayoutParams(-1, -2).apply { topMargin = dp(spacing) })
         return column().also {
             card.addView(it, -1, -2)
             it.setPadding(dp(18), dp(14), dp(18), dp(14))
@@ -1304,16 +1437,95 @@ class MainActivity : AppCompatActivity() {
             addView(it, -1, -2)
         }
 
-    private fun LinearLayout.toggle(title: String, hint: Int, checked: Boolean, change: ((Boolean) -> Unit)? = null) =
-        MaterialSwitch(context).also {
-            it.text = title
-            it.isChecked = checked
-            it.minHeight = dp(48)
-            it.setTextAppearance(M.style.TextAppearance_Material3_TitleMedium)
-            if (change != null) it.setOnCheckedChangeListener { _, on -> change(on) }
-            addView(it, -1, -2)
-            label(getString(hint)).setPadding(0, 0, 0, dp(10))
+    private fun LinearLayout.childColumn() = column().also { addView(it, -1, -2) }
+
+    private fun LinearLayout.subheading(title: Int) =
+        label(getString(title), M.style.TextAppearance_Material3_TitleSmall, M.attr.colorOnSurface)
+            .apply { isAccessibilityHeading = true }
+
+    private fun LinearLayout.divider() {
+        val line = View(context).apply { setBackgroundColor(color(M.attr.colorOutlineVariant)) }
+        addView(line, LayoutParams(-1, dp(1)).apply {
+            topMargin = dp(4)
+            bottomMargin = dp(4)
+        })
+    }
+
+    private fun LinearLayout.row() = LinearLayout(context).also {
+        it.orientation = LinearLayout.HORIZONTAL
+        it.gravity = Gravity.CENTER_VERTICAL
+        addView(it, -1, -2)
+    }
+
+    private fun LinearLayout.rowItemParams() = LayoutParams(0, -2, 1f).apply {
+        if (childCount > 0) marginStart = dp(8)
+    }
+
+    private fun TextView.fitSingleLine() {
+        maxLines = 1
+        setAutoSizeTextTypeUniformWithConfiguration(11, 14, 1, TypedValue.COMPLEX_UNIT_SP)
+    }
+
+    private fun LinearLayout.badge() = TextView(context).also {
+        it.gravity = Gravity.CENTER
+        it.fitSingleLine()
+        addView(it, rowItemParams())
+    }
+
+    private fun LinearLayout.rowButton(
+        title: Int, style: Int = M.attr.materialButtonOutlinedStyle, action: () -> Unit,
+    ) = MaterialButton(context, null, style).also {
+        it.setText(title)
+        it.setPaddingRelative(dp(6), it.paddingTop, dp(6), it.paddingBottom)
+        it.fitSingleLine()
+        it.setOnClickListener { action() }
+        addView(it, rowItemParams())
+    }
+
+    private fun LinearLayout.expandableDetails(labelRes: Int, lines: List<Pair<CharSequence, Int>>) {
+        val button = MaterialButton(context, null, androidx.appcompat.R.attr.borderlessButtonStyle).apply {
+            setText(labelRes)
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setPaddingRelative(dp(4), paddingTop, dp(4), paddingBottom)
         }
+        addView(button, -1, -2)
+        val box = childColumn().apply {
+            isVisible = false
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(color(M.attr.colorSurfaceContainer))
+            }
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        for ((title, hint) in lines) {
+            box.label(title.toString(), M.style.TextAppearance_Material3_LabelLarge, M.attr.colorOnSurface)
+                .isAccessibilityHeading = true
+            box.label(getString(hint))
+        }
+        button.setOnClickListener {
+            box.isVisible = !box.isVisible
+            button.setText(if (box.isVisible) R.string.details_hide else labelRes)
+        }
+    }
+
+    private fun LinearLayout.toggle(
+        title: String, hint: Int, checked: Boolean, singleLineHint: Boolean = false,
+        change: ((Boolean) -> Unit)? = null,
+    ) = MaterialSwitch(context).also {
+        it.text = title
+        it.isChecked = checked
+        it.minHeight = dp(48)
+        it.setTextAppearance(M.style.TextAppearance_Material3_TitleMedium)
+        if (change != null) it.setOnCheckedChangeListener { _, on -> change(on) }
+        addView(it, -1, -2)
+        label(getString(hint)).apply {
+            setPadding(0, 0, 0, dp(10))
+            if (singleLineHint) {
+                layoutParams.width = LayoutParams.MATCH_PARENT
+                fitSingleLine()
+            }
+        }
+    }
 
     private enum class Tone(val background: Int, val foreground: Int) {
         PRIMARY(M.attr.colorPrimaryContainer, M.attr.colorOnPrimaryContainer),
