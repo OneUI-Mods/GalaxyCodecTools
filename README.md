@@ -105,6 +105,16 @@ C++ 単体テスト（`AptxAdaptiveCodecTest` / `ElfScannerTest` / `SinkCodecTes
 
 ---
 
+## 謝辞・出典
+
+以下のリポジトリから BT NVM の置き換え方法を参考にしたことで、QHS に対応できました。**EmilyTsum 氏**・**lukemarshburn 氏**に感謝します。
+
+- [EmilyTsum/Shizuka](https://github.com/EmilyTsum/Shizuka)
+- [EmilyTsum/shizuka-galaxy](https://github.com/EmilyTsum/shizuka-galaxy)
+- [lukemarshburn/Shizuka](https://github.com/lukemarshburn/Shizuka)
+
+---
+
 ## ライセンス・リンク
 
 - [MIT License](LICENSE)

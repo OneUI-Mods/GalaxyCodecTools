@@ -105,6 +105,16 @@ Native C++ unit tests (`AptxAdaptiveCodecTest`, `ElfScannerTest`, `SinkCodecTest
 
 ---
 
+## Acknowledgements & Credits
+
+Thanks to **EmilyTsum** and **lukemarshburn** — referencing the following repositories for how to replace BT NVM made QHS support possible:
+
+- [EmilyTsum/Shizuka](https://github.com/EmilyTsum/Shizuka)
+- [EmilyTsum/shizuka-galaxy](https://github.com/EmilyTsum/shizuka-galaxy)
+- [lukemarshburn/Shizuka](https://github.com/lukemarshburn/Shizuka)
+
+---
+
 ## License & Links
 
 - [MIT License](LICENSE)

@@ -95,3 +95,13 @@ The ADSP tracks two separate levels:
 - Software encoding (ADSP hardware offload only)
 - aptX Adaptive reception as an A2DP Sink
 - aptX Voice (super-wideband HFP calls)
+
+---
+
+## 6. References & Credits
+
+Thanks to **EmilyTsum** and **lukemarshburn** — referencing the following repositories for how to replace BT NVM made QHS support possible:
+
+- [EmilyTsum/Shizuka](https://github.com/EmilyTsum/Shizuka)
+- [EmilyTsum/shizuka-galaxy](https://github.com/EmilyTsum/shizuka-galaxy)
+- [lukemarshburn/Shizuka](https://github.com/lukemarshburn/Shizuka)

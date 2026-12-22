@@ -1,10 +1,16 @@
 <resources>
     <string name="material_you_summary">壁紙の色に合わせたテーマカラーを適用します（オフ時は標準のブルーテーマ）</string>
     <string name="material_you_unavailable">この端末では利用できないため、標準のブルーテーマを使用します</string>
-    <string name="catalog_summary">使用しているライブラリ（%1$d 件）</string>
+    <string name="catalog_summary">出典 %2$d 件・ライブラリ %1$d 件</string>
     <string name="catalog_app">このアプリ</string>
     <string name="catalog_libraries">オープンソースライブラリ</string>
-    <string name="catalog_search">名前・ライセンス・ID で検索</string>
-    <string name="catalog_empty">一致するライセンスはありません</string>
+    <string name="catalog_credits">謝辞・出典</string>
+    <string name="credit_badge">出典</string>
+    <string name="credit_emilytsum_note">Shizuka / shizuka-galaxy\nBT NVM 置き換えの参考元</string>
+    <string name="credit_emilytsum_body">EmilyTsum 氏のリポジトリから BT NVM の置き換え方法を参考にしたことで、QHS に対応できました。公開に感謝します。\n\nhttps://github.com/EmilyTsum/Shizuka\nhttps://github.com/EmilyTsum/shizuka-galaxy</string>
+    <string name="credit_lukemarshburn_note">Shizuka（フォーク）\nGalaxy S26 Ultra の BT NVM 置き換え</string>
+    <string name="credit_lukemarshburn_body">lukemarshburn 氏のリポジトリから Galaxy S26 Ultra の BT NVM 置き換え方法を参考にしたことで、QHS に対応できました。公開に感謝します。\n\nhttps://github.com/lukemarshburn/Shizuka</string>
+    <string name="catalog_search">出典・ライブラリを検索</string>
+    <string name="catalog_empty">一致する項目はありません</string>
     <string name="catalog_copied">コピーしました</string>
 </resources>

@@ -11,6 +11,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.annotation.StringRes
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
@@ -61,17 +62,14 @@ class LicensesActivity : AppCompatActivity() {
         }
         ViewCompat.requestApplyInsets(root)
         query = state?.getString("query").orEmpty()
-        val entries = try {
-            catalog()
-        } catch (_: IOException) {
-            emptyList()
-        }
+        val libraries = catalog()
+        val references = credits()
         val selected = intent.getStringExtra("license_id")
-        val item = entries.find { it.id == selected }
-        when {
-            item != null -> reader(item)
-            entries.isEmpty() || selected != null -> content.addView(label(getString(R.string.license_cannot_read)))
-            else -> index(entries)
+        if (selected == null) {
+            index(libraries, references)
+        } else {
+            val item = libraries.find { it.id == selected } ?: references.find { it.id == selected }
+            if (item != null) reader(item) else content.addView(label(getString(R.string.license_cannot_read)))
         }
         if (state != null) scroll.post { scroll.scrollTo(0, state.getInt("offset")) }
     }
@@ -82,21 +80,23 @@ class LicensesActivity : AppCompatActivity() {
         super.onSaveInstanceState(outState)
     }
 
-    private fun index(entries: List<LicenseEntry>) {
-        content.addView(label(getString(R.string.catalog_summary, entries.size)))
+    private fun index(libraries: List<LicenseEntry>, references: List<LicenseEntry>) {
+        content.addView(label(getString(R.string.catalog_summary, libraries.size, references.size)))
         val results = column()
         val empty = label(getString(R.string.catalog_empty)).apply {
             gravity = Gravity.CENTER
             minimumHeight = dp(120)
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        val filterLibraries = section(results, R.string.catalog_libraries, entries)
+        val filterCredits = section(results, R.string.catalog_credits, references)
+        val filterLibraries = section(results, R.string.catalog_libraries, libraries)
         fun filter() {
             val term = query.trim()
             val hasLibraries = filterLibraries(term)
-            empty.isVisible = !hasLibraries
+            val hasCredits = filterCredits(term)
+            empty.isVisible = !hasLibraries && !hasCredits
         }
-        if (entries.size >= 4) {
+        if (libraries.size + references.size >= 4) {
             layoutInflater.inflate(R.layout.license_search, content, true)
             val search = content.requireViewById<EditText>(R.id.license_search)
             search.setText(query)
@@ -114,7 +114,7 @@ class LicensesActivity : AppCompatActivity() {
     // 入力のたびにカードを作り直さず、該当行と区切り線の表示だけを更新する。
     private fun section(
         parent: LinearLayout,
-        heading: Int,
+        @StringRes heading: Int,
         items: List<LicenseEntry>,
     ): (String) -> Boolean {
         val section = column()
@@ -142,8 +142,7 @@ class LicensesActivity : AppCompatActivity() {
         return { term ->
             var visible = false
             for ((item, divider, view) in rows) {
-                val matches = item.title.contains(term, true) || item.id.contains(term, true) ||
-                    item.license.contains(term, true) || item.version.contains(term, true)
+                val matches = item.matches(term)
                 divider.isVisible = matches && visible
                 view.isVisible = matches
                 visible = visible || matches
@@ -235,14 +234,17 @@ class LicensesActivity : AppCompatActivity() {
 
     private fun readAsset(path: String) = assets.open(path).bufferedReader().use { it.readText() }
 
-    private data class LicenseEntry(
+    internal data class LicenseEntry(
         val id: String,
         val title: String,
         val license: String,
         val version: String = "",
         val note: String = "",
         val read: () -> String,
-    )
+    ) {
+        fun matches(term: String) = title.contains(term, true) || id.contains(term, true) ||
+            license.contains(term, true) || version.contains(term, true) || note.contains(term, true)
+    }
 
     private fun catalog() = listOf(
         LicenseEntry("androidx", "AndroidX", "Apache-2.0") { readAsset("apache.txt") },
@@ -257,4 +259,18 @@ class LicensesActivity : AppCompatActivity() {
             getString(R.string.compile_only)) { readAsset("apache.txt") },
         LicenseEntry("libc++", "LLVM libc++", "Apache-2.0 + LLVM") { readAsset("libcxx.txt") },
     )
+
+    private fun credits(): List<LicenseEntry> {
+        fun credit(author: String, @StringRes note: Int, @StringRes body: Int) = LicenseEntry(
+            id = author,
+            title = author,
+            license = getString(R.string.credit_badge),
+            note = getString(note),
+        ) { getString(body) }
+
+        return listOf(
+            credit("EmilyTsum", R.string.credit_emilytsum_note, R.string.credit_emilytsum_body),
+            credit("lukemarshburn", R.string.credit_lukemarshburn_note, R.string.credit_lukemarshburn_body),
+        )
+    }
 }

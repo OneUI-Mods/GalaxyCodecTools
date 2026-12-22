@@ -2,10 +2,16 @@
     <string name="dynamic_ui" translatable="false">Material You</string>
     <string name="material_you_summary">Match app colors to your wallpaper (uses default blue theme when off)</string>
     <string name="material_you_unavailable">Not supported on this device; using default blue theme</string>
-    <string name="catalog_summary">Open-source libraries (%1$d)</string>
+    <string name="catalog_summary">%2$d references · %1$d libraries</string>
     <string name="catalog_app">This app</string>
     <string name="catalog_libraries">Open-source libraries</string>
-    <string name="catalog_search">Search by name, license or ID</string>
-    <string name="catalog_empty">No matching licenses</string>
+    <string name="catalog_credits">Credits &amp; references</string>
+    <string name="credit_badge">Reference</string>
+    <string name="credit_emilytsum_note">Shizuka / shizuka-galaxy\nReferenced for BT NVM replacement</string>
+    <string name="credit_emilytsum_body">Thanks to EmilyTsum — referencing these repositories for how to replace BT NVM made QHS support possible.\n\nhttps://github.com/EmilyTsum/Shizuka\nhttps://github.com/EmilyTsum/shizuka-galaxy</string>
+    <string name="credit_lukemarshburn_note">Shizuka (fork)\nGalaxy S26 Ultra BT NVM replacement</string>
+    <string name="credit_lukemarshburn_body">Thanks to lukemarshburn — referencing this repository for how to replace BT NVM on Galaxy S26 Ultra made QHS support possible.\n\nhttps://github.com/lukemarshburn/Shizuka</string>
+    <string name="catalog_search">Search references and libraries</string>
+    <string name="catalog_empty">No matching entries</string>
     <string name="catalog_copied">Copied</string>
 </resources>

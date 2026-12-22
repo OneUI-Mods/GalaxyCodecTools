@@ -95,3 +95,13 @@ ADSP 内部では以下の 2 つのレベルが別々に動作します。
 - ソフトウェアエンコード（ADSP ハードウェアオフロード専用）
 - A2DP Sink（受信側）としての aptX Adaptive
 - aptX Voice（通話時の SWB）
+
+---
+
+## 6. 出典・謝辞
+
+以下のリポジトリから BT NVM の置き換え方法を参考にしたことで、QHS に対応できました。**EmilyTsum 氏**・**lukemarshburn 氏**に感謝します。
+
+- [EmilyTsum/Shizuka](https://github.com/EmilyTsum/Shizuka)
+- [EmilyTsum/shizuka-galaxy](https://github.com/EmilyTsum/shizuka-galaxy)
+- [lukemarshburn/Shizuka](https://github.com/lukemarshburn/Shizuka)
