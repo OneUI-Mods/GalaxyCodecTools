@@ -489,6 +489,14 @@ class MainActivity : AppCompatActivity() {
                 setOnClickListener { save(settings.copy(leAudioMode = mode)) }
             }, -1, -2)
         }
+        options.label(getString(R.string.le_audio_probe_hint))
+        options.button(R.string.le_audio_probe) {
+            appEvent("leaudio_probe", "request")
+            ConfigProvider.requestLeAudioProbe {
+                contentResolver.notifyChange(ConfigProvider.LE_AUDIO_PROBE, null, 0)
+            }.onSuccess { message(R.string.le_audio_probe_sent) }
+                .onFailure { message(R.string.le_audio_probe_failed) }
+        }
         return { available ->
             panel.enableTree(available)
             options.enableTree(available && enabled.isChecked)

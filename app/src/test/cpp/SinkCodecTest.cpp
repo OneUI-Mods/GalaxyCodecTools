@@ -538,6 +538,73 @@ void checkCoreDiagnostics() {
   assert(ready && calls == 5 && originalAvdtPrs && originalAvdtBld && originalAvdtRej && originalAvdtRsp);
 }
 
+void checkLeAudioPreferredMatch() {
+  static VectorView ase{0x2000, 0x2300, 0x3000}, req{0x4000, 0x4100, 0x4200};
+  static unsigned delegated{}, checked{}, rejectAt{};
+  static const auto match = +[](const void *configs, const void *requirements, uint8_t channels) {
+    assert(requirements == &req && channels == 2);
+    if (configs == &ase) {
+      ++delegated;
+      return true;
+    }
+    const auto &single = *static_cast<const VectorView *>(configs);
+    assert(single.begin == ase.begin + checked * targets.leAudioAseStride);
+    assert(single.end == single.begin + targets.leAudioAseStride && single.cap == single.end);
+    return ++checked != rejectAt;
+  };
+  static bool fail = true;
+  installHook = [](void *entry, void *hook, void **backup) {
+    if (reinterpret_cast<Address>(entry) == targets.supported) {
+      *backup = reinterpret_cast<void *>(stockSupport);
+      return 0;
+    }
+    assert(reinterpret_cast<Address>(entry) == targets.leAudioPreferredMatch);
+    assert(hook == reinterpret_cast<void *>(leAudioPreferredMatchHook));
+    if (fail) return -1;
+    *backup = reinterpret_cast<void *>(match);
+    return 0;
+  };
+  masterEnabled = ready = false;
+  examined = true;
+  image.baseAddress = 0x1000;
+  targets = {.supported = 0x1100, .leAudioPreferredMatch = 0x1140, .leAudioAseStride = 0x180, .leAudioReqStride = 0x100};
+  installTargets();
+  assert(ready && !leAudioPrefMatchReady && !originalLeAudioPreferredMatch.load());
+  const auto invoke = [] { return leAudioPreferredMatchHook(&ase, &req, 2); };
+  assert(!invoke());
+  fail = false;
+  installTargets();
+  assert(ready && leAudioPrefMatchReady && originalLeAudioPreferredMatch.load() == match);
+  Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureLeAudio(nullptr, nullptr, JNI_TRUE);
+  assert(invoke() && delegated == 1);
+  Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureLeAudio(nullptr, nullptr, JNI_FALSE);
+  masterEnabled = true;
+  assert(invoke() && delegated == 2);
+  Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureLeAudio(nullptr, nullptr, JNI_TRUE);
+  assert(invoke() && checked == 2 && leAudioPrefMatchHits == 1);
+  assert(ase.begin == 0x2000 && ase.end == 0x2300 && ase.cap == 0x3000);
+  checked = 0;
+  rejectAt = 2;
+  ase.end = ase.begin + 8 * targets.leAudioAseStride;
+  assert(!invoke() && checked == 2 && leAudioPrefMatchHits == 1);
+  checked = rejectAt = 0;
+  assert(invoke() && checked == 8 && leAudioPrefMatchHits == 2);
+  // 範囲外、端数、単一の ASE、左右別の要求はそのまま純正関数へ渡す。
+  for (auto end : {0x2d80, 0x2301, 0x2180, 0x2000, 0x1fff}) {
+    ase.end = end;
+    assert(invoke());
+  }
+  ase.end = 0x2300;
+  req.end = 0x4200;
+  assert(invoke());
+  req.end = 0x4101;
+  assert(invoke());
+  assert(delegated == 9 && checked == 8 && leAudioPrefMatchHits == 2);
+  readStatus();
+  assert(status.find(";le_pref_match_ready=1;le_pref_match_hits=2;rva_le_pref_match=0x140;"
+                     "le_ase_stride=0x180;le_req_stride=0x100;rva_avdt_prs=") != status.npos);
+}
+
 void checkPlaybackHooks() {
   static int responses{};
   originalOffloadRsp = [](Info) { ++responses; };
@@ -1521,4 +1588,5 @@ int main() {
   checkCoreDiagnostics();
   checkQtiCommands();
   checkAptxLlHooks();
+  checkLeAudioPreferredMatch();
 }

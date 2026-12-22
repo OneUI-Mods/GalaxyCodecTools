@@ -8,6 +8,8 @@ import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
 import android.os.Process
+import android.os.SystemClock
+import java.util.concurrent.atomic.AtomicLong
 
 // 設定の保存と Bluetooth プロセスへの受け渡しに同じキーを使う。
 internal const val SINK_OPUS_KEY = "unlockSinkOpus"
@@ -86,6 +88,10 @@ class ConfigProvider : ContentProvider() {
             throw SecurityException("UID $uid")
         }
         return when (method) {
+            TAKE_LE_AUDIO_PROBE -> {
+                val deadline = probeRequestDeadline.getAndSet(0L)
+                if (SystemClock.elapsedRealtime() < deadline) Bundle.EMPTY else null
+            }
             "read" -> store.read().apply {
                 if (uid == Process.SYSTEM_UID) {
                     val report = store.snapshot()
@@ -130,5 +136,14 @@ class ConfigProvider : ContentProvider() {
         internal val URI: Uri = Uri.parse("content://net.ryuya_dev.galaxycodectools.config")
         internal val LOGS: Uri = URI.buildUpon().appendPath("logs").build()
         internal val REFRESH: Uri = URI.buildUpon().appendPath("refresh").build()
+        internal val LE_AUDIO_PROBE: Uri = URI.buildUpon().appendPath("le_audio_probe").build()
+        internal const val TAKE_LE_AUDIO_PROBE = "take_le_audio_probe"
+
+        // URI の通知だけでは送信元を確認できない。画面での操作をアプリ側で一度だけ受け付ける。
+        private val probeRequestDeadline = AtomicLong()
+        internal fun requestLeAudioProbe(notify: () -> Unit): Result<Unit> {
+            probeRequestDeadline.set(SystemClock.elapsedRealtime() + LE_AUDIO_PROBE_TIMEOUT_MS)
+            return runCatching(notify).onFailure { probeRequestDeadline.set(0L) }
+        }
     }
 }

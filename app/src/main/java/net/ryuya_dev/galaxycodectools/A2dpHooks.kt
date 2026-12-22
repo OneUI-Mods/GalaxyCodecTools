@@ -14,6 +14,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.database.ContentObserver
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -24,6 +25,7 @@ import java.lang.ref.WeakReference
 import java.lang.reflect.Executable
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
+import java.util.Optional
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -193,15 +195,40 @@ internal fun Any?.profileField(name: String): Any? = runCatching {
     field?.apply { isAccessible = true }?.get(this)
 }.getOrNull()
 
+// RemoteDevices など、クラスやメソッドがパッケージ内に限定されている実装にも対応する。
+internal fun Class<*>.profileMethod(name: String, vararg types: Class<*>): Method = try {
+    getMethod(name, *types)
+} catch (_: NoSuchMethodException) {
+    getDeclaredMethod(name, *types)
+}.apply { isAccessible = true }
+
 internal fun Any?.profileCall(name: String, device: BluetoothDevice? = null): Any? = runCatching {
     this ?: return null
-    if (device == null) javaClass.getMethod(name).invoke(this)
-    else javaClass.getMethod(name, BluetoothDevice::class.java).invoke(this, device)
+    if (device == null) javaClass.profileMethod(name).invoke(this)
+    else javaClass.profileMethod(name, BluetoothDevice::class.java).invoke(this, device)
+}.getOrNull()
+
+// 戻り値が void の探索要求も受理済みとして扱い、呼び出せなかった場合だけ null を返す。
+internal fun Any?.profileCall(name: String, device: BluetoothDevice, value: Int): Boolean? = runCatching {
+    this ?: return null
+    javaClass.profileMethod(name, BluetoothDevice::class.java, Integer.TYPE).invoke(this, device, value) != false
 }.getOrNull()
 
 internal fun ClassLoader.profileStatic(owner: String, name: String): Any? = runCatching {
-    loadClass("com.android.bluetooth.$owner").getMethod(name).invoke(null)
+    loadClass("com.android.bluetooth.$owner").profileMethod(name).invoke(null)
 }.getOrNull()
+
+internal fun ClassLoader.adapterService(): Any? =
+    profileStatic("btservice.AdapterService", "getAdapterService")
+        ?: profileStatic("btservice.AdapterService", "deprecatedGetAdapterService")
+
+// Android 16 までの静的メソッドを優先し、Android 17 では AdapterService が返す Optional を展開する。
+internal fun ClassLoader.profileService(
+    owner: String, staticGetter: String, adapterGetter: String, adapter: Any? = null,
+): Any? {
+    val service = profileStatic(owner, staticGetter) ?: (adapter ?: adapterService()).profileCall(adapterGetter)
+    return if (service is Optional<*>) service.orElse(null) else service
+}
 
 internal fun readProfileDiagnostics(
     loader: ClassLoader, service: Any?, helper: Any?, target: BluetoothDevice?,
@@ -209,9 +236,7 @@ internal fun readProfileDiagnostics(
 ): ProfileDiagnostics {
     val device = active.getOrNull() ?: target
     val adapter = A2dpSymbols(loader).getAdapterService(service, helper)
-    val leService = adapter.profileCall("getLeAudioService")
-        ?: loader.profileStatic("le_audio.LeAudioService", "getLeAudioService")
-    val le = if (leService is java.util.Optional<*>) leService.orElse(null) else leService
+    val le = loader.profileService("le_audio.LeAudioService", "getLeAudioService", "getLeAudioService", adapter)
     val leDevices = le.profileCall("getConnectedDevices") as? Collection<*>
     val a2dpDevices = service.profileCall("getConnectedDevices") as? Collection<*>
     return ProfileDiagnostics(
@@ -307,16 +332,32 @@ internal class A2dpHooks(
     }
 
     private val handler = Handler(Looper.getMainLooper())
-    private val leAudio = LeAudioHooks(context, loader, handler) { publish() }
+    @Volatile private var adapterOn = false
+    private var lastLeAudioGroup: Int? = null
+    private var pendingLeAudioDevice: BluetoothDevice? = null
+    private val leAudio = LeAudioHooks(context, loader, handler) { groupId ->
+        if (groupId != lastLeAudioGroup) {
+            lastLeAudioGroup = groupId
+            scheduleProfileRefresh()
+        }
+        publish()
+    }
     fun leAudioReloadState() = leAudio.reloadState()
     private var receiverRegistered = false
     private var observerRegistered = false
+    private var leAudioProbeObserverRegistered = false
     private var requestedSinkCodecs: SinkCodecs? = null
     private var restartAt = 0L
     private val restartSink = Runnable { syncSink() }
     private val reportSink = Runnable { publish() }
     private val observer = object : ContentObserver(handler) {
         override fun onChange(selfChange: Boolean) = syncSink()
+    }
+    private val leAudioProbeObserver = object : ContentObserver(handler) {
+        override fun onChange(selfChange: Boolean, uri: Uri?) {
+            if (retired || uri != ConfigProvider.LE_AUDIO_PROBE) return
+            if (context.exchange(ConfigProvider.TAKE_LE_AUDIO_PROBE) != null) leAudio.probeAndConnect()
+        }
     }
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -325,6 +366,8 @@ internal class A2dpHooks(
                 runCatching {
                     val device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
                     leAudio.activeDeviceChanged(device != null)
+                    pendingLeAudioDevice = device
+                    scheduleProfileRefresh()
                 }.onFailure { context.hookError("leaudio.active", it) }
                 return
             }
@@ -385,6 +428,11 @@ internal class A2dpHooks(
             runCatching { context.contentResolver.unregisterContentObserver(observer) }
                 .onFailure { context.hookError("unregister", it) }
         }
+        if (leAudioProbeObserverRegistered) {
+            leAudioProbeObserverRegistered = false
+            runCatching { context.contentResolver.unregisterContentObserver(leAudioProbeObserver) }
+                .onFailure { context.hookError("leaudio.probe.unregister", it) }
+        }
     }
 
     // 実行元は BLUETOOTH_CONNECT を持つ Bluetooth プロセス。
@@ -405,6 +453,7 @@ internal class A2dpHooks(
         runCatching {
             val state by lazy(LazyThreadSafetyMode.NONE) { adapterStateValue() }
             val on = adapterState ?: (state == BluetoothAdapter.STATE_ON)
+            adapterOn = on
             val next = readSettings()
             val action = InstantProfilePolicy.decide(next, on, requestedSinkCodecs,
                 sinkMode == true, restartAt > SystemClock.uptimeMillis())
@@ -415,6 +464,8 @@ internal class A2dpHooks(
                     cancelRetry()
                     cancelActivation()
                 }
+                handler.removeCallbacks(refreshProfiles)
+                pendingLeAudioDevice = null
                 profileDiag.set("")
                 if (resetLeAudio ?: shouldResetLeAudioForAdapterState(state)) leAudio.bluetoothOff()
                 serviceRef.clear()
@@ -444,6 +495,8 @@ internal class A2dpHooks(
                 SinkAction.WAIT -> handler.postAtTime(restartSink, restartAt)
                 SinkAction.NONE -> if (requestedSinkCodecs != null) requestedSinkCodecs = next.sinkCodecs
             }
+            // ホット更新直後は接続済みの機器から新たな通知が来ない場合がある。
+            if (on) scheduleProfileRefresh()
         }.onFailure {
             context.hookError("InstantProfile", it)
         }
@@ -790,6 +843,10 @@ internal class A2dpHooks(
             .onSuccess { observerRegistered = true }
             .onFailure { context.hookError("observer", it) }
         runCatching {
+            context.contentResolver.registerContentObserver(ConfigProvider.LE_AUDIO_PROBE, false, leAudioProbeObserver)
+            leAudioProbeObserverRegistered = true
+        }.onFailure { context.hookError("leaudio.probe.observer", it) }
+        runCatching {
             val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
             filter.addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
             filter.addAction(LeAudioHooks.ACTIVE_CHANGED)
@@ -911,11 +968,32 @@ internal class A2dpHooks(
         }.onFailure { hookWarning("codec_report", it) }
     }
 
+    // グループの復元や切り替えと同時に届く通知を、メインスレッドの処理後に一度だけ照会する。
+    private fun scheduleProfileRefresh() {
+        if (retired || !adapterOn) return
+        handler.removeCallbacks(refreshProfiles)
+        handler.post(refreshProfiles)
+    }
+
+    private val refreshProfiles = Runnable {
+        val device = pendingLeAudioDevice
+        pendingLeAudioDevice = null
+        reportAsync {
+            if (!adapterOn) return@reportAsync
+            val service = serviceRef.get()
+                ?: loader.profileService("a2dp.A2dpService", "getA2dpService", "getA2dpService")
+            val active = activeDevice(service)
+            val status = nativeStatus()
+            if (updateProfiles(service, service.profileField("mA2dpServiceHelper"), active.getOrNull() ?: device,
+                    active, adaptiveCounters(status)?.second)) publish(status = status)
+        }
+    }
+
     private fun updateProfiles(
         service: Any?, helper: Any?, target: BluetoothDevice?, active: Result<BluetoothDevice?>, level: Int?,
     ): Boolean {
         val profile = readProfileDiagnostics(loader, service, helper, target, active, level).format()
-        if (retired || profileDiag.getAndSet(profile) == profile) return false
+        if (retired || !adapterOn || profileDiag.getAndSet(profile) == profile) return false
         context.diagnostic("profile_state", profile)
         return true
     }

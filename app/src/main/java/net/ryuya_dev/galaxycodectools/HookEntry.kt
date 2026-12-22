@@ -114,6 +114,9 @@ internal class NativeBridge(val loader: ClassLoader) {
     private val configureLowLatency = runCatching {
         bindings.getMethod("configureLowLatency", Boolean::class.javaPrimitiveType)
     }.getOrNull()
+    private val configureLeAudio = runCatching {
+        bindings.getMethod("configureLeAudio", Boolean::class.javaPrimitiveType)
+    }.getOrNull()
     private val configureSink = bindings.getMethod("configureSink",
         Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
     private val status = bindings.getMethod("nativeStatus")
@@ -149,6 +152,8 @@ internal class NativeBridge(val loader: ClassLoader) {
             .onFailure { hookWarning("configureLowLatency", it) }
         runCatching { configureUltraLowLatency?.invoke(null, s.ultraLowLatencyEnabled) }
             .onFailure { hookWarning("configureUltraLowLatency", it) }
+        runCatching { configureLeAudio?.invoke(null, s.leAudioActive) }
+            .onFailure { hookWarning("configureLeAudio", it) }
         configureSink.invoke(null, CodecPolicy.shouldUnlockSinkOpus(s), CodecPolicy.shouldUnlockSinkAac(s))
     }
     fun status() = runCatching { status.invoke(null) as String }.getOrDefault("state=jni_error")

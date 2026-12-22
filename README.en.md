@@ -2,7 +2,7 @@
 
 [日本語](README.md) · English
 
-**Latest release `v0.3.24`**
+**Latest release `v0.3.26`**
 
 A Vector (Xposed) module for Snapdragon-powered Samsung Galaxy devices that unlocks restricted Bluetooth audio codecs and adds receiver mode.  
 Use **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, and Opus**, or turn your Galaxy into a **Bluetooth audio receiver (A2DP Sink)**.
@@ -16,7 +16,7 @@ Use **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, and Opus**, or turn your G
 - **ADSP hardware offload**: Expands ADSP hardware offload for **aptX HD**, **AAC**, and **LDAC** for lower power draw and stable playback.
 - **Codec priority & low-latency mode**: Choose from stock order, high-quality priority, low-latency priority, or custom order, plus optional Low-Latency (LL / ULL) mode.
 - **Fast sample rate switching (kHz)** uses `system_server` hooks to prevent unnecessary muting and fade-ins during A2DP configuration changes. On supported devices, the Companion Audio Policy Manager (APM) patch further reduces the delay before audio resumes.
-- **LE Audio (experimental)** lets you adjust LC3 and Opus playback. The low-latency profile favors shorter frames and requests game mode on supported devices. Opus requires support on both the phone and the connected device.
+- **LE Audio (experimental)** lifts Samsung’s LE Audio restrictions on third-party dual-mode earbuds (Bluetooth Classic + LE Audio). Rediscover and connect to them in one tap without re-pairing. On compatible earbuds, including 2-ASE stereo models, choose a profile that prioritizes audio quality (e.g., 155-byte frames) or low latency (7.5 ms frames and game mode). A brief VCP mute reduces pops when switching modes. Opus requires support on both the phone and the connected device.
 - **Bluetooth receiver (A2DP Sink) mode**: Stream high-quality **AAC / SBC / Opus** audio from an iPhone, Mac, or another Android device to your Galaxy without disabling normal earphone playback.
 - **Built-in compatibility & live diagnostics**: Check supported codecs in the **Codecs** tab and inspect live hook status or run a 3-second **Live ADSP capture** (QHS, Bluetooth level, encoder level / Lossless status) in **Diagnostics**.
 

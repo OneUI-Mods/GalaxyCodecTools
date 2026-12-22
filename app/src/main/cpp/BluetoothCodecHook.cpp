@@ -32,11 +32,16 @@ using Alloc = void *(*)(size_t);
 using SinkCtor = void (*)(void *, int);
 using Update = void (*)(void *);
 using GetInterface = const void *(*)(int);
+using LeAudioPreferredMatch = bool (*)(const void *, const void *, uint8_t);
 
 std::atomic<bool> masterEnabled{}, unlockAptxHd{}, unlockLhdcv5{}, unlockOpus{}, offloadAptxHd{};
 std::atomic<bool> offloadLdac{}, ldacExamined{}, playbackScanned{};
 std::atomic<uint64_t> ldacHalFallbackHits{};
 std::atomic<bool> unlockSinkOpus{}, unlockSinkAac{};
+std::atomic<bool> leAudioEnabled{false};
+std::atomic<bool> leAudioPrefMatchReady{false};
+std::atomic<uint64_t> leAudioPrefMatchHits{0};
+std::atomic<LeAudioPreferredMatch> originalLeAudioPreferredMatch{nullptr};
 std::atomic<int32_t> opusPriority{4501};
 std::atomic<uint64_t> hdHits{}, lhdcHits{}, opusHits{}, priorityHits{}, halHits{};
 std::atomic<uint64_t> sinkOpusHits{}, sinkAacHits{}, sinkAacDecoderHits{}, sinkAacCtorHits{};
@@ -168,6 +173,39 @@ template<class F> F loadOriginal(const std::atomic<F> &slot) {
 template<class F, class... Args> auto delegate(const std::atomic<F> &slot, Args... args) {
   auto original = loadOriginal(slot);
   return original ? original(args...) : decltype(original(args...)){};
+}
+
+// 純正の照合関数は先頭・末尾・確保領域の末尾を持つベクターを読み取るだけで、所有権は移らない。
+struct VectorView {
+  uintptr_t begin, end, cap;
+};
+
+bool leAudioPreferredMatchHook(const void *aseConfs, const void *reqs, uint8_t channelCount) {
+  const auto orig = originalLeAudioPreferredMatch.load();
+  if (!orig) return false;
+  if (!enabled() || !leAudioEnabled.load() || !aseConfs || !reqs)
+    return orig(aseConfs, reqs, channelCount);
+
+  VectorView ase{}, req{};
+  std::memcpy(&ase, aseConfs, sizeof(ase));
+  std::memcpy(&req, reqs, sizeof(req));
+  const size_t aseStride = targets.leAudioAseStride, reqStride = targets.leAudioReqStride;
+  if (!ase.begin || ase.end < ase.begin || !req.begin || req.end < req.begin || !aseStride || !reqStride)
+    return orig(aseConfs, reqs, channelCount);
+  const size_t aseBytes = ase.end - ase.begin, reqBytes = req.end - req.begin;
+  if (aseBytes % aseStride || reqBytes % reqStride) return orig(aseConfs, reqs, channelCount);
+  const size_t aseCount = aseBytes / aseStride, reqCount = reqBytes / reqStride;
+  if (aseCount > 1 && aseCount <= 8 && reqCount == 1) {
+    // 1 台に複数の ASE がある場合、各 ASE が同じ要求を満たすか純正の判定で確認する。
+    for (size_t i = 0; i < aseCount; ++i) {
+      const auto begin = ase.begin + i * aseStride;
+      const VectorView single{begin, begin + aseStride, begin + aseStride};
+      if (!orig(&single, reqs, channelCount)) return false;
+    }
+    ++leAudioPrefMatchHits;
+    return true;
+  }
+  return orig(aseConfs, reqs, channelCount);
 }
 
 // 種別、ベンダー番号、コーデック番号を一つの値で受け渡す。
@@ -1275,6 +1313,11 @@ void installTargets() noexcept {
         installDiagnostic("avdtSetconfigRej", targets.avdtSetconfigRej, avdtSetconfigRejHook, originalAvdtRej, tx);
         installDiagnostic("avdtSetconfigRsp", targets.avdtSetconfigRsp, avdtSetconfigRspHook, originalAvdtRsp, tx);
       }
+      if (targets.hasLeAudioPreferredMatch()) {
+        installDiagnostic("leAudioPreferredMatch", targets.leAudioPreferredMatch,
+                          leAudioPreferredMatchHook, originalLeAudioPreferredMatch, tx);
+        leAudioPrefMatchReady = originalLeAudioPreferredMatch.load() != nullptr;
+      }
       attemptPlaybackHooks();
       return;
     }
@@ -1377,6 +1420,12 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureSink(
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureLeAudio(
+    JNIEnv *, jclass, jboolean enabled) {
+  leAudioEnabled = enabled != JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxAdaptive(
     JNIEnv *, jclass, jboolean enable) {
   unlockAptxAdaptive = enable;
@@ -1448,7 +1497,9 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "sink_opus_hits=%llu;sink_supported=%d;sink_codec_hits=%llu"
       ";sink_aac_hits=%llu;sink_decoder=%d;sink_aac_decoder_hits=%llu"
       ";sink_aac_ctor=%d;sink_aac_ctor_hits=%llu"
-      ";aptx_ad_lossless_hits=%llu;aptx_ad_rate=%d;aptx_ad_qhs=%d;"
+      ";aptx_ad_lossless_hits=%llu;aptx_ad_rate=%d;aptx_ad_qhs=%d"
+      ";le_pref_match_ready=%d;le_pref_match_hits=%" PRIu64 ";rva_le_pref_match=0x%" PRIxPTR
+      ";le_ase_stride=0x%zx;le_req_stride=0x%zx;"
       "rva_avdt_prs=0x%llx;rva_avdt_bld=0x%llx;rva_avdt_rej=0x%llx;rva_avdt_rsp=0x%llx;"
       "aptx_ad_prs_hits=%llu;aptx_ad_bld_hits=%llu;aptx_ad_setpeer_ok=%llu;aptx_ad_setpeer_fail=%llu;"
       "aptx_ad_setcfg_ok=%llu;aptx_ad_setcfg_fail=%llu;"
@@ -1517,6 +1568,8 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       static_cast<unsigned long long>(sinkAacDecoderHits.load()), active && hasAacSinkCtor(),
       static_cast<unsigned long long>(sinkAacCtorHits.load()),
       static_cast<unsigned long long>(aptxAdLosslessHits.load()), aptxAdRate.load(), diag.qhsActive,
+      leAudioPrefMatchReady.load(), leAudioPrefMatchHits.load(), static_cast<uintptr_t>(rva(scan.leAudioPreferredMatch)),
+      scan.leAudioAseStride, scan.leAudioReqStride,
       rva(scan.avdtMsgPrsCfg ? scan.avdtMsgPrsCfg : ad.avdtMsgPrsCfg),
       rva(scan.avdtMsgBldCfg ? scan.avdtMsgBldCfg : ad.avdtMsgBldCfg),
       rva(scan.avdtSetconfigRej ? scan.avdtSetconfigRej : ad.avdtSetconfigRej),

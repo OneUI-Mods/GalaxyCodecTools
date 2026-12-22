@@ -581,10 +581,116 @@ Image findImage() {
 
 namespace {
 void findAvdtBuilder(const Image &, Address, Candidate &);
+
+bool invalidatesLeAudioRegister(uint32_t op, unsigned reg) {
+  // 空配列などを除外する条件分岐は、分岐しない経路のレジスタを変更しない。
+  if ((op & 0xff000010) == 0x54000000 ||
+      (op & 0x7e000000) == 0x34000000 ||
+      (op & 0x7e000000) == 0x36000000) return false;
+  // スタック保護用の MRS は出力先だけを書き換える。
+  if ((op & 0xfff00000) == 0xd5300000) return (op & 31) == reg;
+  return invalidatesPage(op, reg);
+}
+
+// 無条件分岐や呼び出しを越えず、使用したレジスタを最後に定義した命令まで戻る。
+Address previousDefinition(Range fn, Address pc, unsigned reg) {
+  while (pc > fn.start) {
+    const auto op = word(pc -= 4);
+    if (invalidatesLeAudioRegister(op, reg)) return pc;
+  }
+  return 0;
+}
+
+// 別の定数の一部を混ぜないよう、同じレジスタの MOVK 3 個と MOVZ を逆順にたどる。
+uint64_t leAudioStrideFactor(Range fn, Address pc, unsigned reg) {
+  uint64_t inverse = 0;
+  unsigned parts = 0;
+  while ((pc = previousDefinition(fn, pc, reg))) {
+    const auto op = word(pc);
+    const auto part = (op >> 21) & 3;
+    if (parts & (1u << part)) return 0;
+    parts |= 1u << part;
+    inverse |= uint64_t((op >> 5) & 0xffff) << (16 * part);
+    if ((op & 0xff800000) == 0xf2800000) continue;
+    if ((op & 0xff800000) != 0xd2800000 || parts != 15 || !(inverse & 1)) return 0;
+    // 奇数の逆元は 1 ビットから始め、反復ごとに正しいビット数を倍にする。
+    uint64_t factor = 1;
+    for (int i = 0; i < 6; ++i) factor *= 2 - inverse * factor;
+    return factor;
+  }
+  return 0;
+}
+
+// ASR の出力を消費する MUL だけを使う。乗算がなければ要素サイズは 2 のべき乗。
+size_t leAudioStride(Range fn, Address shiftPc) {
+  const auto shift = (word(shiftPc) >> 16) & 63;
+  const auto reg = word(shiftPc) & 31;
+  if (shift < 3 || shift > 12 || reg == 31) return 0;
+  uint64_t factor = 0;
+  for (auto pc = shiftPc + 4; pc < fn.end; pc += 4) {
+    const auto op = word(pc);
+    const auto left = (op >> 5) & 31, right = (op >> 16) & 31;
+    if ((op & 0xffe0fc00) == 0x9b007c00 && (left == reg || right == reg)) {
+      const auto other = left == reg ? right : left;
+      if (other == 31 || other == reg || (op & 31) == 31) return 0;
+      const auto next = leAudioStrideFactor(fn, pc, other);
+      if (!next || next > (0x1000u >> shift) || (factor && factor != next)) return 0;
+      factor = next;
+    }
+    if (invalidatesLeAudioRegister(op, reg)) break;
+  }
+  const auto stride = (factor ? factor : 1) << shift;
+  // ポインタを進める ADD と照合する。文字列アドレスを作る ADRP + ADD は除外する。
+  for (auto pc = shiftPc + 4; pc < fn.end; pc += 4) {
+    const auto op = word(pc);
+    const auto dest = op & 31;
+    if ((op & 0xff800000) != 0x91000000 || dest == 31 || dest != ((op >> 5) & 31)) continue;
+    const auto increment = ((op >> 10) & 4095) << ((op & (1u << 22)) ? 12 : 0);
+    if (increment != stride) continue;
+    const auto previous = previousDefinition(fn, pc, dest);
+    if (!previous || (word(previous) & 0x9f000000) != 0x90000000) return stride;
+  }
+  return 0;
+}
+
+void resolveLeAudioPreferredMatch(const Image &image, Targets &out) {
+  if (!out.leAudioPreferredMatch) return;
+  // S26 Ultra の約 0x410 バイトの関数で、ループ末尾の加算まで照合する。
+  const auto fn = functionRange(image, out.leAudioPreferredMatch, scanWindow);
+  out.leAudioPreferredMatch = 0;
+  Candidate strides[2]{};
+  for (auto pc = fn.start; pc < fn.end; pc += 4) {
+    const auto shift = word(pc);
+    if ((shift & 0xffc0fc00) != 0x9340fc00) continue;
+    const auto diff = (shift >> 5) & 31;
+    const auto subPc = previousDefinition(fn, pc, diff);
+    if (diff == 31 || !subPc || (word(subPc) & 0xffe0fc00) != 0xcb000000) continue;
+    const auto begin = (word(subPc) >> 16) & 31, end = (word(subPc) >> 5) & 31;
+    if (begin == end || begin == 31 || end == 31) continue;
+    // end - begin の両辺は、元の x0 または x1 から同時に読み込まれたものに限る。
+    const auto load = previousDefinition(fn, subPc, begin);
+    if (!load || load != previousDefinition(fn, subPc, end)) continue;
+    const auto pair = word(load);
+    const auto argument = (pair >> 5) & 31;
+    if ((pair & 0xfffffc1f) != (0xa9400000 | (end << 10) | begin) ||
+        argument > 1 || previousDefinition(fn, load, argument)) continue;
+    const auto stride = leAudioStride(fn, pc);
+    if (!stride) return;
+    strides[argument].record(stride);
+  }
+  out.leAudioPreferredMatch = fn.start;
+  out.leAudioAseStride = strides[0].unique();
+  out.leAudioReqStride = strides[1].unique();
+  if (!out.hasLeAudioPreferredMatch()) {
+    out.leAudioPreferredMatch = 0;
+    out.leAudioAseStride = out.leAudioReqStride = 0;
+  }
+}
 }
 
 Targets resolve(const Image &image) {
   Candidate parser{}, builder{}, rejection{}, response{};
+  Candidate preferredMatch{};
   Targets result{};
   Address opusStart{};
   uint32_t anchorGates{}, supportedGates{};
@@ -594,10 +700,12 @@ Targets resolve(const Image &image) {
     if (!segment.start)
       break;
     Address start = 0;
+    bool hasMatchName = false, hasMatchLog = false;
     unsigned mask = 0;
     for (Address pc = segment.start; segment.contains(pc, 8); pc += 4) {
       if (isPrologue(segment, pc)) {
         start = pc;
+        hasMatchName = hasMatchLog = false;
         mask = 0;
       }
       Address addPc{};
@@ -610,6 +718,13 @@ Targets resolve(const Image &image) {
         if (label == "avdt_msg_prs_cfg") parser.record(start);
         if (label == "avdt_scb_hdl_setconfig_rej") rejection.record(start);
         if (label == "avdt_scb_hdl_setconfig_rsp") response.record(start);
+        // 同一関数内の名前と診断文を順不同で照合し、必須マスクとは独立に候補を絞る。
+        if (label == "IsAseConfigMatchedWithPreferredRequirements") hasMatchName = true;
+        if (label.find("Channel count not supported") != std::string_view::npos ||
+            label.find("Ase cfg: Octets per frame={}") != std::string_view::npos ||
+            label.find("Missing sampling frequencies capability") != std::string_view::npos)
+          hasMatchLog = true;
+        if (hasMatchName && hasMatchLog) preferredMatch.record(start);
       }
       if (direct) continue;
       if (label.empty()) continue;
@@ -709,6 +824,8 @@ Targets resolve(const Image &image) {
   result.avdtMsgBldCfg = optional(builder);
   result.avdtSetconfigRej = optional(rejection);
   result.avdtSetconfigRsp = optional(response);
+  result.leAudioPreferredMatch = optional(preferredMatch);
+  resolveLeAudioPreferredMatch(image, result);
   return result;
 }
 

@@ -59,6 +59,169 @@ uint32_t condition(Address pc, Address dest, unsigned cond) {
   return 0x54000000 | ((((dest - pc) >> 2) & 0x7ffff) << 5) | cond;
 }
 
+void checkLeAudioPreferredMatch() {
+  constexpr char name[] = "IsAseConfigMatchedWithPreferredRequirements";
+  constexpr uint32_t nop = 0xd503201f;
+  Fixture f;
+  f.source();
+  const auto core = f.scan();
+  const auto start = f.next();
+  f.emit(paciasp);
+  f.emit(0xd53bd048); // スタック保護用のスレッドポインタを取得する。
+  const auto load = f.used;
+  f.emit(0xa9402408); // x0 から x8、x9 に読み込む。
+  f.emit(0xa9402c2a); // x1 から x10、x11 に読み込む。
+  f.emit(0xcb080129);
+  f.emit(0xcb0a016a);
+  // 実機の二つの逆数を交互に組み立て、乗算のオペランドの順序も入れ替える。
+  const auto constants = f.used;
+  for (unsigned part = 0; part < 4; ++part) {
+    const auto move = (part ? 0xf2800000u : 0xd2800000u) | (part << 21);
+    f.emit(move | (((0xd37a6f4de9bd37a7ULL >> (16 * part)) & 0xffff) << 5) | 12);
+    f.emit(move | (((0x8f9c18f9c18f9c19ULL >> (16 * part)) & 0xffff) << 5) | 13);
+  }
+  const auto shift = f.used;
+  f.emit(0x9345fd29);
+  f.emit(0x9344fd4a);
+  f.emit(0x9b0c7d29);
+  f.emit(0x9b0a7daa);
+  const auto increment = f.used;
+  f.emit(0x9100037b | (0x2e0 << 10));
+  f.emit(0x9100039c | (0x290 << 10));
+  f.reference(name);
+  const auto expectMissing = [&] {
+    const auto t = f.scan();
+    assert(!t.leAudioPreferredMatch && !t.leAudioAseStride && !t.leAudioReqStride);
+    assert(t.foundMask == core.foundMask && t.conflictMask == core.conflictMask && t.supported == core.supported);
+  };
+  expectMissing();
+  f.reference("Ase cfg: Octets per frame={}");
+  const auto t = f.scan();
+  assert(t.hasLeAudioPreferredMatch() && t.leAudioPreferredMatch == start);
+  assert(t.leAudioAseStride == 0x2e0 && t.leAudioReqStride == 0x290);
+  assert(t.foundMask == core.foundMask && t.conflictMask == core.conflictMask);
+  for (auto index : {load, load + 1, load + 2, load + 3, constants, constants + 7,
+                     shift, shift + 1, shift + 2, shift + 3, increment, increment + 1}) {
+    const auto saved = f.code[index];
+    f.code[index] = nop;
+    expectMissing();
+    f.code[index] = saved;
+  }
+  f.code[constants] ^= 1u << 5; // 偶数に変更する。
+  expectMissing();
+  f.code[constants] ^= 1u << 5;
+  f.code[load + 1] ^= 1u << 5; // 両方を x0 から読み込む。
+  expectMissing();
+  f.code[load + 1] ^= 1u << 5;
+
+  // 乗算のない場合も、両端のサイズとシフト付きの加算を照合する。
+  f.code[shift] = 0x9347fd29;
+  f.code[shift + 1] = 0x934cfd4a;
+  f.code[shift + 2] = f.code[shift + 3] = nop;
+  f.code[increment] = 0x9100037b | (0x80 << 10);
+  f.code[increment + 1] = 0x9140039c | (1 << 10);
+  const auto powers = f.scan();
+  assert(powers.hasLeAudioPreferredMatch() && powers.leAudioAseStride == 0x80 && powers.leAudioReqStride == 0x1000);
+  const auto savedSize = f.used;
+  f.emit(0xa9402408);
+  f.emit(0xcb080129);
+  f.emit(0x9348fd29);
+  f.emit(0x9100037b | (0x100 << 10));
+  expectMissing(); // x0 のサイズが一意に決まらない。
+  f.used = savedSize;
+  f.emit(paciasp);
+  f.reference("Channel count not supported");
+  assert(f.scan().hasLeAudioPreferredMatch());
+  f.reference(name);
+  expectMissing(); // 同じ診断文と関数名の組が別の関数にもある。
+}
+
+void checkS26UltraPreferredMatch() {
+  constexpr uint32_t nop = 0xd503201f;
+  Fixture f;
+  const auto start = f.next();
+  const auto padTo = [&](size_t offset) {
+    while (f.next() < start + offset) f.emit(nop);
+  };
+  // S26 Ultra の 0x56ef40 を基準に、空配列と要素数不一致の分岐先をそろえる。
+  const auto earlyReturn = start + 0x35c;
+  f.emit(paciasp);
+  padTo(0x34);
+  f.emit(0xa9402408); // x0 から x8、x9 に読み込む。
+  f.emit(0x381bc3a2); // w2 をスタックに退避する。
+  f.emit(0xeb09011f);
+  const auto emptyCheck = f.used;
+  f.emit(condition(f.next(), earlyReturn, 0));
+  f.emit(0xa9402c2a); // x1 から x10、x11 に読み込む。
+  f.emit(0xaa0103f3);
+  f.emit(0xeb0b015f);
+  f.emit(condition(f.next(), earlyReturn, 0));
+  // x23 と x24 の逆数を組み立てる途中で、各配列の差分を求めてシフトする。
+  f.emit(0xd286f4f7);
+  f.emit(0xd2938338);
+  f.emit(0xcb080129); // x9 から x8 を引く。
+  f.emit(0xf2bd37b7);
+  f.emit(0xcb0a016a); // x11 から x10 を引く。
+  f.emit(0xf2b831f8);
+  f.emit(0x9345fd29); // x9 を 5 ビット算術右シフトする。
+  f.emit(0xf2cde9b7);
+  f.emit(0x9344fd4a); // x10 を 4 ビット算術右シフトする。
+  f.emit(0xf2c31f38);
+  f.emit(0xf2fa6f57);
+  f.emit(0xf2f1f398);
+  f.emit(0x9b177d29); // x9 に x23 を掛ける。
+  f.emit(0x9b187d4a); // x10 に x24 を掛ける。
+  f.emit(0xeb0a013f);
+  f.emit(condition(f.next(), earlyReturn, 1));
+
+  // 呼び出し後に再利用された x0 は元の引数として扱わない。
+  f.emit(call(f.next(), start + 0x410));
+  f.emit(0xa9402408);
+  f.emit(0xcb080129);
+  f.emit(0x9348fd29);
+  f.emit(0x9100037b | (0x100 << 10));
+  // 関数後半にループ末尾の加算がある場合も照合する。
+  padTo(0x300);
+  f.emit(0x9100037b | (0x2e0 << 10));
+  const auto reqIncrement = f.used;
+  constexpr uint32_t addReq = 0x9100039c | (0x290 << 10);
+  f.emit(addReq);
+  padTo(0x35c);
+  f.reference("Channel count not supported");
+  f.reference("IsAseConfigMatchedWithPreferredRequirements");
+  padTo(0x400);
+  f.reference("Ase cfg: Octets per frame={}");
+  padTo(0x410);
+  f.emit(paciasp);
+  f.emit(addReq);
+  f.emit(0xd65f03c0);
+
+  const auto expectMatch = [&] {
+    const auto t = f.scan();
+    assert(t.hasLeAudioPreferredMatch() && t.leAudioPreferredMatch == start);
+    assert(t.leAudioAseStride == 0x2e0 && t.leAudioReqStride == 0x290);
+  };
+  const auto expectMissing = [&] {
+    const auto t = f.scan();
+    assert(!t.leAudioPreferredMatch && !t.leAudioAseStride && !t.leAudioReqStride);
+  };
+  expectMatch();
+  f.code[reqIncrement] = nop;
+  expectMissing(); // 隣の関数にある同じ加算は使わない。
+  f.code[reqIncrement] = addReq;
+  // x9 を検査する条件分岐でも、読み込んだ値はそのまま使える。
+  for (auto op : {0xb40018e9u, 0x350018e9u, 0x360018e9u, 0x370018e9u}) {
+    f.code[emptyCheck] = op;
+    expectMatch();
+  }
+  // 無条件分岐、復帰、呼び出し、実際の上書きでは探索を止める。
+  for (auto op : {0x14000002u, 0xd61f0100u, 0xd65f03c0u, 0x94000002u, 0xd63f0100u,
+                  0xaa0103e9u, 0xaa0003e1u}) {
+    f.code[emptyCheck] = op;
+    expectMissing();
+  }
+}
+
 void checkInlineTree(bool split) {
   Fixture f;
   const auto alloc = f.next();
@@ -1105,6 +1268,8 @@ void checkAdaptive() {
 }
 
 int main() {
+  checkLeAudioPreferredMatch();
+  checkS26UltraPreferredMatch();
   checkInlineTree(false);
   checkInlineTree(true);
   checkInlineLegacy();

@@ -86,7 +86,7 @@ internal class A2dpSymbols(private val loader: ClassLoader) {
     fun getAdapterService(service: Any? = null, helper: Any? = null): Any? =
         helper.profileField("mAdapterService") ?: service.profileCall("getAdapterService")
             ?: service.profileField("mAdapterService")
-            ?: runCatching { optionalMethod(ADAPTER, "getAdapterService", null, static = true)?.invoke(null) }.getOrNull()
+            ?: loader.adapterService()
 
     fun currentPeerCodec() = optionalMethod(A2dpTarget.STATUS.className, "isCurrentPeerCodec",
         java.lang.Boolean.TYPE, BluetoothDevice::class.java, Integer.TYPE, BluetoothCodecConfig::class.java)

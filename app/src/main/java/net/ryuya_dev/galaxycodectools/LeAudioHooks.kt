@@ -1,17 +1,25 @@
 package net.ryuya_dev.galaxycodectools
 
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
 import android.content.Context
+import android.media.AudioManager
 import android.os.Handler
+import android.os.ParcelUuid
+import android.os.SystemClock
 import io.github.libxposed.api.XposedInterface.Chain
 import java.lang.ref.WeakReference
 import java.lang.reflect.Array as ReflectArray
 import java.lang.reflect.Executable
 import java.lang.reflect.Method
+import java.util.concurrent.ConcurrentHashMap
 
 private const val CONFIG = "android.bluetooth.BluetoothLeAudioCodecConfig"
 private const val PACKAGE = "com.android.bluetooth.le_audio."
 private const val NATIVE = "LeAudioNativeInterface"
+private const val LE_AUDIO_FALLBACK_MS = 1_500L
+private const val GROUP_STREAM_STATUS_IDLE = 0
+private const val GROUP_STREAM_STATUS_STREAMING = 1
 
 /** 初期化の引数は OS によって異なる。設定配列を含む最短の候補を宣言メソッドの取得順で選ぶ。 */
 internal class LeAudioInit(methods: Array<Method>, arrayType: Class<*>) {
@@ -31,6 +39,280 @@ internal fun leAudioInitCallers(service: Class<*>): List<Executable> =
 internal fun leAudioGameCallers(service: Class<*>): List<Executable> =
     service.declaredMethods.filter { it.name == "processGameImportanceChange" || it.name == "onUidImportance" }
 
+internal fun leAudioPolicyCallers(phonePolicy: Class<*>?, service: Class<*>?): List<Executable> {
+    fun callers(owner: Class<*>?, name: String) =
+        runCatching { owner?.declaredMethods?.filter { it.name == name } }.getOrNull().orEmpty()
+    return callers(phonePolicy, "processInitProfilePriorities") + callers(service, "deviceConnected")
+}
+
+private fun Any?.uuidStrings(): List<String> = when (this) {
+    is Array<*> -> mapNotNull { it?.toString() }
+    is Iterable<*> -> mapNotNull { it?.toString() }
+    else -> emptyList()
+}
+
+// 同じ機器への再要求でも、前の要求でキューに入った通知やタイマーを区別する。
+internal class PendingLeAudioProbe(
+    private val address: String, startedAt: Long, private val onTimeout: (PendingLeAudioProbe) -> Unit,
+) : Runnable {
+    private val deadline = startedAt + LE_AUDIO_PROBE_TIMEOUT_MS
+
+    fun expired(now: Long) = now >= deadline
+
+    fun accepts(deviceAddress: String, uuidStrings: Iterable<String>, now: Long) =
+        address == deviceAddress && !expired(now) && LeAudioPolicy.hasLeAudioUuid(uuidStrings)
+
+    override fun run() = onTimeout(this)
+}
+
+/** 切替前から再生再開直後まで、同じグループへの連続した要求を一度のミュートにまとめる。 */
+internal class LeAudioSwitchMuteController(
+    private val postDelayed: (Runnable, Long) -> Boolean,
+    private val removeCallbacks: (Runnable) -> Unit,
+    private val isStreaming: (Int) -> Boolean,
+    private val canMute: (Int) -> Boolean,
+    private val shouldUnmute: (Int) -> Boolean,
+    private val sendMute: (Int) -> Boolean,
+    private val sendUnmute: (Int, String) -> Unit,
+) {
+    companion object {
+        const val PRE_SWITCH_MUTE_DELAY_MS = 70L
+        const val POST_STREAM_UNMUTE_DELAY_MS = 70L
+        const val NO_RECONFIG_UNMUTE_TIMEOUT_MS = 600L
+        const val MAX_MUTE_DURATION_MS = 1_800L
+    }
+
+    private enum class Phase { WAITING_PRE_DELAY, WAITING_RECONFIG, WAITING_POST_DELAY }
+
+    // 取り消し時点で既に取り出された古いタイマーは、同じグループの次の切替にも作用させない。
+    private inner class Timer {
+        private var pending: Runnable? = null
+
+        fun cancel() {
+            val timer = pending ?: return
+            pending = null
+            removeCallbacks(timer)
+        }
+
+        fun schedule(delay: Long, action: () -> Unit): Boolean {
+            cancel()
+            val timer = object : Runnable {
+                override fun run() {
+                    synchronized(this@LeAudioSwitchMuteController) {
+                        if (pending !== this) return
+                        pending = null
+                        action()
+                    }
+                }
+            }
+            pending = timer
+            if (postDelayed(timer, delay)) return true
+            pending = null
+            return false
+        }
+    }
+
+    private val preDelay = Timer()
+    private val postDelay = Timer()
+    private val noReconfig = Timer()
+    private val maxTimeout = Timer()
+    private var mutedGroupId: Int? = null
+    private var phase: Phase? = null
+    private var sawIdleOrReconfig = false
+    private var pendingExecute: (() -> Unit)? = null
+
+    @Synchronized fun isWaitingForSwitch(groupId: Int) =
+        mutedGroupId == groupId && phase == Phase.WAITING_PRE_DELAY
+
+    @Synchronized fun beginSwitch(groupId: Int, execute: () -> Unit) {
+        if (mutedGroupId != null && mutedGroupId != groupId) release("group_changed")
+        if (mutedGroupId == groupId) {
+            if (phase == Phase.WAITING_PRE_DELAY) {
+                pendingExecute = execute
+                return
+            }
+            postDelay.cancel()
+            noReconfig.cancel()
+            executeSwitch(execute)
+            if (mutedGroupId == groupId && !scheduleMaximum()) release("schedule_failed")
+            return
+        }
+        if (!isStreaming(groupId) || !canMute(groupId) || !sendMute(groupId)) {
+            execute()
+            return
+        }
+        mutedGroupId = groupId
+        phase = Phase.WAITING_PRE_DELAY
+        sawIdleOrReconfig = false
+        pendingExecute = execute
+        if (!scheduleMaximum() || !preDelay.schedule(PRE_SWITCH_MUTE_DELAY_MS, ::executePending)) {
+            release("schedule_failed")
+            execute()
+        }
+    }
+
+    private fun scheduleMaximum() = maxTimeout.schedule(MAX_MUTE_DURATION_MS) { release("max_timeout") }
+
+    private fun executePending() {
+        val execute = pendingExecute ?: return
+        pendingExecute = null
+        executeSwitch(execute)
+    }
+
+    private fun executeSwitch(execute: () -> Unit) {
+        phase = Phase.WAITING_RECONFIG
+        sawIdleOrReconfig = false
+        execute()
+        // 送信中に同期的に再構成が始まった場合や、送信不要で解除された場合は予約しない。
+        if (phase == Phase.WAITING_RECONFIG && !sawIdleOrReconfig &&
+            !noReconfig.schedule(NO_RECONFIG_UNMUTE_TIMEOUT_MS) { release("no_reconfig") }) {
+            release("schedule_failed")
+        }
+    }
+
+    @Synchronized fun onCodecConfigChanged(groupId: Int) {
+        if (mutedGroupId != groupId || phase != Phase.WAITING_RECONFIG) return
+        sawIdleOrReconfig = true
+        noReconfig.cancel()
+    }
+
+    @Synchronized fun onGroupStreamStatus(groupId: Int, streaming: Boolean) {
+        if (mutedGroupId != groupId || phase != Phase.WAITING_RECONFIG) return
+        if (!streaming) {
+            onCodecConfigChanged(groupId)
+        } else if (sawIdleOrReconfig) {
+            phase = Phase.WAITING_POST_DELAY
+            if (!postDelay.schedule(POST_STREAM_UNMUTE_DELAY_MS) { release("stream_resumed") }) {
+                release("stream_resumed")
+            }
+        }
+    }
+
+    @Synchronized fun release(reason: String) {
+        val groupId = mutedGroupId ?: return
+        preDelay.cancel()
+        postDelay.cancel()
+        noReconfig.cancel()
+        maxTimeout.cancel()
+        pendingExecute = null
+        mutedGroupId = null
+        phase = null
+        sawIdleOrReconfig = false
+        if (shouldUnmute(groupId)) sendUnmute(groupId, reason)
+    }
+}
+
+// 同じ接続と設定で試す候補を最初の要求時に固定し、以後は現在の構成より上の候補だけを残す。
+internal class LeAudioPreferenceQueue(
+    candidates: List<LeAudioCodecSpec>,
+    private val postDelayed: (Runnable, Long) -> Boolean,
+    private val removeCallbacks: (Runnable) -> Unit,
+) {
+    private val ordered = candidates.toList()
+    private var position = 0
+    private var target: LeAudioCodecSpec? = null
+    private var pending: Runnable? = null
+    @Volatile private var finished = false
+
+    @Synchronized fun cancel() {
+        finished = true
+        pending?.let(removeCallbacks)
+        pending = null
+    }
+
+    fun confirm(current: LeAudioCodecSpec?) {
+        if (target?.matchesCurrent(current) == true) cancel()
+    }
+
+    private fun nextIndex(candidates: List<LeAudioCodecSpec>) = (position until ordered.size).firstOrNull { index ->
+        candidates.any { ordered[index].matchesCurrent(it) }
+    }
+
+    // ミュート前の確認では、候補の消費も反映待ちの解除も行わない。
+    fun hasNext(candidates: List<LeAudioCodecSpec>) = !finished && pending == null && nextIndex(candidates) != null
+
+    @Synchronized fun finishIfExhausted(candidates: List<LeAudioCodecSpec>): Boolean {
+        if (finished || pending != null || nextIndex(candidates) != null) return false
+        cancel()
+        return target != null
+    }
+
+    // 反映待ちの間に選択可能な構成が再通知されても、待ち時間を変えずに次の候補を保留する。
+    fun advance(
+        candidates: List<LeAudioCodecSpec>, send: (LeAudioCodecSpec) -> Unit,
+        exhausted: () -> Unit, retry: () -> Unit,
+    ) {
+        if (finished || pending != null) return
+        val index = nextIndex(candidates)
+        if (index == null) {
+            if (finishIfExhausted(candidates)) exhausted()
+            return
+        }
+        position = index + 1
+        val next = ordered[index]
+        target = next
+        send(next)
+        val scheduled = synchronized(this) {
+            if (finished) return
+            val timer = object : Runnable {
+                override fun run() {
+                    synchronized(this@LeAudioPreferenceQueue) {
+                        if (pending !== this) return
+                        pending = null
+                    }
+                    retry()
+                }
+            }
+            pending = timer
+            postDelayed(timer, LE_AUDIO_FALLBACK_MS)
+        }
+        if (!scheduled) {
+            cancel()
+            exhausted()
+        }
+    }
+}
+
+// 接続が切れてもサービスの保存設定は残る。消去済みのグループには同じ要求を繰り返さない。
+internal class LeAudioPreferenceState {
+    private val requested = mutableSetOf<Int>()
+    private val cleared = mutableSetOf<Int>()
+    private var clearPending = false
+
+    @Synchronized fun modeChanged(wasEnabled: Boolean, enabled: Boolean) {
+        if (enabled) {
+            clearPending = false
+            cleared.clear()
+        } else if (wasEnabled) {
+            clearPending = true
+        }
+    }
+
+    @Synchronized fun sent(groupId: Int) {
+        requested.add(groupId)
+        cleared.remove(groupId)
+    }
+
+    @Synchronized fun needsClear(groupId: Int): Boolean {
+        if (groupId in cleared) clearPending = false
+        return clearPending || groupId in requested
+    }
+
+    @Synchronized fun cleared(groupId: Int) {
+        requested.remove(groupId)
+        cleared.add(groupId)
+        clearPending = false
+    }
+
+    @Synchronized fun reloadState() = arrayOf(requested.toIntArray(), cleared.toIntArray(), clearPending)
+
+    @Synchronized fun restore(previous: Array<*>) {
+        (previous.getOrNull(0) as? IntArray)?.let { requested.addAll(it.toList()) }
+        (previous.getOrNull(1) as? IntArray)?.let { cleared.addAll(it.toList()) }
+        if (previous.getOrNull(2) == true) clearPending = true
+    }
+}
+
 internal fun leAudioGameMethod(owner: Class<*>): Method? = try {
     owner.getDeclaredMethod("setInGame", java.lang.Boolean.TYPE)
 } catch (_: NoSuchMethodException) {
@@ -42,6 +324,32 @@ internal fun leAudioHookStatus(installed: Int, hasSetInGame: Boolean): String = 
     0 -> "unmatched"
     (if (hasSetInGame) 5 else 4) -> "installed"
     else -> "partial"
+}
+
+// 診断ログの 1 行上限を超える場合も、個々の構成を途中で分断しない。
+internal fun leAudioSelectableLines(
+    id: Int, outputs: List<LeAudioCodecSpec>, inputs: List<LeAudioCodecSpec>,
+): List<String> = buildList {
+    val out = mutableListOf<String>()
+    val input = mutableListOf<String>()
+    var length = 0
+    fun flush() {
+        add("group=$id out=[${out.joinToString(", ")}] in=[${input.joinToString(", ")}]")
+        out.clear()
+        input.clear()
+        length = 0
+    }
+    fun collect(values: List<LeAudioCodecSpec>, destination: MutableList<String>) {
+        for (value in values) {
+            val detail = LeAudioPolicy.formatCodecDetailed(value)
+            if (length + detail.length > 900) flush()
+            destination.add(detail)
+            length += detail.length + 2
+        }
+    }
+    collect(outputs, out)
+    collect(inputs, input)
+    flush()
 }
 
 // 非公開の型を直接参照せず、対象プロセスのクラスローダーで解決する。
@@ -99,41 +407,57 @@ internal class LeAudioHooks(
     private val context: Context,
     private val loader: ClassLoader,
     private val handler: Handler,
-    private val publish: () -> Unit,
+    private val publish: (groupId: Int?) -> Unit,
 ) {
     companion object {
         const val ACTIVE_CHANGED = "android.bluetooth.action.LE_AUDIO_ACTIVE_DEVICE_CHANGED"
     }
 
-    private data class Group(
+    private inner class Group(
         val id: Int,
         val input: Any? = null,
         val output: Any? = null,
         val inputs: Array<*>? = null,
         val outputs: Array<*>? = null,
-    )
-
-    // 設定と要求履歴を一緒に差し替え、反映待ちの間に届いた通知でも二重送信を防ぐ。
-    private class Preferences(val settings: CodecSettings) {
-        val attempts = LeAudioPreferenceAttempts()
+    ) {
+        val currentInput = input?.let { configs.read(it) }
+        val currentOutput = output?.let { configs.read(it) }
+        val selectableInputs = inputs?.let { configs.list(it) }.orEmpty()
+        val selectableOutputs = outputs?.let { configs.list(it) }.orEmpty()
     }
 
     private val configs by lazy { LeAudioConfigs(loader) }
     private val ownGameCall = ThreadLocal<Boolean>()
-    @Volatile private var preferences = Preferences(CodecSettings(masterEnabled = false))
-    private val settings get() = preferences.settings
+    @Volatile private var settings = CodecSettings(masterEnabled = false)
+    private val preferenceState = LeAudioPreferenceState()
+    @Volatile private var fallback: LeAudioPreferenceQueue? = null
+    @Volatile private var lastSwitchSettings: CodecSettings? = null
     @Volatile private var retired = false
     @Volatile private var status = "unmatched"
     @Volatile private var summary = ""
     private val groups = mutableMapOf<Int, Group>()
     @Volatile private var selected: Group? = null
     @Volatile private var native = WeakReference<Any>(null)
+    private val streamingGroups: MutableSet<Int> = ConcurrentHashMap.newKeySet()
+    private val switchMute = LeAudioSwitchMuteController(
+        postDelayed = handler::postDelayed,
+        removeCallbacks = handler::removeCallbacks,
+        isStreaming = { isGroupStreaming(native.get().profileField("mService") ?: leAudioService(), it) },
+        canMute = ::canMuteGroup,
+        shouldUnmute = ::shouldUnmuteGroup,
+        sendMute = { sendVcpMute(it, mute = true, reason = "switch") },
+        sendUnmute = { groupId, reason -> sendVcpMute(groupId, mute = false, reason = reason) },
+    )
     @Volatile private var inGame: Boolean? = null
     @Volatile private var gameRequested = false
     @Volatile private var offloadTypes: List<Int>? = null
     @Volatile private var gameMethod: Method? = null
+    @Volatile private var policyHooksInstalled = false
+    @Volatile private var pendingProbe: PendingLeAudioProbe? = null
+    private var probeState: String? = null
 
     private val CodecSettings.gameMode get() = leAudioActive && leAudioMode == LeAudioMode.LOW_LATENCY
+    private val CodecSettings.usePreference get() = leAudioActive && leAudioMode != LeAudioMode.AUTO
 
     fun stateSummary() = summary.ifEmpty { status }
 
@@ -141,11 +465,14 @@ internal class LeAudioHooks(
     fun reloadState(): Array<Any?> {
         val group = selected
         return arrayOf(native.get(), inGame, gameRequested, group?.id, group?.input, group?.output,
-            group?.inputs, group?.outputs, offloadTypes?.toIntArray())
+            group?.inputs, group?.outputs, offloadTypes?.toIntArray(), preferenceState.reloadState(), settings.usePreference)
     }
 
     fun retire() {
         retired = true
+        // ホット更新ではこの直後にハンドラーの予約がすべて破棄される。
+        clearActiveGroup("retired")
+        cancelPendingProbe()
         native.clear()
     }
 
@@ -169,30 +496,58 @@ internal class LeAudioHooks(
         val group = selected
         val current = settings
         val next = LeAudioPolicy.formatStateSummary(
-            status, group?.id, group?.output?.let { configs.read(it) },
-            group?.outputs?.let { configs.list(it) }.orEmpty(), current.leAudioMode, inGame,
-            current.leAudioActive, group?.input?.let { configs.read(it) }, offloadTypes,
+            status, group?.id, group?.currentOutput, group?.selectableOutputs.orEmpty(), current.leAudioMode, inGame,
+            current.leAudioActive, group?.currentInput, offloadTypes,
+            policyBypass = current.leAudioActive && policyHooksInstalled, probeState = probeState,
         )
         if (next != summary && !retired) {
             summary = next
-            publish()
+            publish(group?.id)
         }
     }
 
-    fun apply(newSettings: CodecSettings) {
+    @Synchronized fun apply(newSettings: CodecSettings) {
         val old = settings
         if (old.leAudioActive == newSettings.leAudioActive && old.leAudioMode == newSettings.leAudioMode &&
             old.leAudioUnlockOpus == newSettings.leAudioUnlockOpus) return
-        preferences = Preferences(newSettings)
-        post("apply") { native.get()?.let { reconcile(it) } }
+        cancelFallback()
+        preferenceState.modeChanged(old.usePreference, newSettings.usePreference)
+        lastSwitchSettings = null
+        settings = newSettings
+        post("apply") {
+            if (settings !== newSettings) return@post
+            if (!newSettings.leAudioActive && pendingProbe != null) {
+                cancelPendingProbe()
+                probeState = "disabled"
+            }
+            val instance = native.get() ?: if (old.usePreference && !newSettings.usePreference) {
+                leAudioService().profileField("mNativeInterface")
+            } else null
+            if (instance == null) {
+                switchMute.release("idle")
+                return@post
+            }
+            remember(instance)
+            reconcile(instance, fromApply = true)
+        }
     }
 
-    fun bluetoothOff() = post("off") { reset() }
+    fun bluetoothOff() = post("off") {
+        cancelPendingProbe()
+        probeState = null
+        reset("bluetooth_off")
+    }
 
-    private fun reset() {
-        groups.clear()
+    private fun clearActiveGroup(reason: String) {
+        switchMute.release(reason)
+        streamingGroups.clear()
+        cancelFallback()
         selected = null
-        preferences.attempts.reset()
+    }
+
+    private fun reset(reason: String = "reset") {
+        clearActiveGroup(reason)
+        groups.clear()
         native.clear()
         inGame = null
         gameRequested = false
@@ -201,17 +556,45 @@ internal class LeAudioHooks(
 
     fun activeDeviceChanged(connected: Boolean) = post("active") {
         if (!connected) {
-            selected = null
-            preferences.attempts.reset()
+            clearActiveGroup("disconnected")
         } else {
-            native.get()?.let { reconcile(it) }
+            val instance = native.get() ?: leAudioService().profileField("mNativeInterface") ?: return@post
+            remember(instance)
+            reconcile(instance)
         }
+    }
+
+    @Synchronized private fun cancelFallback() {
+        fallback?.cancel()
+        fallback = null
     }
 
     private fun remember(instance: Any) {
         if (native.get() === instance) return
         reset()
         native = WeakReference(instance)
+    }
+
+    private fun updateGroup(id: Int, selectable: Boolean, input: Any?, output: Any?) {
+        val previous = groups[id]
+        if (selectable) {
+            val group = Group(id, previous?.input, previous?.output, input as? Array<*>, output as? Array<*>)
+            groups[id] = group
+            if (previous == null || group.selectableOutputs != previous.selectableOutputs ||
+                group.selectableInputs != previous.selectableInputs) {
+                leAudioSelectableLines(id, group.selectableOutputs, group.selectableInputs).forEach {
+                    context.diagnostic("leaudio.sel", it)
+                }
+            }
+        } else {
+            val group = Group(id, input, output, previous?.inputs, previous?.outputs)
+            groups[id] = group
+            if (previous == null || group.currentOutput != previous.currentOutput ||
+                group.currentInput != previous.currentInput) {
+                context.diagnostic("leaudio.cur", "group=$id out=${LeAudioPolicy.formatCodecDetailed(group.currentOutput)} " +
+                    "in=${LeAudioPolicy.formatCodecDetailed(group.currentInput)}")
+            }
+        }
     }
 
     private fun activeGroup(service: Any?, fallback: Int?): Int? {
@@ -224,37 +607,159 @@ internal class LeAudioHooks(
         return groupId.takeIf { it >= 0 }
     }
 
-    private fun reconcile(instance: Any, observed: Int? = selected?.id, request: Boolean = true) {
-        val service = instance.profileField("mService")
+    // 送信前とミュート待機後に同じ条件で判定する。候補の確定通知だけでは次の要求を送らない。
+    private inner class SwitchPlan(private val group: Group, private val current: CodecSettings, request: Boolean) {
+        val needsGame = needsGameSync(current.gameMode)
+        val needsClear = !current.usePreference && preferenceState.needsClear(group.id)
+        private val queue = fallback
+        private val requestPreference = current.usePreference && request
+
+        init {
+            if (current.usePreference) queue?.confirm(group.currentOutput)
+        }
+
+        val candidates = if (requestPreference) {
+            LeAudioPolicy.selectPreferredOutputs(group.selectableOutputs, group.currentOutput,
+                current.leAudioMode, current.leAudioUnlockOpus)
+        } else emptyList()
+        val needsPref = requestPreference && (queue?.hasNext(candidates) ?: candidates.isNotEmpty())
+        val needed get() = needsGame || needsClear || needsPref
+
+        // 最後の候補の反映待ちが終わったときだけ、従来どおり保存済みの要求を消去する。
+        fun finishFallback(instance: Any, service: Any?) {
+            if (requestPreference && queue?.finishIfExhausted(candidates) == true) {
+                clearExhaustedPreference(instance, service, group, current)
+            }
+        }
+    }
+
+    private fun reconcile(
+        instance: Any, observed: Int? = selected?.id, request: Boolean = true, retry: LeAudioPreferenceQueue? = null,
+        fromApply: Boolean = false,
+    ) {
+        val service = instance.profileField("mService") ?: leAudioService()
         val id = activeGroup(service, observed)
         val group = id?.let { groups[it] ?: Group(it) }
-        val policy = preferences
-        if (selected?.id != id) selected?.let { policy.attempts.reset(it.id) }
+        if (selected?.id != id) {
+            switchMute.release("group_changed")
+            // 新しいグループの再生通知が先に届いている場合は残す。
+            if (id == null) streamingGroups.clear() else streamingGroups.retainAll(setOf(id))
+            cancelFallback()
+        }
         selected = group
-        val current = policy.settings
-        guarded("setInGame") { syncGame(instance, current.gameMode) }
-        if (retired || !request || !current.leAudioActive || group?.outputs.isNullOrEmpty()) return
-        val output = LeAudioPolicy.selectPreferredOutput(configs.list(group.outputs), configs.read(group.output),
-            current.leAudioMode, current.leAudioUnlockOpus) ?: return
-        if (!policy.attempts.request(group.id, output)) return
-        val input = LeAudioPolicy.selectMatchingInput(configs.list(group.inputs), configs.read(group.input), output)
+        // タイマーの満了直前にサービス側の接続先や設定が変わった場合は、新しい接続先に要求を転送しない。
+        if (retired || (retry != null && retry !== fallback)) return
+        val current = settings
+        if (group == null) {
+            // ゲームモードはグループが未選択の間も従来どおり同期する。
+            if (fromApply) switchMute.release("idle")
+            guarded("setInGame") { syncGame(instance, current.gameMode) }
+            return
+        }
+        val plan = SwitchPlan(group, current, request)
+        if (current !== settings || retired) return
+        if (!plan.needed) {
+            // 遅延実行が設定通知を追い越して最新設定を送信済みなら、再生再開まで待つ。
+            if (fromApply && lastSwitchSettings !== current) switchMute.release("idle")
+            plan.finishFallback(instance, service)
+            return
+        }
+        // 現在構成の通知だけで、送信待ちの候補要求を上書きしない。
+        if (!request && switchMute.isWaitingForSwitch(group.id)) return
+        switchMute.beginSwitch(group.id) {
+            guarded("switch") {
+                val latest = selected
+                if (retired || latest == null || latest.id != group.id || native.get() !== instance ||
+                    activeGroup(service, group.id) != group.id) {
+                    switchMute.release("group_changed")
+                    return@guarded
+                }
+                val updated = settings
+                val next = SwitchPlan(latest, updated, request || updated !== current)
+                if (!next.needed) {
+                    switchMute.release("noop")
+                    next.finishFallback(instance, service)
+                    return@guarded
+                }
+                lastSwitchSettings = updated
+                if (next.needsGame) guarded("setInGame") { syncGame(instance, updated.gameMode) }
+                if (retired || updated !== settings) return@guarded
+                if (next.needsClear) clearCodecPreference(instance, service, latest, updated)
+                if (next.needsPref) {
+                    advancePreference(instance, service, latest, updated, next.candidates)
+                } else {
+                    next.finishFallback(instance, service)
+                }
+            }
+            guarded("report", ::report)
+        }
+    }
+
+    private fun advancePreference(
+        instance: Any, service: Any?, group: Group, current: CodecSettings, candidates: List<LeAudioCodecSpec>,
+    ) {
+        val queue = synchronized(this) {
+            if (retired || current !== settings) return
+            fallback ?: LeAudioPreferenceQueue(candidates, handler::postDelayed, handler::removeCallbacks)
+                .also { fallback = it }
+        }
+        queue.advance(candidates, send = { output ->
+            val input = LeAudioPolicy.selectMatchingInput(group.selectableInputs, group.currentInput, output)
+            guarded("preference") {
+                if (setCodecPreference(instance, service, group.id, input, output, current)) {
+                    preferenceState.sent(group.id)
+                    context.diagnostic("leaudio.pref", "group=${group.id} mode=${current.leAudioMode} " +
+                        "in=${LeAudioPolicy.formatCodecDetailed(input)} out=${LeAudioPolicy.formatCodecDetailed(output)}")
+                }
+            }
+        }, exhausted = {
+            clearExhaustedPreference(instance, service, group, current)
+        }, retry = {
+            if (!retired && fallback === queue && settings === current) {
+                guarded("fallback") { reconcile(instance, group.id, retry = queue) }
+                guarded("report", ::report)
+            }
+        })
+    }
+
+    private fun clearExhaustedPreference(instance: Any, service: Any?, group: Group, current: CodecSettings) {
+        if (clearCodecPreference(instance, service, group, current)) {
+            context.diagnostic("leaudio.pref", "fallback_cleared group=${group.id} mode=${current.leAudioMode}")
+        }
+    }
+
+    private fun clearCodecPreference(instance: Any, service: Any?, group: Group, current: CodecSettings): Boolean {
+        // サービスが入出力の型を照合するので、両方に同じ消去用の設定を渡す。
+        val clear = LeAudioPolicy.clearPreferenceSpec(group.currentOutput)
+        if (!setCodecPreference(instance, service, group.id, clear, clear, current)) return false
+        preferenceState.cleared(group.id)
+        context.diagnostic("leaudio.pref", "group=${group.id} clear codecType=${clear.codecType}")
+        return true
+    }
+
+    private fun setCodecPreference(
+        instance: Any, service: Any?, id: Int, input: LeAudioCodecSpec, output: LeAudioCodecSpec, current: CodecSettings,
+    ): Boolean {
         val arguments = arrayOf(Integer.TYPE, configs.type, configs.type)
         val setter = service?.let {
-            runCatching { it.javaClass.getMethod("setCodecConfigPreference", *arguments) }.getOrNull()
+            runCatching { it.javaClass.profileMethod("setCodecConfigPreference", *arguments) }.getOrNull()
         }
         // サービスの呼び出し自体が失敗した場合は、その検証を迂回して再送しない。
         val method = setter ?: instance.javaClass.getMethod("setCodecConfigPreference", *arguments)
         method.isAccessible = true
         val inputConfig = configs.build(input)
         val outputConfig = configs.build(output)
-        if (retired || preferences !== policy) return
-        method.invoke(if (setter != null) service else instance, group.id, inputConfig, outputConfig)
+        if (retired || settings !== current) return false
+        method.invoke(if (setter != null) service else instance, id, inputConfig, outputConfig)
+        return true
     }
+
+    private fun needsGameSync(enable: Boolean) =
+        !retired && gameMethod != null && (if (enable) inGame != true else gameRequested)
 
     private fun syncGame(instance: Any, enable: Boolean) {
         // 無効化時の一度の復元を除き、外部が設定したゲームモードには触れない。
-        if (retired || enable != settings.gameMode) return
-        if (enable && inGame == true || !enable && !gameRequested) return
+        if (enable != settings.gameMode || !needsGameSync(enable)) return
         val method = gameMethod ?: return
         if (!enable) gameRequested = false
         ownGameCall.set(true)
@@ -274,20 +779,228 @@ internal class LeAudioHooks(
             .onFailure { context.hookError("leaudio.offload", it) }.getOrDefault(original)
     }
 
+    private fun probeTimedOut(probe: PendingLeAudioProbe) {
+        if (retired || pendingProbe !== probe) return
+        pendingProbe = null
+        probeState = "no_le_uuid"
+        guarded("report", ::report)
+    }
+
+    @Synchronized private fun cancelPendingProbe() {
+        val probe = pendingProbe ?: return
+        pendingProbe = null
+        handler.removeCallbacks(probe)
+    }
+
+    @Synchronized private fun awaitDiscovery(address: String): Boolean {
+        if (retired || !settings.leAudioActive) return false
+        val probe = PendingLeAudioProbe(address, SystemClock.elapsedRealtime(), ::probeTimedOut)
+        pendingProbe = probe
+        if (handler.postDelayed(probe, LE_AUDIO_PROBE_TIMEOUT_MS)) return true
+        pendingProbe = null
+        probeState = "request_failed"
+        return false
+    }
+
+    private fun leAudioService(adapter: Any? = null) =
+        loader.profileService("le_audio.LeAudioService", "getLeAudioService", "getLeAudioService", adapter)
+
+    private fun isGroupStreaming(service: Any?, groupId: Int) =
+        groupId in streamingGroups || (selected?.id == groupId && service.profileCall("isCisConnected") == true)
+
+    private fun volumeControlService() =
+        loader.profileService("vc.VolumeControlService", "getVolumeControlService", "getVolumeControlService")
+
+    // ユーザーのミュート状態を確認できない機種では、イヤホン側にも介入しない。
+    private fun isSystemOrVcpMuted(vc: Any, groupId: Int): Boolean = runCatching {
+        vc.javaClass.profileMethod("getGroupMute", Integer.TYPE).invoke(vc, groupId) == true ||
+            context.getSystemService(AudioManager::class.java)?.isStreamMute(AudioManager.STREAM_MUSIC) == true
+    }.getOrDefault(true)
+
+    private fun canMuteGroup(groupId: Int): Boolean {
+        val vc = volumeControlService() ?: return false
+        return !retired && (vc.profileCall("getConnectedDevices") as? Collection<*>)?.isNotEmpty() == true &&
+            vc.profileField("mNativeInterface") != null && !isSystemOrVcpMuted(vc, groupId)
+    }
+
+    private fun shouldUnmuteGroup(groupId: Int): Boolean {
+        val vc = volumeControlService() ?: return false
+        return !isSystemOrVcpMuted(vc, groupId)
+    }
+
+    // 音量表示とサービスのグループ別ミュート状態を変えず、VCP でイヤホンだけを制御する。
+    private fun sendVcpMute(groupId: Int, mute: Boolean, reason: String): Boolean {
+        val vcNative = volumeControlService().profileField("mNativeInterface") ?: return false
+        return runCatching {
+            // 解除用のメソッドがない実装ではミュートを開始しない。
+            if (mute) vcNative.javaClass.profileMethod("unmuteGroup", Integer.TYPE)
+            val method = vcNative.javaClass.profileMethod(if (mute) "muteGroup" else "unmuteGroup", Integer.TYPE)
+            if (method.invoke(vcNative, groupId) == false) return false
+            context.diagnostic("leaudio.mute", "group=$groupId action=${if (mute) "mute" else "unmute"} reason=$reason")
+            true
+        }.onFailure { context.hookError("leaudio.mute", it) }.getOrDefault(false)
+    }
+
+    // 探索中に別の LE Audio 機器が接続された場合にも、接続先を切り替えない。
+    private fun probeService(adapter: Any? = null): Any? {
+        if (!settings.leAudioActive) {
+            probeState = "disabled"
+            return null
+        }
+        val service = leAudioService(adapter)
+        if (service == null) {
+            probeState = "no_service"
+            return null
+        }
+        if (selected != null || (service.profileCall("getConnectedDevices") as? Collection<*>)?.isNotEmpty() == true) {
+            probeState = "already_connected"
+            return null
+        }
+        return service
+    }
+
+    private fun probeDevice(adapter: Any?): BluetoothDevice? {
+        val a2dp = loader.profileService("a2dp.A2dpService", "getA2dpService", "getA2dpService", adapter)
+        return a2dp.profileCall("getActiveDevice") as? BluetoothDevice
+            ?: loader.profileService("hfp.HeadsetService", "getHeadsetService", "getHeadsetService", adapter)
+                .profileCall("getActiveDevice") as? BluetoothDevice
+            ?: (a2dp.profileCall("getConnectedDevices") as? Collection<*>)?.firstOrNull() as? BluetoothDevice
+    }
+
+    private fun enableLeAudioConnection(service: Any, device: BluetoothDevice, discovered: Boolean = false) {
+        val policy = service.profileCall("getConnectionPolicy", device) as? Int
+        if (retired || !settings.leAudioActive) return
+        // 関連プロファイルの切り替えと接続は純正サービスに任せる。
+        val allowed = policy == LeAudioPolicy.CONNECTION_POLICY_ALLOWED
+        val accepted = if (allowed) service.profileCall("connect", device) as? Boolean
+            else service.profileCall("setConnectionPolicy", device, LeAudioPolicy.CONNECTION_POLICY_ALLOWED)
+        probeState = when {
+            accepted != true -> "request_failed"
+            discovered -> "discovered_enabled"
+            allowed -> "connect"
+            else -> "enabled"
+        }
+        context.diagnostic("leaudio.probe", "addr=${device.address} policy=$policy state=$probeState accepted=$accepted")
+    }
+
+    private fun onUuidsDiscovered(device: BluetoothDevice, values: Any?) {
+        val probe = pendingProbe ?: return
+        if (!probe.accepts(device.address, values.uuidStrings(), SystemClock.elapsedRealtime())) return
+        post("probe.discovered") {
+            if (pendingProbe !== probe || probe.expired(SystemClock.elapsedRealtime())) return@post
+            cancelPendingProbe()
+            val service = probeService() ?: return@post
+            enableLeAudioConnection(service, device, discovered = true)
+        }
+    }
+
+    private fun refreshGattCache(adapter: Any?, device: BluetoothDevice): Boolean = runCatching {
+        val gatt = loader.profileService("gatt.GattService", "getGattService", "getGattService", adapter)
+        val client = requireNotNull(gatt.profileField("mNativeInterface") ?: gatt.profileCall("getNativeInterface"))
+        client.javaClass.profileMethod("gattClientRefresh", Integer.TYPE, BluetoothDevice::class.java)
+            .invoke(client, 0, device) != false
+    }.onFailure { context.hookError("leaudio.probe.refresh", it) }.getOrDefault(false)
+
+    private fun fetchLeUuids(adapter: Any?, device: BluetoothDevice): Boolean {
+        // 自動選択では Classic 接続中に SDP だけが走るため、どちらの経路でも LE を指定する。
+        val remote = adapter.profileCall("getRemoteDevices")
+        return remote.profileCall("fetchUuids", device, BluetoothDevice.TRANSPORT_LE) ?: runCatching {
+            BluetoothDevice::class.java.profileMethod("fetchUuidsWithSdp", Integer.TYPE)
+                .invoke(device, BluetoothDevice.TRANSPORT_LE) != false
+        }.onFailure { context.hookError("leaudio.probe.fetch", it) }.getOrDefault(false)
+    }
+
+    // 実行元は BLUETOOTH_CONNECT を持つ Bluetooth プロセス。
+    @SuppressLint("MissingPermission")
+    fun probeAndConnect() = post("probe") {
+        cancelPendingProbe()
+        val adapter = loader.adapterService()
+        val service = probeService(adapter) ?: return@post
+        val device = probeDevice(adapter)
+        if (device == null) {
+            probeState = "no_device"
+            return@post
+        }
+        val uuids = (adapter.profileCall("getRemoteUuids", device) ?: runCatching { device.uuids }.getOrNull())
+            .uuidStrings()
+        if (LeAudioPolicy.hasLeAudioUuid(uuids)) {
+            enableLeAudioConnection(service, device)
+            return@post
+        }
+        val address = device.address
+        if (!awaitDiscovery(address)) return@post
+        val refreshed = refreshGattCache(adapter, device)
+        if (retired || !settings.leAudioActive) return@post
+        val fetched = fetchLeUuids(adapter, device)
+        probeState = "discovering"
+        context.diagnostic("leaudio.probe", "addr=$address refresh=$refreshed fetch=$fetched uuids=${uuids.size}")
+    }
+
+    // 機種ごとに有無が異なるため、コーデック制御の登録数には含めない。
+    private fun installPolicyHooks(
+        service: Class<*>?,
+        register: (String, Method, (Chain) -> Any?) -> Boolean,
+        deoptimize: (String, List<Executable>) -> Unit,
+    ) {
+        fun load(name: String) = runCatching { loader.loadClass("com.android.bluetooth.$name") }.getOrNull()
+        fun optionalHook(
+            owner: Class<*>?, name: String, result: Class<*>?, vararg params: Class<*>, intercept: (Chain) -> Any?,
+        ): Boolean {
+            val method = runCatching { owner?.getDeclaredMethod(name, *params) }.getOrNull() ?: return false
+            if (result != null && method.returnType != result) return false
+            return runCatching { register("leaudio.${method.declaringClass.simpleName}.$name", method, intercept) }
+                .onFailure { context.hookError("leaudio.$name", it) }.getOrDefault(false)
+        }
+
+        val deviceType = BluetoothDevice::class.java
+        val uuidArray = Array<ParcelUuid>::class.java
+        val phonePolicy = load("btservice.PhonePolicy")
+        val adapterHooked = optionalHook(load("btservice.AdapterService"), "isLeAudioAllowed",
+            java.lang.Boolean.TYPE, deviceType) { chain ->
+            if (!retired && settings.leAudioActive && chain.args[0] != null) true else chain.proceed()
+        }
+        val ssHooked = optionalHook(load("Utils"), "isLeAudioAllowedBySsPolicy",
+            java.lang.Boolean.TYPE, deviceType, uuidArray) { chain ->
+            val stock = chain.proceed() == true
+            if (stock || retired || !settings.leAudioActive) return@optionalHook stock
+            val device = chain.args[0] as? BluetoothDevice
+            val uuids = chain.args[1].uuidStrings()
+            val currentPolicy = device?.let { leAudioService().profileCall("getConnectionPolicy", it) as? Int }
+            LeAudioPolicy.shouldAllowBySsPolicy(settings.leAudioActive, stock, uuids, currentPolicy)
+        }
+        policyHooksInstalled = adapterHooked && ssHooked
+        // UUID 通知は純正の戻り値をそのまま返すため、戻り値の型を限定しない。
+        optionalHook(phonePolicy, "onUuidsDiscovered", null, deviceType, uuidArray) { chain ->
+            val result = chain.proceed()
+            if (!retired && settings.leAudioActive && pendingProbe != null) guarded("probe.uuids") {
+                val device = chain.args[0] as? BluetoothDevice ?: return@guarded
+                onUuidsDiscovered(device, chain.args[1])
+            }
+            result
+        }
+        if (adapterHooked || ssHooked) {
+            val callers = leAudioPolicyCallers(phonePolicy, service.takeIf { adapterHooked })
+            if (callers.isNotEmpty()) deoptimize("deopt.leaudio.policy", callers)
+        }
+    }
+
     fun install(
         previous: Array<*>?,
         register: (String, Method, (Chain) -> Any?) -> Boolean,
         deoptimize: (String, List<Executable>) -> Unit = { _, _ -> },
     ) {
         var installed = 0
-        fun hook(owner: String, name: String, resolve: () -> Method?, intercept: (Chain) -> Any?): Boolean {
+        fun hook(
+            owner: String, name: String, resolve: () -> Method?, required: Boolean = true,
+            intercept: (Chain) -> Any?,
+        ): Boolean {
             var registered = false
             guarded("$owner.$name") {
                 val method = resolve() ?: return@guarded
                 if (owner == NATIVE) check(method.returnType == Void.TYPE)
                 registered = register("leaudio.$owner.$name", method, intercept)
                 if (registered) {
-                    installed++
+                    if (required) installed++
                     if (name == "setInGame") gameMethod = method
                 }
             }
@@ -309,14 +1022,10 @@ internal class LeAudioHooks(
                     post(name) {
                         remember(instance)
                         if (id < 0) {
-                            selected = null
-                            preferences.attempts.reset()
+                            clearActiveGroup("invalid_group")
                         } else {
-                            val group = groups[id] ?: Group(id)
-                            groups[id] = if (selectable) {
-                                if ((output as? Array<*>).isNullOrEmpty()) preferences.attempts.reset(id)
-                                group.copy(inputs = input as? Array<*>, outputs = output as? Array<*>)
-                            } else group.copy(input = input, output = output)
+                            if (!selectable) switchMute.onCodecConfigChanged(id)
+                            updateGroup(id, selectable, input, output)
                             reconcile(instance, id, request = selectable)
                         }
                     }
@@ -352,6 +1061,28 @@ internal class LeAudioHooks(
         }
         callback("onAudioGroupCurrentCodecConf", selectable = false)
         callback("onAudioGroupSelectableCodecConf", selectable = true)
+        // 通知がない機種ではサービスの CIS 接続状態と解除タイマーだけを使う。
+        hook(NATIVE, "onGroupStreamStatus", {
+            runCatching { method(NATIVE, "onGroupStreamStatus", Integer.TYPE, Integer.TYPE) }.getOrNull()
+        }, required = false) { chain ->
+            val result = chain.proceed()
+            guarded("stream") {
+                val instance = chain.thisObject ?: return@guarded
+                val groupId = chain.args[0] as Int
+                if (groupId < 0) return@guarded
+                val streaming = when (chain.args[1]) {
+                    GROUP_STREAM_STATUS_IDLE -> false
+                    GROUP_STREAM_STATUS_STREAMING -> true
+                    else -> return@guarded
+                }
+                post("stream") {
+                    remember(instance)
+                    if (streaming) streamingGroups.add(groupId) else streamingGroups.remove(groupId)
+                    switchMute.onGroupStreamStatus(groupId, streaming)
+                }
+            }
+            result
+        }
         // メソッドが存在して登録に失敗した場合は、部分稼働として報告する。
         var hasSetInGame = true
         val gameHooked = hook(NATIVE, "setInGame", {
@@ -370,7 +1101,7 @@ internal class LeAudioHooks(
                         gameRequested = false
                         inGame = enable
                     }
-                    syncGame(instance, settings.gameMode)
+                    if (needsGameSync(settings.gameMode)) reconcile(instance, request = false)
                 }
             }
             result
@@ -381,13 +1112,17 @@ internal class LeAudioHooks(
             }
         }
         status = leAudioHookStatus(installed, hasSetInGame)
+        guarded("policy") { installPolicyHooks(serviceClass, register, deoptimize) }
         post("install") {
             val instance = previous?.getOrNull(0)
             val id = previous?.getOrNull(3) as? Int
+            (previous?.getOrNull(9) as? Array<*>)?.let {
+                preferenceState.restore(it)
+                preferenceState.modeChanged(previous.getOrNull(10) == true, settings.usePreference)
+            }
             if (instance == null) {
                 // 起動済みのサービスに後から接続した場合は、現在のインスタンスを取得する。
-                val current = loader.profileStatic("le_audio.LeAudioService", "getLeAudioService")
-                    ?.profileField("mNativeInterface") ?: return@post
+                val current = leAudioService().profileField("mNativeInterface") ?: return@post
                 remember(current)
                 reconcile(current, id)
                 return@post

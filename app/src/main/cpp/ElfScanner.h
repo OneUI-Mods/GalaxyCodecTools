@@ -34,6 +34,15 @@ struct Targets {
   Address supported{}, create{}, update{}, getInterface{}, halInfo{}, sinkSupported{}, getDecoder{};
   // 診断専用。未検出でも本体の判定には影響させない。
   Address avdtMsgPrsCfg{}, avdtMsgBldCfg{}, avdtSetconfigRej{}, avdtSetconfigRsp{};
+  // LE Audio の照合は任意。両方の要素サイズを確認できた場合だけ使用する。
+  Address leAudioPreferredMatch{};
+  size_t leAudioAseStride{};
+  size_t leAudioReqStride{};
+  bool hasLeAudioPreferredMatch() const {
+    return leAudioPreferredMatch && leAudioAseStride >= 0x80 && leAudioAseStride <= 0x1000 &&
+        leAudioReqStride >= 0x80 && leAudioReqStride <= 0x1000 &&
+        leAudioAseStride % 8 == 0 && leAudioReqStride % 8 == 0;
+  }
   Address inlineAptxHdPatch{}, inlineLc3Patch{};
   uint32_t inlineAptxHdReplacement{}, inlineLc3Replacement{}, inlineAptxHdOriginal{}, inlineLc3Original{};
   Address inlineSourceLoopPatch{};

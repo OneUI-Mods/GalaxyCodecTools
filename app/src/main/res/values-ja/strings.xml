@@ -30,7 +30,11 @@
     <string name="master_hint">オフにすると純正のコーデック設定に戻ります。</string>
     <string name="le_audio_title">LE Audio（実験的）</string>
     <string name="le_audio_enable">LE Audio のコーデックを制御</string>
-    <string name="le_audio_hint">オフのときも診断タブで接続中のコーデックを確認できます。</string>
+    <string name="le_audio_hint">Bluetooth Classic と LE Audio の両方に対応した他社製イヤホンで、Samsung の LE Audio 制限を解除します。オフのときも診断タブで接続中のコーデックを確認できます。</string>
+    <string name="le_audio_probe">LE Audio を再検出して接続</string>
+    <string name="le_audio_probe_hint">ペアリング後にイヤホン側で LE Audio を有効にした場合は、イヤホンを接続してから押してください。Bluetooth 設定でオフにしていた場合も、LE Audio への切り替えを試みます。</string>
+    <string name="le_audio_probe_sent">LE Audio の再検出をリクエストしました。結果は診断タブで確認できます。</string>
+    <string name="le_audio_probe_failed">LE Audio の再検出をリクエストできませんでした。</string>
     <string name="le_audio_opus">Opus / Opus Hi-Res を解放</string>
     <string name="le_audio_opus_hint">Bluetooth の次回起動時にオフロード候補へ追加します。再生には端末と接続先の両方が対応している必要があります。</string>
     <string name="le_audio_mode">再生プロファイル</string>

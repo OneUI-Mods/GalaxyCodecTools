@@ -30,7 +30,11 @@
     <string name="master_hint">Turn off to use the original codec configuration.</string>
     <string name="le_audio_title">LE Audio (experimental)</string>
     <string name="le_audio_enable">Control LE Audio codecs</string>
-    <string name="le_audio_hint">You can still view the current codec in Diagnostics when this is off.</string>
+    <string name="le_audio_hint">Lifts Samsung’s LE Audio restrictions for compatible third-party earbuds that also support Bluetooth Classic. You can still check the current codec in Diagnostics when this is off.</string>
+    <string name="le_audio_probe">Rediscover and connect to LE Audio</string>
+    <string name="le_audio_probe_hint">If you enabled LE Audio on your earbuds after pairing, connect them first. This will try to switch them to LE Audio, even if you turned it off in Bluetooth settings.</string>
+    <string name="le_audio_probe_sent">LE Audio request sent. Check Diagnostics for the result.</string>
+    <string name="le_audio_probe_failed">Could not send the LE Audio request.</string>
     <string name="le_audio_opus">Unlock Opus / Opus Hi-Res</string>
     <string name="le_audio_opus_hint">Adds both codecs to the offload list the next time Bluetooth starts. Both your phone and the connected device must support the codec.</string>
     <string name="le_audio_mode">Playback profile</string>
