@@ -1,6 +1,8 @@
 package net.ryuya_dev.galaxycodectools
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FastSwitchPolicyTest {
@@ -11,6 +13,22 @@ class FastSwitchPolicyTest {
             assertEquals(delay, policy.shortenReconfigDelay(false, delay))
             assertEquals(if (delay in 50..150) 20 else delay, policy.shortenReconfigDelay(true, delay))
         }
+    }
+
+    @Test fun onlyEnabledConfigChangesSkipTheMuteDecision() {
+        val expected = policy.DEFAULT_MSG_L_BLUETOOTH_DEVICE_CONFIG_CHANGE
+        assertEquals(11, expected)
+        assertTrue(policy.suppressConfigChangeMute(true, 11, expected))
+        assertFalse(policy.suppressConfigChangeMute(false, 11, expected))
+        for (msg in listOf(0, 2, 7, 10, 12, 35, 46, 49)) {
+            assertFalse(policy.suppressConfigChangeMute(true, msg, expected))
+        }
+    }
+
+    @Test fun vendorConfigChangeIdReplacesTheDefault() {
+        assertTrue(policy.suppressConfigChangeMute(true, 53, 53))
+        assertFalse(policy.suppressConfigChangeMute(true, 11, 53))
+        assertFalse(policy.suppressConfigChangeMute(false, 53, 53))
     }
 
     @Test fun onlySuccessfulA2dpChangesCanArmTheNextMessage() {

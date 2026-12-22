@@ -1,6 +1,6 @@
 <resources>
     <string name="app_name">Galaxy Codec Tools</string>
-    <string name="module_description">Snapdragon 搭載 Galaxy 専用の A2DP コーデック解放とオフロード拡張</string>
+    <string name="module_description">Snapdragon 搭載 Galaxy 向けの A2DP・LE Audio コーデック制御とオフロード拡張</string>
     <string name="settings">設定</string>
     <string name="catalog">対応一覧</string>
     <string name="diagnostics">診断</string>
@@ -28,6 +28,19 @@
     <string name="unavailable">この端末では設定画面を開けません。</string>
     <string name="master">モジュールを有効にする</string>
     <string name="master_hint">オフにすると純正のコーデック設定に戻ります。</string>
+    <string name="le_audio_title">LE Audio（実験的）</string>
+    <string name="le_audio_enable">LE Audio のコーデックを制御</string>
+    <string name="le_audio_hint">オフのときも診断タブで接続中のコーデックを確認できます。</string>
+    <string name="le_audio_opus">Opus / Opus Hi-Res を解放</string>
+    <string name="le_audio_opus_hint">Bluetooth の次回起動時にオフロード候補へ追加します。再生には端末と接続先の両方が対応している必要があります。</string>
+    <string name="le_audio_mode">再生プロファイル</string>
+    <string name="le_audio_mode_hint">標準では端末に選択を任せます。高音質優先では高いサンプルレートを優先します。低遅延優先では短いフレームを優先し、対応端末ではゲームモードを要求します。</string>
+    <string name="le_audio_auto">標準</string>
+    <string name="le_audio_quality">高音質優先</string>
+    <string name="le_audio_latency">低遅延優先</string>
+    <string name="le_audio_saved">LE Audio 設定を保存しました。</string>
+    <string name="le_audio_offload_saved">オフロード候補を更新するには Bluetooth をオフにしてからオンにしてください。</string>
+    <string name="le_audio_state">LE Audio の状態（ビットレートは 1ch あたりの推定値）\n%1$s</string>
     <string name="sink_title">Bluetooth 受信側モード（A2DP Sink）</string>
     <string name="sink_mode">受信側モード（Bluetooth スピーカー）</string>
     <string name="sink_mode_hint">Samsung 標準の InstantProfile で、イヤホンへの送信を維持しながらスマホや PC の音声を受信できます。相手が切断したりコーデックを切り替えたりしても、受信側モードはオンのままです。</string>
@@ -114,9 +127,9 @@
     <string name="offload_hint">音声の圧縮を DSP に任せます。音切れや無音が起きる場合は該当する項目だけオフにしてください。</string>
     <string name="offload_hd">aptX HD の解放が必要です。</string>
     <string name="offload_aac">AAC をオフロード対象に追加します。</string>
-    <string name="offload_ldac">SM8850 実機で確認済み。純正 HAL は HIGH のみ、Companion の LDAC 修正後は HIGH / MID / LOW / ABR に対応します。純正 HAL が拒否した場合は HIGH で自動再試行します。音切れや無音が続く場合は OFF を推奨します。</string>
+    <string name="offload_ldac">Snapdragon 搭載の Galaxy（S23〜S26 シリーズなど）が対象です。Galaxy S26 Ultra で動作を確認しました。純正 HAL は HIGH のみ、Companion の LDAC パッチ適用後は HIGH / MID / LOW / ABR に対応します。純正 HAL が拒否した場合は HIGH で再試行します。音切れや無音が続く場合はオフにしてください。</string>
     <string name="fast_sample_rate_switch">サンプルレートの高速切替</string>
-    <string name="fast_sample_rate_hint">A2DP のサンプルレート（kHz）切替時の無音時間を短縮します。システムフレームワークも有効にすると、ミュートを早く解除できます。</string>
+    <string name="fast_sample_rate_hint">A2DP のサンプルレート（kHz）切替時の無音時間を短縮します。Vector で「システムフレームワーク」も有効にすると、ミュートを抑えられます。対応端末では Companion の APM パッチでさらに短縮できます。</string>
     <string name="fast_sample_rate_saved">高速切替の設定を保存しました。Bluetooth の再起動は不要です。</string>
     <string name="low_latency_mode">低遅延モード（実験的）</string>
     <string name="low_latency_hint">Bluetooth の低遅延パスを許可し、aptX Adaptive は 48 kHz で LL、LHDC v5 は対応機器で 10 ms 周期を要求します。標準オフロードでは最大遅延 60 ms を試し、拒否時は元の値に戻します。音切れやノイズが増える場合はオフにしてください。</string>
@@ -157,7 +170,7 @@
     <string name="stock_hd">優先度が無効に設定され、HAL 更新の対象からも外れています。</string>
     <string name="change_hd">ソフトウェア圧縮を解放し、必要に応じて DSP 経路も登録します。</string>
     <string name="stock_ldac">純正の高音質モードではソフトウェアで圧縮します。</string>
-    <string name="change_ldac">SM8850 で ADSP オフロードを確認済みです。Companion の LDAC 修正で HIGH / MID / LOW / ABR に対応します。純正 HAL が拒否した場合は、指定ビットレートを保ち、品質タグだけを HIGH に変えて再試行します。</string>
+    <string name="change_ldac">Snapdragon 搭載の Galaxy（S23〜S26 シリーズなど）向けの ADSP オフロードです。Galaxy S26 Ultra で実機検証済みです。Companion の LDAC パッチで HIGH / MID / LOW / ABR に対応します。純正 HAL が拒否した場合は、指定ビットレートを保ち、品質タグだけを HIGH に変えて再試行します。</string>
     <string name="stock_lhdc">Android 側に定義がありますが、ネイティブ側で無効化されています。</string>
     <string name="change_lhdc">対応機器に対して内蔵ソフトウェアエンコーダーを有効にします。</string>
     <string name="stock_opus">ネイティブ側で A2DP の優先度が −1 に固定されています。</string>

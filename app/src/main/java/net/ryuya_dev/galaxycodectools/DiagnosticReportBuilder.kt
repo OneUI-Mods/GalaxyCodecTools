@@ -15,6 +15,8 @@ internal object DiagnosticReportBuilder {
             "masterEnabled" to masterEnabled, "lowLatencyMode" to lowLatencyMode,
             "ultraLowLatencyMode" to ultraLowLatencyMode,
             "fastSampleRateSwitch" to fastSampleRateSwitch,
+            "leAudioEnabled" to leAudioEnabled, "leAudioUnlockOpus" to leAudioUnlockOpus,
+            "leAudioMode" to leAudioMode.name,
             "unlockAptxHd" to unlockAptxHd,
             "unlockAptxAdaptive" to unlockAptxAdaptive,
             "unlockAptxLl" to unlockAptxLl,
@@ -102,6 +104,16 @@ internal object DiagnosticReportBuilder {
         }
     }.ifEmpty { listOf("ok") }.map { DiagnosticText.clean(it) }
 
+    private fun apmFastSwitch(device: Map<String, String>, report: String): String {
+        // 再起動前の状態と混ざらないよう、現在値が一つでもあれば同じ取得元で揃える。
+        val props = if (SnapdragonGuard.APM_FAST_SWITCH in device || SnapdragonGuard.APM_FAST_SWITCH_STATE in device ||
+            SnapdragonGuard.APM_FAST_SWITCH_PROC in device) device else SnapdragonGuard.reportProperties(report)
+        val proc = props[SnapdragonGuard.APM_FAST_SWITCH_PROC].orEmpty().ifBlank { "unknown" }
+        if (SnapdragonGuard.apmFastSwitchActive(props)) return "active(proc=$proc)"
+        val state = props[SnapdragonGuard.APM_FAST_SWITCH_STATE].orEmpty().ifBlank { "unknown" }
+        return "state=$state;proc=$proc"
+    }
+
     private fun qhsSupport(device: Map<String, String>, report: String): String {
         // ライブ値を含む場合は、空欄も含めて状態一式を優先する。
         val props = if (SnapdragonGuard.QHS_NVM in device || SnapdragonGuard.QHS_NVM_STATE in device)
@@ -140,7 +152,13 @@ internal object DiagnosticReportBuilder {
             appendLine("snapdragonSupported=$snapdragonSupported")
             appendLine("hookReady=$hookReady")
             appendLine("settingsState=$settingsState")
+            appendLine("leAudioState=$leAudioState")
             appendLine("systemState=$systemState")
+            if (";nomute=" in systemState) {
+                appendLine("system_counters=cfg:config_delay_shortened unmute:unmute_delay_shortened " +
+                    "nomute:config_change_mute_suppressed")
+            }
+            appendLine("apm_fast_switch=${apmFastSwitch(device, properties)}")
             appendLine("hooks=$hooks")
             appendLine("missingHooks=$missingHooks")
             appendLine("supportedCodecTypes=$supportedCodecTypes")

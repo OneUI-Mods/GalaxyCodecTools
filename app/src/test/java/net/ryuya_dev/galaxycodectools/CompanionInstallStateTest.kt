@@ -87,6 +87,14 @@ class CompanionInstallStateTest {
         }
     }
 
+    @Test fun apmOnlyCompanionOffersUpdateOrReinstallAccordingToVersion() {
+        val apm = mapOf(SnapdragonGuard.APM_FAST_SWITCH to "1", SnapdragonGuard.COMPANION_STATE to "patch_failed")
+        val version = SnapdragonGuard.COMPANION_VERSION
+        assertEquals(CompanionInstallState.OUTDATED, companionInstallState(apm + (version to "${bundled - 1}"), false))
+        assertEquals(CompanionInstallState.CURRENT, companionInstallState(apm + (version to bundled.toString()), false))
+        assertEquals(CompanionInstallState.PENDING, companionInstallState(apm, true))
+    }
+
     @Test fun sameOrNewerVersionRequiresExplicitReinstall() {
         for (version in listOf(bundled, bundled + 1)) {
             val props = active + (SnapdragonGuard.COMPANION_VERSION to version.toString())

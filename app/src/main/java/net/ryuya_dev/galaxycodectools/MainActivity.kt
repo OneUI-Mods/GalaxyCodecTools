@@ -94,7 +94,8 @@ class MainActivity : AppCompatActivity() {
     private var filter: Category? = null
     private var update: (Snapshot) -> Unit = {}
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == "updatedAt" || key == "settingsState" || key == "systemState") update(store.snapshot())
+        if (key == "updatedAt" || key == "settingsState" || key == "systemState" || key == "leAudioState")
+            update(store.snapshot())
     }
 
     override fun onCreate(state: Bundle?) {
@@ -273,6 +274,7 @@ class MainActivity : AppCompatActivity() {
             R.string.ultra_low_latency_hint, settings.ultraLowLatencyMode) {
             save(settings.copy(ultraLowLatencyMode = it))
         }
+        val updateLeAudio = leAudioCard()
         val sink = card(R.string.sink_title)
         val sinkMode = sink.toggle(getString(R.string.sink_mode), R.string.sink_mode_hint, settings.a2dpSinkMode) {
             save(settings.copy(a2dpSinkMode = it))
@@ -445,6 +447,7 @@ class MainActivity : AppCompatActivity() {
             listOf(latency, sink, unlock, offload, priority).forEach { panel ->
                 panel.enableTree(supported && master.isChecked)
             }
+            updateLeAudio(supported && master.isChecked)
             // 一括設定の後で、主スイッチに依存しない追加モジュールの操作可否を反映する。
             updateCompanion(props, supported)
             ultraLowLatency.isEnabled = supported && master.isChecked && lowLatency.isChecked
@@ -458,6 +461,38 @@ class MainActivity : AppCompatActivity() {
     private fun View.enableTree(enabled: Boolean) {
         isEnabled = enabled
         if (this is android.view.ViewGroup) for (i in 0 until childCount) getChildAt(i).enableTree(enabled)
+    }
+
+    private fun leAudioCard(): (Boolean) -> Unit {
+        val panel = card(R.string.le_audio_title)
+        val enabled = panel.toggle(getString(R.string.le_audio_enable), R.string.le_audio_hint, settings.leAudioEnabled) {
+            save(settings.copy(leAudioEnabled = it))
+        }
+        val options = column()
+        panel.addView(options, -1, -2)
+        options.toggle(getString(R.string.le_audio_opus), R.string.le_audio_opus_hint, settings.leAudioUnlockOpus) {
+            save(settings.copy(leAudioUnlockOpus = it))
+        }
+        options.section(R.string.le_audio_mode, R.string.le_audio_mode_hint)
+        val group = RadioGroup(this)
+        options.addView(group, -1, -2)
+        for (mode in LeAudioMode.entries) {
+            group.addView(MaterialRadioButton(this).apply {
+                id = View.generateViewId()
+                setText(when (mode) {
+                    LeAudioMode.AUTO -> R.string.le_audio_auto
+                    LeAudioMode.HIGH_QUALITY -> R.string.le_audio_quality
+                    LeAudioMode.LOW_LATENCY -> R.string.le_audio_latency
+                })
+                minHeight = dp(52)
+                isChecked = settings.leAudioMode == mode
+                setOnClickListener { save(settings.copy(leAudioMode = mode)) }
+            }, -1, -2)
+        }
+        return { available ->
+            panel.enableTree(available)
+            options.enableTree(available && enabled.isChecked)
+        }
     }
 
     private fun priorityCard(): LinearLayout {
@@ -534,6 +569,9 @@ class MainActivity : AppCompatActivity() {
         if (showMessage) {
             message(when {
                 changes.keys == setOf("fastSampleRateSwitch") -> R.string.fast_sample_rate_saved
+                "leAudioUnlockOpus" in changes || ("leAudioEnabled" in changes && next.leAudioUnlockOpus) ->
+                    R.string.le_audio_offload_saved
+                "leAudioEnabled" in changes || "leAudioMode" in changes -> R.string.le_audio_saved
                 latencyChanged -> R.string.low_latency_saved
                 sinkChanged -> R.string.sink_saved
                 else -> R.string.restart
@@ -1121,6 +1159,7 @@ class MainActivity : AppCompatActivity() {
                 getString(if (compatible) R.string.supported else R.string.unsupported),
                 getString(R.string.diagnostic_model, Build.MODEL, SnapdragonGuard.oneUi(props)),
                 profileSummary(report, props),
+                getString(R.string.le_audio_state, report.leAudioState.replace(';', '\n').ifBlank { getString(R.string.unknown) }),
                 props.summary(),
             ).joinToString("\n"))
             native.text = buildString {
@@ -1303,7 +1342,7 @@ internal fun companionInstallState(props: Map<String, String>, pendingReboot: Bo
     pendingReboot -> CompanionInstallState.PENDING
     SnapdragonGuard.isCompanionOutdated(props, BuildConfig.COMPANION_VERSION_CODE, pendingReboot) ->
         CompanionInstallState.OUTDATED
-    SnapdragonGuard.aptxAdaptiveCompanionActive(props) -> CompanionInstallState.CURRENT
+    SnapdragonGuard.companionActive(props) -> CompanionInstallState.CURRENT
     else -> CompanionInstallState.INACTIVE
 }
 

@@ -6,6 +6,7 @@ import android.bluetooth.BluetoothCodecConfig
 import android.bluetooth.BluetoothCodecType
 import android.os.Build
 import androidx.annotation.RequiresApi
+import java.lang.reflect.Method
 
 @Suppress("DEPRECATION")
 internal object CodecCompat {
@@ -60,10 +61,11 @@ internal object CodecApi35 {
     // 設定プロセスでも共用するため、呼び出し時はキャッシュ済みのフラグだけを参照する。
     fun installAdaptiveFactories(
         module: HookEntry, resolver: A2dpSymbols, prefix: String, ids: MutableSet<String>,
-        onError: (String, Throwable) -> Unit, aptxLlEnabled: () -> Boolean = { false }, enabled: () -> Boolean,
+        onError: (String, Throwable) -> Unit, aptxLlEnabled: () -> Boolean = { false },
+        hookedMethods: MutableSet<Method>? = null, enabled: () -> Boolean,
     ): Boolean {
         var installed = false
-        fun register(method: java.lang.reflect.Method?, adaptiveKey: Any, llKey: Any) {
+        fun register(method: Method?, adaptiveKey: Any, llKey: Any) {
             if (method == null) return
             val id = "$prefix.BluetoothCodecType.${method.name}"
             runCatching {
@@ -77,6 +79,7 @@ internal object CodecApi35 {
                         else -> null
                     }
                 }
+                hookedMethods?.add(method)
                 ids.add(id)
                 installed = true
             }.onFailure { onError(id, it) }

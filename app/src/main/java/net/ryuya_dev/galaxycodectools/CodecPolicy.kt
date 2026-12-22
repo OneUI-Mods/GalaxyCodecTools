@@ -20,6 +20,9 @@ internal data class CodecSettings(
     val lowLatencyMode: Boolean = false,
     val ultraLowLatencyMode: Boolean = false,
     val fastSampleRateSwitch: Boolean = true,
+    val leAudioEnabled: Boolean = false,
+    val leAudioUnlockOpus: Boolean = false,
+    val leAudioMode: LeAudioMode = LeAudioMode.AUTO,
     // ネイティブの探索結果。ユーザー設定としては保存しない。
     val lhdcv5Supported: Boolean = true,
 ) {
@@ -27,6 +30,7 @@ internal data class CodecSettings(
     val lowLatencyEnabled get() = masterEnabled && lowLatencyMode
     val ultraLowLatencyEnabled get() = lowLatencyEnabled && ultraLowLatencyMode
     val sinkEnabled get() = masterEnabled && a2dpSinkMode
+    val leAudioActive get() = masterEnabled && leAudioEnabled
 }
 
 internal class LhdcLatencyAttempts<D : Any> {

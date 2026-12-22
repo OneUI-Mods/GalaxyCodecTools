@@ -14,7 +14,7 @@ import java.util.Base64
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
-/** 一つのホストの一世代につき一度だけ探索する。永続化するのはクラス名とメンバー名だけ。 */
+/** ホストの一世代につき機能ごとに一度だけ探索し、名前や記述子を永続化する。 */
 internal class DexFeatureCache(
     private val context: Context,
     private val feature: String,
@@ -91,8 +91,10 @@ internal class DexFeatureCache(
                     context.diagnostic("symbols", "$feature standard")
                     return@thread deliver(direct, install, onFinished)
                 }
-                context.diagnostic("symbols", "$feature standard_unmatched", "W")
-                if (cached != null && cached.bindings.isEmpty()) {
+                // 呼び出し元の探索は 0 件でも署名を持つ。署名のない空マップは再探索する。
+                val isDeopt = feature == BLUETOOTH_DEOPT || feature == SETTINGS_DEOPT
+                if (!isDeopt) context.diagnostic("symbols", "$feature standard_unmatched", "W")
+                if (!isDeopt && cached != null && cached.bindings.isEmpty()) {
                     context.diagnostic("DexKit", "$feature cached_unmatched", "W")
                     Log.d(TAG, "DEXKIT_UNMATCHED feature=$feature cached=true")
                     return@thread deliver(null, install, onFinished)
@@ -155,6 +157,8 @@ internal class DexFeatureCache(
         const val DATA = "data"
         const val SETTINGS = "settings_dialog"
         const val BLUETOOTH = "bluetooth_a2dp"
+        const val BLUETOOTH_DEOPT = "bluetooth_deopt"
+        const val SETTINGS_DEOPT = "settings_deopt"
         private const val SCHEMA_VERSION = 1
         private const val MAX_ENTRIES = 32
         @Volatile private var moduleInfo: ApplicationInfo? = null

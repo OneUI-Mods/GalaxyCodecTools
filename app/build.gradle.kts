@@ -34,8 +34,8 @@ android {
         applicationId = "net.ryuya_dev.galaxycodectools"
         minSdk = 34
         targetSdk = 37
-        versionCode = 35
-        versionName = "0.3.23"
+        versionCode = 41
+        versionName = "0.3.24"
         buildConfigField("String", "COMPANION_MODULE_ID", "\"${companionProperties.getProperty("id")}\"")
         buildConfigField("String", "COMPANION_VERSION_NAME", "\"${companionProperties.getProperty("version")}\"")
         buildConfigField("int", "COMPANION_VERSION_CODE", companionProperties.getProperty("versionCode").toInt().toString())
@@ -129,6 +129,7 @@ fun registerPatcher(taskSuffix: String, binaryName: String): TaskProvider<Exec> 
 }
 val stripCompanionPatcher = registerPatcher("CompanionPatcher", "patch_bt_audio_hal")
 val stripNvmPatcher = registerPatcher("NvmPatcher", "patch_bt_nvm")
+val stripAudioPolicyPatcher = registerPatcher("AudioPolicyPatcher", "patch_audio_policy")
 val packageCompanionAsset = tasks.register<Zip>("packageCompanionAsset") {
     archiveFileName.set("aptx_adaptive_companion.zip")
     destinationDirectory.set(companionAssets.map { it.dir("companion") })
@@ -137,10 +138,10 @@ val packageCompanionAsset = tasks.register<Zip>("packageCompanionAsset") {
         filePermissions { unix("0644") }
     }
     from(companionModule) {
-        include("customize.sh", "post-fs-data.sh", "service.sh", "uninstall.sh", "qhs.sh")
+        include("customize.sh", "post-fs-data.sh", "service.sh", "uninstall.sh", "qhs.sh", "apm.sh")
         filePermissions { unix("0755") }
     }
-    from(files(stripCompanionPatcher, stripNvmPatcher)) {
+    from(files(stripCompanionPatcher, stripNvmPatcher, stripAudioPolicyPatcher)) {
         into("bin")
         filePermissions { unix("0755") }
     }

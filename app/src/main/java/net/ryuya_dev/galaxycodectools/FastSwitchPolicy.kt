@@ -1,11 +1,12 @@
 package net.ryuya_dev.galaxycodectools
 
-/** 再構成とミュート解除の待ち時間だけを調整する。 */
+/** A2DP の設定変更時に不要なミュートを抑え、再構成とミュート解除の待ち時間を短縮する。 */
 internal object FastSwitchPolicy {
     const val FAST_RECONFIG_DELAY_MS = 20
     const val RECONFIG_MIN_TARGET_MS = 50
     const val RECONFIG_MAX_TARGET_MS = 150
     const val FAST_UNMUTE_DELAY_MS = 20
+    const val DEFAULT_MSG_L_BLUETOOTH_DEVICE_CONFIG_CHANGE = 11
     const val DEFAULT_MSG_CHECK_MUTE_MUSIC = 35
     const val PENDING_UNMUTE_WINDOW_MS = 100L
     const val A2DP_PROFILE_ID = 2
@@ -13,6 +14,9 @@ internal object FastSwitchPolicy {
     fun shortenReconfigDelay(enabled: Boolean, delayMs: Int): Int =
         if (enabled && delayMs in RECONFIG_MIN_TARGET_MS..RECONFIG_MAX_TARGET_MS) FAST_RECONFIG_DELAY_MS
         else delayMs
+
+    fun suppressConfigChangeMute(enabled: Boolean, msg: Int, expectedConfigChangeMsg: Int): Boolean =
+        enabled && msg == expectedConfigChangeMsg
 
     fun shortenConfigChangeReturn(
         enabled: Boolean, profile: Int?, originalDelayMs: Int, hasSendHook: Boolean,

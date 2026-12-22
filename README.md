@@ -2,7 +2,7 @@
 
 日本語 · [English](README.en.md)
 
-**最新版 `v0.3.22`**
+**最新版 `v0.3.24`**
 
 Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Bluetooth オーディオコーデックを解放・拡張するためのアプリ（Vector モジュール）です。  
 **aptX HD / aptX Adaptive / aptX Lossless / LHDC v5 / Opus** の利用や、Galaxy を **Bluetooth スピーカー（受信側）** として使うことができます。
@@ -15,6 +15,8 @@ Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Blue
 - **aptX Adaptive / aptX Lossless（実験的）に対応**: 内蔵モジュール（Companion）を導入すると、Snapdragon ADSP を使った **aptX Adaptive（44.1 / 48 / 96 kHz）** と **aptX Lossless（QHS・44.1 kHz）** に対応します。
 - **ADSP ハードウェアオフロード拡張**: `aptX HD` / `AAC` / `LDAC` の ADSP オフロードに対応し、省電力・安定再生をサポートします。
 - **コーデック優先度・低遅延モードの調整**: 「高音質優先」「低遅延優先」「カスタム順序」の切り替えや、低遅延モード（LL / ULL・実験的）の設定ができます。
+- **サンプルレート（kHz）の高速切替**では、`system_server` のフックが A2DP の設定変更時に余分なミュートやフェードインを抑えます。対応端末では Companion の Audio Policy Manager（APM）パッチがミュート解除までの待ち時間をさらに短縮します。
+- **LE Audio（実験的）**では、LC3 / Opus の再生設定を調整できます。「低遅延優先」は短いフレームを優先し、対応端末ではゲームモードを要求します。Opus の利用には端末と接続先の両方の対応が必要です。
 - **Galaxy を Bluetooth オーディオ受信機（A2DP Sink）化**: イヤホン送信機能を残したまま、iPhone・Mac・他 Android 端末から **AAC / SBC / Opus** で音声を受信できます。
 - **アプリ内で状態を確認**: 「対応一覧」タブで各コーデックの対応状況を確認でき、「診断」タブではフック状態や **ADSP ライブ計測（QHS・Bluetooth レベル・エンコーダーレベル／Lossless 到達状態）** を確認できます。
 
@@ -42,10 +44,10 @@ Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Blue
 
 | 項目 | 対応条件 |
 |---|---|
-| **対象端末** | **Snapdragon 搭載の Samsung Galaxy**（`arm64-v8a`）<br>例: Galaxy S24 / S25 Ultra / S26 Ultra など（S26 Ultra で実機検証済み）<br>※ **Exynos / MediaTek 搭載機は非対応**（自動スキップされます） |
-| **OS** | Android 14 以降（One UI 6.1〜8.5+ / Android 14〜17+ 対応） |
+| **対象端末** | **Snapdragon 搭載の Samsung Galaxy**（`arm64-v8a`）<br>Galaxy S23 / S24 / S25 / S26 シリーズなど。**Galaxy S26 Ultra で実機検証済み**です。利用できる機能は機種や OS によって異なります。<br>※ **Exynos / MediaTek 搭載機は非対応**（自動スキップされます） |
+| **OS** | Android 14〜17+（One UI 6.1〜9+） |
 | **必須環境** | **Vector**（libxposed API 102・ネイティブフック対応） |
-| **任意環境** | **root（KernelSU / APatch / Magisk）**＋マウント用メタモジュール（Hybrid Mount 等）<br>※ aptX Adaptive / aptX Lossless / ADSP ライブ計測を使う場合のみ必要 |
+| **任意環境** | **root（KernelSU / APatch / Magisk）** は Companion（APM パッチ、aptX Adaptive / Lossless など）の導入や ADSP ライブ計測に必要です。環境によってはマウント用メタモジュール（Hybrid Mount 等）も必要です。 |
 
 ---
 
@@ -55,15 +57,17 @@ Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Blue
 2. **Vector** で「Galaxy Codec Tools」を有効にし、適用範囲を選びます。
    - **Bluetooth**（`com.android.bluetooth`）— **必須**
    - **設定**（`com.android.settings`）— 開発者向けオプションの表示拡張を使う場合（推奨）
+   - **システムフレームワーク**（`system`）— サンプルレートの高速切替で `system_server` のフックを使う場合（有効化後に端末を再起動）
 3. Bluetooth を一度オフ→オン（または端末を再起動）し、アプリの「診断」タブでフックが有効になっていれば完了です。
 
 ---
 
-## aptX Adaptive / aptX Lossless を使う場合（任意）
+## Companion を使う場合（任意）
 
 1. アプリの「設定」タブ → **aptX Adaptive（R2.1 / R2.2）** から **「内蔵モジュールを導入」** をタップし、root 権限を許可します。
 2. 画面上部のバナーから端末を **通常再起動** します（ソフトリブート不可）。
-3. 再起動後、**「aptX Adaptive（R2.1 / R2.2）」** をオンにして Bluetooth を入れ直し、対応イヤホンを接続します。
+   - 高速切替の APM パッチは対応端末で適用されます。診断レポートの `[Snapshot]` にある `apm_fast_switch` で適用状態を確認できます。
+3. aptX Adaptive を使う場合は、**「aptX Adaptive（R2.1 / R2.2）」** をオンにして Bluetooth を入れ直し、対応イヤホンを接続します。
 4. **aptX Lossless（QHS・実験的）** も使いたい場合は、同じ画面で **「aptX Lossless」** をオンにして再度 **通常再起動** してください。
    - **システムパーティションや署名済みファームウェアは一切書き換えません**（メモリ上のオーバーレイのみで動作するため、temproot 環境でも安全です。オフにして再起動すれば純正に戻ります）。
    - 音楽再生中に「診断」タブの **「ADSP ライブ計測（3秒）」** を押すと、QHS の動作状態・Bluetooth レベル・Lossless 到達状態をその場で確認できます。

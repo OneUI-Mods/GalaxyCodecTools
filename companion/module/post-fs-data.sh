@@ -84,10 +84,16 @@ prepare_hal() (
     resetprop -n debug.galaxycodectools.aptx_ad_hal_state pending_mount || true
 )
 
+prepare_apm() (
+    . "$MODDIR/apm.sh"
+    apm_post
+)
+
 prepare_qhs() (
     . "$MODDIR/qhs.sh"
     qhs_post
 )
 
 prepare_hal || true
+prepare_apm || true
 prepare_qhs || true

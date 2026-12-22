@@ -13,12 +13,13 @@ trap 'rm -rf "$root"' EXIT
 export root GALAXY_CODEC_PROC="$root/proc" GALAXY_CODEC_SLEEP=0
 mkdir -p "$GALAXY_CODEC_PROC"
 export MODPATH="$root/module" ARCH=arm64 PATH="$root/bin:$PATH"
+export GALAXY_CODEC_APM_STOCK="$root/apm_stock"
 export props="$root/props" vendor_fp_mock=vendor1 system_fp_mock=system1
 mkdir -p "$MODPATH/bin" "$root/bin" "$root/adb/ksu"
 cp module/module.prop "$MODPATH/"
-for script in customize post-fs-data service qhs uninstall; do
+for script in customize post-fs-data service apm qhs uninstall; do
     sed -e "s|/data/adb|$root/adb|g" \
-        -e "s|^stock=.*|stock=$root/stock|" \
+        -e "s|^stock=/vendor/.*|stock=$root/stock|" \
         -e 's|system\$stock|system/target|' "module/$script.sh" > "$MODPATH/$script.sh"
 done
 cat > "$MODPATH/bin/patch_bt_audio_hal" <<'PATCH'
@@ -28,8 +29,18 @@ if [ "$1" = --verify-only ]; then
 elif [ "$1" = --is-patched ]; then
     grep -Eq '^(old|patched):' "$2"
 else
+    grep -Eq '^(stock|old|patched):' "$1" || exit 1
     sed -E 's/^(stock|old):/patched:/' "$1" > "$2"
 fi
+PATCH
+cat > "$MODPATH/bin/patch_audio_policy" <<'PATCH'
+#!/bin/sh
+case "$1" in
+    --check-compatible) grep -Eq '^(apm|fast|partial):' "$2" ;;
+    --is-patched) grep -Eq '^(fast|partial):' "$2" ;;
+    --verify-only) grep -q '^fast:' "$2" ;;
+    *) grep -Eq '^(apm|fast|partial):' "$1" && sed -E 's/^(apm|partial):/fast:/' "$1" > "$2" ;;
+esac
 PATCH
 cat > "$MODPATH/bin/patch_bt_nvm" <<'PATCH'
 #!/bin/sh
@@ -54,26 +65,34 @@ cat > "$root/bin/resetprop" <<'RESET'
 if [ "$1" = -n ]; then shift; fi
 printf '%s\n' "$2" > "$props.$1"
 RESET
-printf '#!/bin/sh\nexit 0\n' > "$root/bin/chcon"
+printf '#!/bin/sh\necho "$@" >> "$root/contexts"\n' > "$root/bin/chcon"
 cat > "$root/bin/pidof" <<'PID'
 #!/bin/sh
-if [ "$1" = android.hardware.bluetooth@aidl-service-qti ]; then
+if [ -n "${trace_pid:-}" ]; then echo "$1" >> "$root/pid_trace"; fi
+if [ "$1" = "${bt_live:-android.hardware.bluetooth@aidl-service-qti}" ]; then
     count=$(cat "$root/pid_count" 2>/dev/null || echo 0)
     echo $((count + 1)) > "$root/pid_count"
     case "${bt_health:-}" in
         loop) echo $((400 + count)) ;;
+        once) if [ "$count" = 0 ]; then echo 400; else echo 401; fi ;;
         exit) [ "$count" = 0 ] && echo 400 ;;
         off) exit 1 ;;
         *) echo 400 ;;
     esac
     exit
 fi
+if [ "$1" = audioserver ] && [ -d "$GALAXY_CODEC_PROC/411" ]; then echo 411; exit; fi
 [ "$1" = audiohalservice.qti ] && [ -d "$GALAXY_CODEC_PROC/101" ] && echo 101
 PID
 cat > "$root/bin/kill" <<'KILL'
 #!/bin/sh
 set -eu
 echo "$1" >> "$root/kills"
+if [ "$1" = 411 ] || [ "$1" = 412 ]; then
+    rm -rf "$GALAXY_CODEC_PROC/$1"
+    if [ -d "$root/apm_restarted" ]; then mv "$root/apm_restarted" "$GALAXY_CODEC_PROC/422"; fi
+    exit 0
+fi
 [ "$1" = 101 ] || exit 1
 rm -rf "$GALAXY_CODEC_PROC/101"
 if [ -d "$root/restarted" ]; then mv "$root/restarted" "$GALAXY_CODEC_PROC/202"; fi
@@ -86,13 +105,28 @@ shift 4
 case "$1" in
     true) exit 0 ;;
     sha256sum)
-        digest=$(sha256sum "$root/init_nvm") || exit 1
+        if [ "$2" = "$GALAXY_CODEC_APM_STOCK" ]; then
+            digest=$(sha256sum "$root/init_apm") || exit 1
+        else
+            digest=$(sha256sum "$root/init_nvm") || exit 1
+        fi
         printf '%s  %s\n' "${digest%% *}" "$2" ;;
     umount)
+        if [ "$2" = "$GALAXY_CODEC_APM_STOCK" ]; then
+            echo umount >> "$root/apm_mounts"
+            cp "$root/underlying_apm" "$root/init_apm"
+            exit
+        fi
         [ "$2" = "$nvm" ] || exit 1
         echo umount >> "$root/qhs_mounts"
         cp "$nvm" "$root/init_nvm" ;;
     mount)
+        if [ "$5" = "$GALAXY_CODEC_APM_STOCK" ]; then
+            [ "$2 $3" = "-o bind" ] || exit 1
+            echo bind >> "$root/apm_mounts"
+            [ ! -f "$root/apm_bind_failed" ] && cp "$4" "$root/init_apm"
+            exit
+        fi
         if [ "$5" = "${nvm:-}" ]; then
             [ "$2 $3" = "-o bind" ] || exit 1
             echo bind >> "$root/qhs_mounts"
@@ -104,8 +138,12 @@ case "$1" in
         [ ! -f "$root/bind_failed" ] || exit 1
         cp "$4" "$root/init_stock" ;;
     cmp)
-        if [ "$3" = "${nvm:-}" ]; then cmp -s "$root/init_nvm" "$4"
+        if [ "$3" = "$GALAXY_CODEC_APM_STOCK" ]; then cmp -s "$root/init_apm" "$4"
+        elif [ "$3" = "${nvm:-}" ]; then cmp -s "$root/init_nvm" "$4"
         else cmp -s "$root/init_stock" "$4"; fi ;;
+    */patch_audio_policy)
+        if [ "$2" = "$GALAXY_CODEC_APM_STOCK" ]; then "$1" "$root/init_apm" "$3"
+        else "$1" "$2" "$root/init_apm"; fi ;;
     */patch_bt_nvm) "$1" --verify-only "$root/init_nvm" ;;
     */patch_bt_audio_hal) "$1" --verify-only "$root/init_stock" ;;
     *) exit 1 ;;
@@ -114,7 +152,7 @@ NS
 touch "$root/no_ns"
 chmod +x "$root"/bin/*
 abort() { echo "$*" >&2; exit 1; }
-set_perm() { :; }
+set_perm() { chmod "$4" "$1" && chcon "$5" "$1"; }
 ui_print() { :; }
 run_module() {
     # 組み込みの kill より優先される関数でテスト用コマンドへ転送する。
@@ -462,8 +500,213 @@ echo 1 > "$flag"
 run_module post-fs-data
 run_module service
 check_qhs 1 active "$name"
-touch "$pending"
+# 既定の AIDL 以外も列挙し、稼働中の HAL が見つかった後はその実装のみを監視する。
+check_bt() (
+    MODDIR=$MODPATH
+    SLEEP_SEC=0
+    . "$MODDIR/qhs.sh"
+    export bt_live="$1" bt_health="$2" trace_pid=1
+    rm -f "$root/pid_count" "$root/pid_trace"
+    status=0
+    qhs_bt_healthy || status=$?
+    [ "$status" = "$3" ]
+    [ "$bt_bin" = "$bt_live" ]
+    [ "$(grep -vc "^$bt_live$" "$root/pid_trace" || true)" = "$4" ]
+    [ "$(tail -1 "$root/pid_trace")" = "$bt_live" ]
+)
+skipped=0
+for service in android.hardware.bluetooth@aidl-service-qti android.hardware.bluetooth-service-qti \
+               android.hardware.bluetooth@1.1-service-qti android.hardware.bluetooth@1.0-service-qti; do
+    check_bt "$service" once 0 "$skipped"
+    check_bt "$service" exit 1 "$skipped"
+    check_bt "$service" loop 1 "$skipped"
+    skipped=$((skipped + 1))
+done
+GALAXY_CODEC_BT_HAL_BIN=custom.qti check_bt custom.qti once 0 0
+
+apm_lib=libaudiopolicymanagerdefault.so
+apm_file="$MODPATH/system/lib64/$apm_lib"
+apm_props="$props.debug.galaxycodectools.apm_fast_switch"
+apm_sha="$MODPATH/apm_stock.sha256"
+apm_id="$MODPATH/apm_stock.build"
+apm_input=$GALAXY_CODEC_APM_STOCK
+check_apm() {
+    [ "$(cat "$apm_props")" = "$1" ]
+    [ "$(cat "${apm_props}_state")" = "$2" ]
+    [ "$(cat "${apm_props}_proc")" = "$3" ]
+}
+check_apm_service() {
+    rm -f "$root/kills" "$root/apm_mounts"
+    run_module service
+    check_apm "$1" "$2" "$3"
+    [ "$(cat "$root/kills" 2>/dev/null || true)" = "${4:-}" ]
+    [ "$(cat "$root/apm_mounts" 2>/dev/null || true)" = "${5:-}" ]
+    rm -rf "$GALAXY_CODEC_PROC/411" "$GALAXY_CODEC_PROC/412" "$GALAXY_CODEC_PROC/422"
+}
+
+# APM 非対応でも HAL と QHS の状態を変更しない。
+echo unsupported > "$apm_input"
+. "$MODPATH/customize.sh"
+run_module post-fs-data
+run_module service
+check_apm 0 patch_failed none
+check_state 1 active
+check_qhs 1 active "$name"
+[ ! -e "$apm_file" ]
+
+# HAL 非対応時も APM と QHS を独立に準備する。両方非対応なら導入しない。
+echo unsupported > "$stock"
+if ( . "$MODPATH/customize.sh" ) 2>/dev/null; then exit 1; fi
+echo apm:1 > "$apm_input"
+cp "$apm_input" "$root/init_apm"
+. "$MODPATH/customize.sh"
+[ ! -f "$target" ]
+[ "$(cat "$apm_file")" = fast:1 ]
+[ "$(cat "$apm_id")" = system3 ]
+[ "$(cat "$apm_sha")" = "$(sha256sum "$apm_input")" ]
+[ "$(LC_ALL=C ls -l "$apm_file" | cut -c1-10)" = -rw-r--r-- ]
+grep -q 'u:object_r:system_lib_file:s0' "$root/contexts"
+run_module post-fs-data
+check_state 0 patch_failed
+check_apm 0 pending_mount none
+check_apm_service 1 active not_running "" bind
+check_state 0 patch_failed
+check_qhs 1 active "$name"
+cmp "$apm_file" "$root/init_apm"
+echo stock:3 > "$stock"
+
+# マウント中の上書き導入と vendor だけの変更では純正ハッシュとシステムビルドを保持する。
+apm_original=$(cat "$apm_sha")
+mv "$apm_sha" "$prev/apm_stock.sha256"
+mv "$apm_id" "$prev/apm_stock.build"
+cp "$apm_file" "$apm_input"
+vendor_fp_mock=vendor5
+. "$MODPATH/customize.sh"
+run_module post-fs-data
+check_apm 0 pending_mount none
+[ "$(cat "$apm_sha")" = "$apm_original" ]
+[ "$(cat "$apm_id")" = system3 ]
+check_apm_service 1 active not_running
+check_state 1 active
+rm "$prev/apm_stock.sha256" "$prev/apm_stock.build"
+
+# OTA で隠された純正 APM を init 側で取り出し、同じ起動中に再生成する。
+mkdir -p "$GALAXY_CODEC_PROC/1"
+echo "123 1 0:1 / $apm_input rw - tmpfs tmpfs rw" > "$GALAXY_CODEC_PROC/1/mountinfo"
+echo apm:2 > "$root/underlying_apm"
+system_fp_mock=system4
+run_module post-fs-data
+check_apm 0 pending_mount none
+[ "$(cat "$root/apm_mounts")" = umount ]
+[ "$(cat "$apm_file")" = fast:2 ]
+[ "$(cat "$apm_id")" = system4 ]
+cp "$root/underlying_apm" "$apm_input"
+[ "$(cat "$apm_sha")" = "$(sha256sum "$apm_input")" ]
+check_apm_service 1 active not_running "" bind
+
+# 自シェルで既に純正が見えていても init 側の古い単独マウントを解除する。
+system_fp_mock=system4b
+echo apm:2b > "$apm_input"
+cp "$apm_input" "$root/underlying_apm"
+rm "$root/apm_mounts"
+run_module post-fs-data
+[ "$(cat "$root/apm_mounts")" = umount ]
+[ "$(cat "$apm_file")" = fast:2b ]
+check_apm_service 1 active not_running "" bind
+
+# ディレクトリのマウントは外さず、旧版を撤去して次回の純正検出まで待つ。
+rm "$GALAXY_CODEC_PROC/1/mountinfo"
+cp "$apm_file" "$apm_input"
+system_fp_mock=system5
+rm -f "$root/apm_mounts"
+run_module post-fs-data
+check_apm 0 patch_failed none
+[ ! -e "$apm_file" ]
+[ ! -e "$root/apm_mounts" ]
+check_apm_service 0 patch_failed none
+check_state 1 active
+echo apm:3 > "$apm_input"
+run_module post-fs-data
+check_apm 0 pending_mount none
+[ "$(cat "$apm_file")" = fast:3 ]
+[ "$(cat "$apm_id")" = system5 ]
+cp "$apm_file" "$root/init_apm"
+check_apm_service 1 active not_running
+# ビルドが変わらなくてもハッシュの変化と破損を検出する。
+echo apm:4 > "$apm_input"
+run_module post-fs-data
+[ "$(cat "$apm_file")" = fast:4 ]
+cp "$apm_file" "$root/init_apm"
+check_apm_service 1 active not_running
+echo broken > "$apm_file"
+run_module post-fs-data
+[ "$(cat "$apm_file")" = fast:4 ]
+echo apm:other > "$root/init_apm"
+check_apm_service 0 patch_failed none
+[ "$(cat "$root/init_apm")" = apm:other ]
+cp "$apm_input" "$root/init_apm"
+touch "$root/adb/metamodule/disable"
+check_apm_service 0 no_metamodule none
+rm "$root/adb/metamodule/disable"
+touch "$root/apm_bind_failed"
+check_apm_service 0 mount_failed none "" bind
+rm "$root/apm_bind_failed"
+
+# ビルド情報や純正ハッシュが欠けている場合は、cat のエラーを残さず bind を中止する。
+for metadata in "$apm_id" "$apm_sha"; do
+    mv "$metadata" "$metadata.saved"
+    check_apm_service 0 patch_failed none
+    mv "$metadata.saved" "$metadata"
+done
+if grep -E 'cat: .*apm_stock\.(build|sha256)' "$root/adb/galaxy_codec_tools_aptx_ad.log"; then exit 1; fi
+
+# audioserver と別名のプロセス、読み取れないマッピング、再起動の成功と失敗。
+apm_old="$root/original/$apm_lib (deleted)"
+apm_fast="$root/patched/$apm_lib"
+cp "$apm_input" "$apm_old"
+cp "$apm_file" "$apm_fast"
+mock_process "$GALAXY_CODEC_PROC/411" "$apm_fast"
+check_apm_service 1 active bind_verified "" bind
+mock_process "$GALAXY_CODEC_PROC/411" "$apm_fast"
+rm "$GALAXY_CODEC_PROC/411/maps"
+check_apm_service 1 active verified
+mock_process "$GALAXY_CODEC_PROC/411" "$apm_old"
+rm -rf "$GALAXY_CODEC_PROC/411/map_files"
+check_apm_service 1 active unreadable
+mkdir -p "$root/unrelated"
+echo unknown > "$root/unrelated/$apm_lib"
+mock_process "$GALAXY_CODEC_PROC/412" "$root/unrelated/$apm_lib"
+check_apm_service 1 active unreadable
+mock_process "$GALAXY_CODEC_PROC/411" "$apm_old"
+mock_process "$root/apm_restarted" "$apm_fast"
+check_apm_service 1 active restarted_verified 411
+mock_process "$GALAXY_CODEC_PROC/412" "$apm_old"
+mock_process "$root/apm_restarted" "$apm_fast"
+check_apm_service 1 active restarted_verified 412
+
+# bind 後に audioserver を再起動し、後継プロセスの検証が済んでから有効にする。
+cp "$apm_input" "$root/init_apm"
+run_module post-fs-data
+check_apm 0 pending_mount none
+mock_process "$GALAXY_CODEC_PROC/411" "$apm_old"
+mock_process "$root/apm_restarted" "$apm_fast"
+check_apm_service 1 active bind_restarted_verified 411 bind
+
+mock_process "$GALAXY_CODEC_PROC/411" "$apm_old"
+mock_process "$root/apm_restarted" "$apm_old"
+cp "$apm_input" "$root/init_apm"
+cp "$apm_input" "$root/underlying_apm"
+check_apm_service 0 mount_failed none 411 "$(printf 'bind\numount')"
+check_state 1 active
+check_qhs 1 active "$name"
+cmp "$apm_input" "$root/init_apm"
+
+touch "$pending" "$MODPATH/apm_prepared" "$MODPATH/apm_prepared.123456" "$apm_sha.tmp" "$apm_id.tmp"
 run_module uninstall
+[ ! -e "$MODPATH/apm_prepared" ]
+[ ! -e "$MODPATH/apm_prepared.123456" ]
+[ ! -e "$apm_sha.tmp" ]
+[ ! -e "$apm_id.tmp" ]
 [ ! -e "$flag" ]
 [ ! -e "$cache" ]
 [ ! -e "$pending" ]

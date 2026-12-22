@@ -24,6 +24,7 @@ import java.lang.ref.WeakReference
 import java.lang.reflect.Executable
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -55,6 +56,10 @@ private val expectedHooks = requiredHooks + setOf(
 // オーバーロードごとの登録 ID を論理名に戻して判定する。
 private fun hookNames(ids: Set<String>) = ids.mapTo(mutableSetOf()) { it.substringBefore(".overload") }
 internal fun hooksReady(ids: Set<String>) = hookNames(ids).containsAll(requiredHooks)
+
+// STATE_TURNING_ON の通知より先に LeAudioService が初期化されることがある。
+internal fun shouldResetLeAudioForAdapterState(state: Int): Boolean =
+    state == BluetoothAdapter.STATE_OFF || state == BluetoothAdapter.STATE_TURNING_OFF
 
 internal data class CodecDiagnostic(
     val index: Int, val name: String, val extendedCodecId: Long?,
@@ -194,7 +199,7 @@ internal fun Any?.profileCall(name: String, device: BluetoothDevice? = null): An
     else javaClass.getMethod(name, BluetoothDevice::class.java).invoke(this, device)
 }.getOrNull()
 
-private fun ClassLoader.profileStatic(owner: String, name: String): Any? = runCatching {
+internal fun ClassLoader.profileStatic(owner: String, name: String): Any? = runCatching {
     loadClass("com.android.bluetooth.$owner").getMethod(name).invoke(null)
 }.getOrNull()
 
@@ -251,6 +256,8 @@ internal class A2dpHooks(
     previous: Bundle?,
 ) {
     private val cache = DexFeatureCache(context, DexFeatureCache.BLUETOOTH)
+    private val autoDeoptimizer = InlineDeoptimizer(context, loader, DexFeatureCache.BLUETOOTH_DEOPT)
+    private val hookedMethods = CopyOnWriteArraySet<Method>()
     @Volatile private var bindings = emptyMap<A2dpTarget, A2dpBinding>()
     private val disabled = CodecSettings(masterEnabled = false)
     @Volatile private var settings = disabled
@@ -272,7 +279,7 @@ internal class A2dpHooks(
     @Volatile private var sinkMode = previous?.sinkMode()
     @Volatile private var sinkOpusBaseline = previous?.getLong("sinkOpusBaseline", -1L) ?: -1L
     @Volatile private var sinkAacBaseline = previous?.getLong("sinkAacBaseline", -1L) ?: -1L
-    val ids = java.util.concurrent.CopyOnWriteArraySet<String>()
+    val ids = CopyOnWriteArraySet<String>()
     val hookReady get() = hooksReady(ids)
     private val missingHooks get() = (expectedHooks - hookNames(ids)).joinToString(",")
     private val codecStatusChanges = CodecStatusChanges()
@@ -300,6 +307,8 @@ internal class A2dpHooks(
     }
 
     private val handler = Handler(Looper.getMainLooper())
+    private val leAudio = LeAudioHooks(context, loader, handler) { publish() }
+    fun leAudioReloadState() = leAudio.reloadState()
     private var receiverRegistered = false
     private var observerRegistered = false
     private var requestedSinkCodecs: SinkCodecs? = null
@@ -312,6 +321,13 @@ internal class A2dpHooks(
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (retired) return
+            if (intent.action == LeAudioHooks.ACTIVE_CHANGED) {
+                runCatching {
+                    val device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                    leAudio.activeDeviceChanged(device != null)
+                }.onFailure { context.hookError("leaudio.active", it) }
+                return
+            }
             if (intent.action == BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED) {
                 if (intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1) == BluetoothProfile.STATE_DISCONNECTED) {
                     disconnected(intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java))
@@ -320,7 +336,10 @@ internal class A2dpHooks(
             }
             if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
             val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
-            syncSink(state == BluetoothAdapter.STATE_ON)
+            syncSink(
+                adapterState = state == BluetoothAdapter.STATE_ON,
+                resetLeAudio = shouldResetLeAudioForAdapterState(state),
+            )
         }
     }
 
@@ -346,12 +365,14 @@ internal class A2dpHooks(
 
     @Synchronized fun retire() {
         retired = true
+        leAudio.retire()
         serviceRef.clear()
         lastPreferenceBlock.set(null)
         lastNormalization.set(null)
         cancelActivation()
         cancelRetry()
         cache.retire()
+        autoDeoptimizer.retire()
         handler.removeCallbacksAndMessages(null)
         if (receiverRegistered) {
             receiverRegistered = false
@@ -368,8 +389,8 @@ internal class A2dpHooks(
 
     // 実行元は BLUETOOTH_CONNECT を持つ Bluetooth プロセス。
     @SuppressLint("MissingPermission")
-    private fun adapterOn() =
-        context.getSystemService(BluetoothManager::class.java)?.adapter?.state == BluetoothAdapter.STATE_ON
+    private fun adapterStateValue() =
+        context.getSystemService(BluetoothManager::class.java)?.adapter?.state ?: BluetoothAdapter.STATE_OFF
 
     private fun requestSink(enable: Boolean) {
         val intent = Intent(SINK_ACTION).setPackage("com.android.bluetooth").putExtra(SINK_EXTRA, enable)
@@ -378,11 +399,12 @@ internal class A2dpHooks(
         if (!enable && SINK_CLEANUP !in ids) sinkMode = null
     }
 
-    @Synchronized private fun syncSink(adapterState: Boolean? = null) {
+    @Synchronized private fun syncSink(adapterState: Boolean? = null, resetLeAudio: Boolean? = null) {
         if (retired) return
         handler.removeCallbacks(restartSink)
         runCatching {
-            val on = adapterState ?: adapterOn()
+            val state by lazy(LazyThreadSafetyMode.NONE) { adapterStateValue() }
+            val on = adapterState ?: (state == BluetoothAdapter.STATE_ON)
             val next = readSettings()
             val action = InstantProfilePolicy.decide(next, on, requestedSinkCodecs,
                 sinkMode == true, restartAt > SystemClock.uptimeMillis())
@@ -394,6 +416,7 @@ internal class A2dpHooks(
                     cancelActivation()
                 }
                 profileDiag.set("")
+                if (resetLeAudio ?: shouldResetLeAudioForAdapterState(state)) leAudio.bluetoothOff()
                 serviceRef.clear()
                 lhdcAttempts.reset()
                 resetNegotiation("bt_off")
@@ -460,6 +483,8 @@ internal class A2dpHooks(
     @Synchronized private fun refresh(initial: CodecSettings? = null): Boolean {
         if (retired) return false
         val requested = initial ?: readSettings()
+        // LE Audio は A2DP 用ネイティブシンボルの検出結果に依存しない。
+        leAudio.apply(requested)
         val companion = SnapdragonGuard.aptxAdaptiveCompanionActive(properties)
         val next = requested.copy(unlockAptxAdaptive = requested.unlockAptxAdaptive && companion)
         runCatching { bridge.configure(next) }.onFailure {
@@ -526,7 +551,7 @@ internal class A2dpHooks(
 
     fun snapshot(status: String = nativeStatus()) = Snapshot(
         nativeStatus = status, nativeEvents = bridge.events(), supportedCodecTypes = summaries.supported,
-        profileDiag = profileDiag.get(),
+        profileDiag = profileDiag.get(), leAudioState = leAudio.stateSummary(),
         prioritiesSummary = summaries.priorities, offloadingSummary = summaries.offloading,
         hookReady = hookReady, snapdragonSupported = SnapdragonGuard.supported(properties),
         properties = properties.summary(), hooks = ids.joinToString(","), missingHooks = missingHooks, sinkMode = sinkMode,
@@ -565,7 +590,8 @@ internal class A2dpHooks(
         if (registered) deoptimizeCallers("deopt.$owner.$name", resolver.inlineCallers(owner, name))
     }
 
-    private fun deoptimizeCallers(tag: String, callers: List<Executable>) {
+    @Synchronized private fun deoptimizeCallers(tag: String, callers: List<Executable>) {
+        if (retired) return
         // 未コンパイルの場合は false が返る。例外が発生しても残りの呼び出し元を処理する。
         for (caller in callers) {
             if (!attemptedDeopt.add(caller)) continue
@@ -590,21 +616,21 @@ internal class A2dpHooks(
     private fun registerAround(id: String, method: Method, intercept: (Chain) -> Any?): Boolean =
         runCatching {
             module.hook(method).setId(id).intercept { chain -> intercept(chain) }
-            ids.add(id)
-        }.onFailure { context.hookError(id, it) }.isSuccess
-
-    private fun registerSinkAutoOff(method: Method): Boolean {
-        val id = A2dpTarget.AUTO_OFF.id
-        return runCatching {
-            module.hook(method).setId(id).intercept { chain ->
-                // 切断・再設定に伴う自動停止だけを抑止し、明示的な停止要求はそのまま届ける。
-                if (InstantProfilePolicy.suppressAutoOff(settings, retired)) null else chain.proceed()
-            }
+            hookedMethods.add(method)
             ids.add(id)
         }.onFailure {
-            if (it !is ClassNotFoundException && it !is NoSuchMethodException) context.hookError(id, it)
+            // 自動停止の処理を持たない機種では、従来どおりシンボルの欠落を報告しない。
+            if (id == A2dpTarget.AUTO_OFF.id && (it is ClassNotFoundException || it is NoSuchMethodException)) {
+                return@onFailure
+            }
+            context.hookError(id, it)
         }.isSuccess
-    }
+
+    private fun registerSinkAutoOff(method: Method): Boolean =
+        registerAround(A2dpTarget.AUTO_OFF.id, method) { chain ->
+            // 切断・再設定に伴う自動停止だけを抑止し、明示的な停止要求はそのまま届ける。
+            if (InstantProfilePolicy.suppressAutoOff(settings, retired)) null else chain.proceed()
+        }
 
     @Synchronized private fun recordSink(running: Boolean) {
         if (retired) return
@@ -619,7 +645,7 @@ internal class A2dpHooks(
     private fun installPreferenceChecks(resolver: A2dpSymbols) {
         if (Build.VERSION.SDK_INT >= 35) {
             val installed = CodecApi35.installAdaptiveFactories(module, resolver, "codec", ids,
-                { id, error -> context.hookError(id, error) }, aptxLlEnabled = {
+                { id, error -> context.hookError(id, error) }, hookedMethods = hookedMethods, aptxLlEnabled = {
                     val s = settings
                     !retired && s.masterEnabled && s.unlockAptxLl
                 }) {
@@ -660,7 +686,9 @@ internal class A2dpHooks(
         if (installed) deoptimizeCallers("deopt.A2dpService.isCurrentPeerCodec", resolver.currentPeerCodecCallers())
     }
 
-    @Synchronized fun install(initial: CodecSettings?, onReady: () -> Unit, onFinished: () -> Unit = {}) {
+    @Synchronized fun install(
+        initial: CodecSettings?, onReady: () -> Unit, previousLeAudio: Array<*>? = null, onFinished: () -> Unit = {},
+    ) {
         if (retired) return onFinished()
         runCatching { refresh(initial) }.onFailure { context.hookError("refresh", it) }
         val direct = A2dpTarget.entries.mapNotNull { target ->
@@ -755,6 +783,8 @@ internal class A2dpHooks(
             publish()
             result
         }
+        runCatching { leAudio.install(previousLeAudio, ::registerAround, ::deoptimizeCallers) }
+            .onFailure { context.hookError("leaudio.install", it) }
         reportRegistration("standard", direct.keys)
         runCatching { context.contentResolver.registerContentObserver(ConfigProvider.REFRESH, false, observer) }
             .onSuccess { observerRegistered = true }
@@ -762,15 +792,21 @@ internal class A2dpHooks(
         runCatching {
             val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
             filter.addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+            filter.addAction(LeAudioHooks.ACTIVE_CHANGED)
             context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
             receiverRegistered = true
         }.onFailure { context.hookError("registerReceiver", it) }
         syncSink()
         if (hookReady) onReady()
         val missing = A2dpTarget.entries.toSet() - direct.keys
-        if (missing.isEmpty()) return onFinished()
+        // 追加の探索が不一致でも、直接登録済みの A2DP と LE Audio はまとめて保護する。
+        fun finishRegistration() {
+            if (!retired) autoDeoptimizer.schedule(hookedMethods) { deoptimizeCallers("deopt.auto", it) }
+            onFinished()
+        }
+        if (missing.isEmpty()) return finishRegistration()
         cache.resolve(
-            onCleanup = onFinished,
+            onCleanup = ::finishRegistration,
             restore = { resolver.restore(missing, it) },
             scan = { resolver.scan(missing, it) },
         ) { resolved ->

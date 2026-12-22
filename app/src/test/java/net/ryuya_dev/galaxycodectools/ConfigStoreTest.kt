@@ -6,6 +6,46 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConfigStoreTest {
+    @Test fun leAudioSettingsDefaultToObservationAndStayIndependentOfA2dp() {
+        val values = mutableMapOf<String, Any>()
+        fun read() = readCodecSettings(
+            { key, default -> values[key] as? Boolean ?: default }, values["preset"] as? String,
+            { key, default -> values[key] as? Int ?: default }, values["leAudioMode"] as? String,
+        )
+        val defaults = read()
+        assertFalse(defaults.leAudioActive)
+        assertFalse(defaults.leAudioEnabled)
+        assertFalse(defaults.leAudioUnlockOpus)
+        assertEquals(LeAudioMode.AUTO, defaults.leAudioMode)
+        for (mode in LeAudioMode.entries) {
+            val enabled = defaults.copy(leAudioEnabled = true, leAudioUnlockOpus = true, leAudioMode = mode)
+            enabled.writeSettings(values::set, values::set, values::set)
+            assertEquals(enabled, read())
+            assertEquals(mode.name, values["leAudioMode"])
+            assertTrue(read().leAudioActive)
+            assertFalse(read().unlockOpus)
+            assertFalse(read().lowLatencyEnabled)
+            assertEquals(CodecPolicy.priorities(defaults), CodecPolicy.priorities(read()))
+            enabled.copy(masterEnabled = false).writeSettings(values::set, values::set, values::set)
+            assertFalse(read().leAudioActive)
+            assertTrue(read().leAudioEnabled)
+            assertEquals(mode, read().leAudioMode)
+        }
+        values["leAudioMode"] = "future_mode"
+        assertEquals(LeAudioMode.AUTO, read().leAudioMode)
+    }
+
+    @Test fun leAudioStateIsBoundedRedactedAndClearedWithBluetooth() {
+        val previous = Snapshot(pid = 1, updatedAt = 1)
+        assertEquals("", previous.leAudioState)
+        val next = previous.copy(leAudioState = "installed;peer=AB:CD:EF:01:02:03;" + "x".repeat(600)).forStorage(previous)
+        assertTrue(next.leAudioState.startsWith("installed;peer=<MAC>;"))
+        assertEquals(512, next.leAudioState.length)
+        assertTrue(next.needsWrite(previous))
+        assertFalse(next.copy(updatedAt = 2).forStorage(next).needsWrite(next))
+        assertEquals("", Snapshot(pid = 2).forStorage(next).leAudioState)
+    }
+
     @Test fun bluetoothSnapshotsKeepSystemReportsAcrossProcessRestarts() {
         val previous = Snapshot(pid = 100, systemState = "installed;cfg=4;unmute=3")
         val bluetooth = Snapshot(pid = 101, nativeStatus = "state=installed")

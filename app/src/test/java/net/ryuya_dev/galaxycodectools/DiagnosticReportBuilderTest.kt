@@ -10,6 +10,20 @@ import org.junit.Test
 class DiagnosticReportBuilderTest {
     private val time = ZonedDateTime.parse("2026-01-02T03:04:05+09:00")
 
+    @Test fun leAudioSettingsAndObservedCodecAppearSeparatelyInReport() {
+        val settings = CodecSettings(leAudioEnabled = true, leAudioUnlockOpus = true, leAudioMode = LeAudioMode.LOW_LATENCY)
+        val state = "installed;group=1;out=LC3/48k/16b/10ms/120B(96kbps);mode=LOW_LATENCY;ingame=true"
+        val snapshot = Snapshot(pid = 1, leAudioState = "$state;peer=01:23:45:67:89:AB", profileDiag = "leActive=true;")
+        val text = DiagnosticReportBuilder.build("test", 1, emptyMap(), settings, snapshot, emptyList())
+        val fields = text.substringAfter("[CodecSettings]").substringBefore("[Snapshot]").lines()
+        assertTrue("leAudioEnabled=true" in fields)
+        assertTrue("leAudioUnlockOpus=true" in fields)
+        assertTrue("leAudioMode=LOW_LATENCY" in fields)
+        assertTrue("unlockOpus=false" in fields)
+        assertTrue("leAudioState=$state;peer=<MAC>" in text.substringAfter("[Snapshot]").lines())
+        assertTrue("[Multipoint & LE Audio]\nleActive=true;" in text)
+    }
+
     @Test fun aptxLlDiagnosticsSeparateNativeFailureFromPendingBluetoothRestart() {
         val enabled = CodecSettings(unlockAptxLl = true)
         assertEquals(true, DiagnosticReportBuilder.settingsFields(enabled)["unlockAptxLl"])
@@ -57,11 +71,50 @@ class DiagnosticReportBuilderTest {
         val snapshotLines = text.substringAfter("[Snapshot]").substringBefore("[Diagnostic Log]").lines()
         assertTrue("settingsState=crash_guard" in snapshotLines)
         assertTrue("systemState=installed;cfg=9;unmute=8" in snapshotLines)
+        assertFalse(snapshotLines.any { it.startsWith("system_counters=") })
         assertTrue("fastSampleRateSwitch=true" in text.substringAfter("[CodecSettings]").substringBefore("[Snapshot]").lines())
         assertEquals(false, DiagnosticReportBuilder.settingsFields(
             settings.copy(fastSampleRateSwitch = false))["fastSampleRateSwitch"])
         assertTrue("qhs_lossless_support=disabled(opt_in_off;44100hz_is_non_lossless_bredr)" in snapshotLines)
         assertEquals(400, text.lineSequence().count { it.startsWith("event=") })
+    }
+
+    @Test fun systemMuteCounterSurvivesStorageAndExport() {
+        val max = Long.MAX_VALUE
+        assertEquals("installed;cfg=2;unmute=0;nomute=5", formatSystemAudioState("installed", 2, 0, 5))
+        for (status in listOf("installed", "partial")) {
+            val state = formatSystemAudioState(status, max, max, max)
+            assertEquals("$status;cfg=$max;unmute=$max;nomute=$max", state)
+            assertTrue(state.length <= 96)
+            val snapshot = Snapshot(pid = 1, systemState = state).forStorage(Snapshot(pid = 1))
+            assertEquals(state, snapshot.systemState)
+            val lines = DiagnosticReportBuilder.build("test", 1, emptyMap(), CodecSettings(),
+                snapshot, emptyList()).lines()
+            assertTrue("systemState=$state" in lines)
+            assertEquals("system_counters=cfg:config_delay_shortened unmute:unmute_delay_shortened " +
+                "nomute:config_change_mute_suppressed", lines.single { it.startsWith("system_counters=") })
+        }
+    }
+
+    @Test fun apmUsesLivePropertiesAsAGroupAndFallsBackOnlyWhenAbsent() {
+        val key = SnapdragonGuard.APM_FAST_SWITCH
+        val state = SnapdragonGuard.APM_FAST_SWITCH_STATE
+        val proc = SnapdragonGuard.APM_FAST_SWITCH_PROC
+        val report = "$key=1\n$state=active\n$proc=verified"
+        fun summary(device: Map<String, String>, properties: String = report) =
+            DiagnosticReportBuilder.build("0.3.24", 39, device, CodecSettings(),
+                Snapshot(pid = 1, properties = properties), emptyList())
+                .substringAfter("[Snapshot]").substringBefore("\n[")
+                .lineSequence().single { it.startsWith("apm_fast_switch=") }.substringAfter('=')
+
+        assertEquals("active(proc=verified)", summary(emptyMap()))
+        assertEquals("active(proc=verified)", summary(mapOf(key to "1", proc to "verified"), "$key=0"))
+        assertEquals("active(proc=unknown)", summary(mapOf(key to "1")))
+        assertEquals("state=mount_failed;proc=unpatched_in_proc", summary(mapOf(
+            key to "0", state to "mount_failed", proc to "unpatched_in_proc")))
+        assertEquals("state=patch_failed;proc=unknown", summary(mapOf(state to "patch_failed")))
+        assertEquals("state=unknown;proc=unknown", summary(mapOf(key to "", state to "", proc to "")))
+        assertEquals("state=unknown;proc=unknown", summary(emptyMap(), ""))
     }
 
     @Test fun qhsUsesLivePropertiesBeforeSnapshotAndReportsFallback() {

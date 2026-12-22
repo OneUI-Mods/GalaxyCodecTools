@@ -62,14 +62,16 @@ class ConfigProvider : ContentProvider() {
             }.getOrNull()
         }
         if (method == DexFeatureCache.METHOD_READ || method == DexFeatureCache.METHOD_WRITE) {
-            val feature = when {
+            val features = when {
                 uid == Process.myUid() -> null
-                uid == Process.BLUETOOTH_UID && callingPackage == "com.android.bluetooth" -> DexFeatureCache.BLUETOOTH
-                uid == Process.SYSTEM_UID && callingPackage == "com.android.settings" -> DexFeatureCache.SETTINGS
+                uid == Process.BLUETOOTH_UID && callingPackage == "com.android.bluetooth" ->
+                    setOf(DexFeatureCache.BLUETOOTH, DexFeatureCache.BLUETOOTH_DEOPT)
+                uid == Process.SYSTEM_UID && callingPackage == "com.android.settings" ->
+                    setOf(DexFeatureCache.SETTINGS, DexFeatureCache.SETTINGS_DEOPT)
                 else -> throw SecurityException("UID $uid")
             }
             val key = extras?.getString(DexFeatureCache.KEY) ?: return null
-            if (feature != null && !key.startsWith("$feature|")) throw SecurityException("UID $uid")
+            if (features != null && features.none { key.startsWith("$it|") }) throw SecurityException("UID $uid")
             // 更新中に旧モジュールの解析結果が新世代を追い出さないようにする。
             if (key.split('|', limit = 4).getOrNull(2) != BuildConfig.VERSION_CODE.toString()) return null
             if (method == DexFeatureCache.METHOD_READ) return Bundle().apply {

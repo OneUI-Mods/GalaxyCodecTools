@@ -313,11 +313,12 @@ class HookEntry : XposedModule() {
     private fun connect(
         context: Context, loader: ClassLoader, bridge: NativeBridge, digest: String, epoch: Long,
         previous: Bundle?, startup: CodecSettings? = null, onReady: () -> Unit = {},
+        previousLeAudio: Array<*>? = null,
         onCleanup: (Set<String>) -> Unit = {},
     ): A2dpHooks {
         val hooks = A2dpHooks(this, context, loader, bridge, digest, epoch, previous)
         current = hooks
-        hooks.install(startup, onReady) { onCleanup(hooks.ids) }
+        hooks.install(startup, onReady, previousLeAudio) { onCleanup(hooks.ids) }
         main.postDelayed({
             runCatching {
                 if (current === hooks) {
@@ -356,7 +357,7 @@ class HookEntry : XposedModule() {
         }
         host.context.diagnostic("hot_reload", "start")
         param.setSavedInstanceState(arrayOf(host.context, host.loader, host.bridge.loader,
-            host.digest, host.epoch, host.snapshot().bundle()))
+            host.digest, host.epoch, host.snapshot().bundle(), host.leAudioReloadState()))
         host.retire()
         current = null
         main.removeCallbacksAndMessages(null)
@@ -411,7 +412,8 @@ class HookEntry : XposedModule() {
                     val digest = saved[3] as String
                     check(nativeDigest(moduleApplicationInfo) == digest)
                     connect(context, loader, NativeBridge(saved[2] as ClassLoader),
-                        digest, saved[4] as Long, saved[5] as Bundle, onReady = ::ready) { cleanup(context, it) }
+                        digest, saved[4] as Long, saved[5] as Bundle, onReady = ::ready,
+                        previousLeAudio = saved.getOrNull(6) as? Array<*>) { cleanup(context, it) }
                 }
                 else -> cleanup(context, emptySet())
             }

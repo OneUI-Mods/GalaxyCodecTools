@@ -34,6 +34,33 @@ class SnapdragonGuardTest {
         }
     }
 
+    @Test fun staleReportCannotReactivateApmOrRestoreItsProcessState() {
+        val key = SnapdragonGuard.APM_FAST_SWITCH
+        val state = SnapdragonGuard.APM_FAST_SWITCH_STATE
+        val proc = SnapdragonGuard.APM_FAST_SWITCH_PROC
+        val report = "$key=1\n$state=active\n$proc=verified"
+        val current = mapOf(key to "", state to "", proc to "")
+        assertEquals(current, SnapdragonGuard.deviceProperties(current, report))
+        assertFalse(SnapdragonGuard.apmFastSwitchActive(emptyMap()))
+        for (value in listOf("", "0", "true", "active", " 1")) {
+            assertFalse(SnapdragonGuard.apmFastSwitchActive(mapOf(key to value, state to "active")))
+        }
+        val live = mapOf(key to "1", state to "active", proc to "verified")
+        assertTrue(SnapdragonGuard.apmFastSwitchActive(SnapdragonGuard.deviceProperties(live, "$key=0")))
+    }
+
+    @Test fun apmAloneEnablesUpdateChecksWithoutEnablingTheHal() {
+        val props = mapOf(SnapdragonGuard.APM_FAST_SWITCH to "1", SnapdragonGuard.COMPANION to "0")
+        val version = SnapdragonGuard.COMPANION_VERSION
+        assertFalse(SnapdragonGuard.canSetAptxAdaptive(true, props))
+        assertEquals(CompanionState.INACTIVE, SnapdragonGuard.companionState(props))
+        assertTrue(SnapdragonGuard.isCompanionOutdated(props, 33, false))
+        assertTrue(SnapdragonGuard.isCompanionOutdated(props + (version to "32"), 33, false))
+        assertFalse(SnapdragonGuard.isCompanionOutdated(props + (version to "32"), 33, true))
+        assertFalse(SnapdragonGuard.isCompanionOutdated(props + (version to "33"), 33, false))
+        assertFalse(SnapdragonGuard.isCompanionOutdated(props + (version to "34"), 33, false))
+    }
+
     @Test fun companionVersionAcceptsOnlyIntegerProperties() {
         val key = SnapdragonGuard.COMPANION_VERSION
         assertEquals(0, SnapdragonGuard.companionVersionCode(emptyMap()))

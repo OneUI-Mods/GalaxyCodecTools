@@ -9,6 +9,7 @@ internal const val RESET_EPOCH = "guard_reset_epoch"
 
 // 再生診断はネイティブ状態の末尾にまとめ、通常の保存とログ追記から除外する。
 private const val NATIVE_STATUS_LIMIT = 8192
+private const val LE_AUDIO_STATE_LIMIT = 512
 internal fun String.persistentStatus() = substringBefore(";rva_offload_rsp=")
 
 private val playbackEvents = setOf("OFFLOAD_REQ", "OFFLOAD_RSP", "A2DP_STARTED", "HAL_START_REQ",
@@ -38,6 +39,7 @@ internal data class Snapshot(
     val nativeEvents: String = "",
     val profileDiag: String = "",
     val systemState: String = "",
+    val leAudioState: String = "",
 ) {
     fun needsWrite(previous: Snapshot) = previous.updatedAt == 0L || copy(updatedAt = previous.updatedAt) != previous
 
@@ -48,6 +50,7 @@ internal data class Snapshot(
             (events.isEmpty() || previous.nativeEvents.endsWith(events))
         return copy(nativeStatus = nativeStatus.persistentStatus(),
             systemState = DiagnosticText.clean(systemState).take(96).ifEmpty { previous.systemState },
+            leAudioState = DiagnosticText.clean(leAudioState).take(LE_AUDIO_STATE_LIMIT),
             nativeEvents = if (unchanged) previous.nativeEvents else events)
     }
 
@@ -67,6 +70,7 @@ internal data class Snapshot(
         putString("missingHooks", DiagnosticText.clean(missingHooks))
         putString("settingsState", DiagnosticText.clean(settingsState))
         putString("systemState", DiagnosticText.clean(systemState).take(96))
+        putString("leAudioState", DiagnosticText.clean(leAudioState).take(LE_AUDIO_STATE_LIMIT))
         putLong("sinkOpusBaseline", sinkOpusBaseline)
         putLong("sinkAacBaseline", sinkAacBaseline)
         sinkMode?.let { putBoolean("sinkMode", it) }
@@ -84,7 +88,7 @@ internal data class Snapshot(
                 data.getInt("pid"), data.getLong("updatedAt"), field("properties"), field("hooks"),
                 data.sinkMode(), data.getLong("sinkOpusBaseline", -1L), data.getLong("sinkAacBaseline", -1L),
                 field("missingHooks"), field("settingsState").take(64), field("nativeEvents"), field("profileDiag", 2048),
-                field("systemState", 96),
+                field("systemState", 96), field("leAudioState", LE_AUDIO_STATE_LIMIT),
             )
         }
     }
@@ -93,15 +97,21 @@ internal data class Snapshot(
 // 旧版の報告やプロファイル初期化前の状態は未確認として扱う。
 internal fun Bundle.sinkMode(): Boolean? = if (containsKey("sinkMode")) getBoolean("sinkMode") else null
 
-internal fun settingsFrom(data: Bundle) = readCodecSettings(data::getBoolean, data.getString("preset"), data::getInt)
+internal fun settingsFrom(data: Bundle) = readCodecSettings(
+    data::getBoolean, data.getString("preset"), data::getInt, data.getString("leAudioMode"),
+)
 
 internal fun readCodecSettings(
     getBoolean: (String, Boolean) -> Boolean, presetName: String?, getInt: (String, Int) -> Int,
+    leAudioModeName: String? = null,
 ) = CodecSettings(
     ultraLowLatencyMode = getBoolean("ultraLowLatencyMode", false),
     lowLatencyMode = getBoolean("lowLatencyMode", false),
     masterEnabled = getBoolean("masterEnabled", true),
     fastSampleRateSwitch = getBoolean("fastSampleRateSwitch", true),
+    leAudioEnabled = getBoolean("leAudioEnabled", false),
+    leAudioUnlockOpus = getBoolean("leAudioUnlockOpus", false),
+    leAudioMode = LeAudioMode.entries.find { it.name == leAudioModeName } ?: LeAudioMode.AUTO,
     unlockAptxLl = getBoolean("unlockAptxLl", false),
     unlockAptxAdaptive = getBoolean("unlockAptxAdaptive", false),
     unlockAptxHd = getBoolean("unlockAptxHd", true),
@@ -127,6 +137,9 @@ internal fun CodecSettings.writeSettings(
     putBoolean("lowLatencyMode", lowLatencyMode)
     putBoolean("masterEnabled", masterEnabled)
     putBoolean("fastSampleRateSwitch", fastSampleRateSwitch)
+    putBoolean("leAudioEnabled", leAudioEnabled)
+    putBoolean("leAudioUnlockOpus", leAudioUnlockOpus)
+    putString("leAudioMode", leAudioMode.name)
     putBoolean("unlockAptxHd", unlockAptxHd)
     putBoolean("unlockAptxLl", unlockAptxLl)
     putBoolean("unlockAptxAdaptive", unlockAptxAdaptive)
@@ -199,6 +212,7 @@ internal class ConfigStore(context: Context) {
         val current = report.copy(
             nativeStatus = DiagnosticText.clean(report.nativeStatus).take(NATIVE_STATUS_LIMIT),
             profileDiag = DiagnosticText.clean(report.profileDiag).take(2048),
+            leAudioState = DiagnosticText.clean(report.leAudioState).take(LE_AUDIO_STATE_LIMIT),
             nativeEvents = DiagnosticText.clean(report.nativeEvents).take(4096),
             settingsState = DiagnosticText.clean(report.settingsState).take(64).ifEmpty { previous.settingsState },
         )
@@ -213,6 +227,7 @@ internal class ConfigStore(context: Context) {
         }
         reports.edit()
             .putString("profileDiag", s.profileDiag)
+            .putString("leAudioState", s.leAudioState)
             .putString("nativeEvents", s.nativeEvents)
             .putString("nativeStatus", s.nativeStatus)
             .putString("supportedCodecTypes", s.supportedCodecTypes)

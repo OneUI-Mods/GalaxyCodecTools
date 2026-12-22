@@ -2,7 +2,7 @@
 
 [日本語](README.md) · English
 
-**Latest release `v0.3.22`**
+**Latest release `v0.3.24`**
 
 A Vector (Xposed) module for Snapdragon-powered Samsung Galaxy devices that unlocks restricted Bluetooth audio codecs and adds receiver mode.  
 Use **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, and Opus**, or turn your Galaxy into a **Bluetooth audio receiver (A2DP Sink)**.
@@ -15,6 +15,8 @@ Use **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, and Opus**, or turn your G
 - **aptX Adaptive & aptX Lossless (experimental)**: Install the bundled Companion module to enable Snapdragon ADSP **aptX Adaptive (44.1 / 48 / 96 kHz)** and **aptX Lossless (QHS, 44.1 kHz)**.
 - **ADSP hardware offload**: Expands ADSP hardware offload for **aptX HD**, **AAC**, and **LDAC** for lower power draw and stable playback.
 - **Codec priority & low-latency mode**: Choose from stock order, high-quality priority, low-latency priority, or custom order, plus optional Low-Latency (LL / ULL) mode.
+- **Fast sample rate switching (kHz)** uses `system_server` hooks to prevent unnecessary muting and fade-ins during A2DP configuration changes. On supported devices, the Companion Audio Policy Manager (APM) patch further reduces the delay before audio resumes.
+- **LE Audio (experimental)** lets you adjust LC3 and Opus playback. The low-latency profile favors shorter frames and requests game mode on supported devices. Opus requires support on both the phone and the connected device.
 - **Bluetooth receiver (A2DP Sink) mode**: Stream high-quality **AAC / SBC / Opus** audio from an iPhone, Mac, or another Android device to your Galaxy without disabling normal earphone playback.
 - **Built-in compatibility & live diagnostics**: Check supported codecs in the **Codecs** tab and inspect live hook status or run a 3-second **Live ADSP capture** (QHS, Bluetooth level, encoder level / Lossless status) in **Diagnostics**.
 
@@ -42,10 +44,10 @@ Use **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, and Opus**, or turn your G
 
 | Item | Requirement |
 |---|---|
-| **Device** | **Snapdragon-powered Samsung Galaxy** (`arm64-v8a`)<br>e.g. Galaxy S24 / S25 Ultra / S26 Ultra (verified on Galaxy S26 Ultra)<br>※ **Exynos / MediaTek models are unsupported** (automatically skipped) |
-| **OS** | Android 14 or later (One UI 6.1–8.5+ / Android 14–17+) |
+| **Device** | **Snapdragon-powered Samsung Galaxy** (`arm64-v8a`), including the Galaxy S23 / S24 / S25 / S26 series.<br>**Tested on the Galaxy S26 Ultra.** Feature availability varies by model and OS version.<br>※ **Exynos / MediaTek models are unsupported** (automatically skipped) |
+| **OS** | Android 14–17+ (One UI 6.1–9+) |
 | **Required** | **Vector** (libxposed API 102 with native module hook support) |
-| **Optional** | **Root (KernelSU / APatch / Magisk)** + a mount metamodule (e.g. Hybrid Mount)<br>※ Required only for aptX Adaptive, aptX Lossless, and Live ADSP capture |
+| **Optional** | **Root (KernelSU / APatch / Magisk)** is required to install Companion (including the APM patch and aptX Adaptive / Lossless support) or run Live ADSP capture. Some setups also require a mount metamodule such as Hybrid Mount. |
 
 ---
 
@@ -55,15 +57,17 @@ Use **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, and Opus**, or turn your G
 2. Enable **Galaxy Codec Tools** in **Vector** and select scopes:
    - **Bluetooth** (`com.android.bluetooth`) — **Required**
    - **Settings** (`com.android.settings`) — Recommended (for the Developer Options codec list)
+   - **System Framework** (`system`) — Enables the `system_server` hooks for fast sample rate switching. Reboot the device after enabling this scope.
 3. Toggle Bluetooth off and back on (or reboot), then open **Diagnostics** in the app to confirm the hooks are active.
 
 ---
 
-## Using aptX Adaptive & aptX Lossless (Optional)
+## Using Companion (Optional)
 
 1. In the app’s **Settings** tab under **aptX Adaptive (R2.1 / R2.2)**, tap **Install bundled module** and grant root permission.
 2. Perform a **full reboot** from the banner at the top of Settings (a soft reboot will not apply the HAL).
-3. After rebooting, turn on **aptX Adaptive (R2.1 / R2.2)**, toggle Bluetooth off/on, and connect compatible headphones.
+   - The APM patch for fast switching applies on supported devices. Check `apm_fast_switch` under `[Snapshot]` in the diagnostic report to see its status.
+3. To use aptX Adaptive, turn on **aptX Adaptive (R2.1 / R2.2)**, toggle Bluetooth off/on, and connect compatible headphones.
 4. To try **aptX Lossless (QHS, experimental)**, turn on **aptX Lossless** on the same screen and perform another **full reboot**.
    - **No physical partitions or signed firmware are ever modified.** Everything runs via an in-memory overlay (temproot-safe), and turning it off + rebooting restores stock settings.
    - During playback, open **Diagnostics** and tap **Capture live ADSP data (3 s)** to check live QHS status, Bluetooth level, and Lossless encoder state.

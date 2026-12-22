@@ -1,6 +1,6 @@
 <resources>
     <string name="app_name">Galaxy Codec Tools</string>
-    <string name="module_description">A2DP codecs and audio offload for Snapdragon Galaxy devices</string>
+    <string name="module_description">A2DP and LE Audio codec controls and audio offload for Snapdragon Galaxy devices</string>
     <string name="settings">Settings</string>
     <string name="catalog">Codecs</string>
     <string name="diagnostics">Diagnostics</string>
@@ -28,6 +28,19 @@
     <string name="unavailable">Settings unavailable on this device.</string>
     <string name="master">Enable module</string>
     <string name="master_hint">Turn off to use the original codec configuration.</string>
+    <string name="le_audio_title">LE Audio (experimental)</string>
+    <string name="le_audio_enable">Control LE Audio codecs</string>
+    <string name="le_audio_hint">You can still view the current codec in Diagnostics when this is off.</string>
+    <string name="le_audio_opus">Unlock Opus / Opus Hi-Res</string>
+    <string name="le_audio_opus_hint">Adds both codecs to the offload list the next time Bluetooth starts. Both your phone and the connected device must support the codec.</string>
+    <string name="le_audio_mode">Playback profile</string>
+    <string name="le_audio_mode_hint">Standard lets the system choose. High quality favors higher sample rates. Low latency favors shorter frames and requests game mode on supported devices.</string>
+    <string name="le_audio_auto">Standard</string>
+    <string name="le_audio_quality">Prefer high quality</string>
+    <string name="le_audio_latency">Prefer low latency</string>
+    <string name="le_audio_saved">LE Audio settings saved.</string>
+    <string name="le_audio_offload_saved">Turn Bluetooth off and back on to refresh the offload list.</string>
+    <string name="le_audio_state">LE Audio status (estimated bitrate per channel)\n%1$s</string>
     <string name="sink_title">Bluetooth receiver mode (A2DP Sink)</string>
     <string name="sink_mode">Receiver mode (Bluetooth speaker)</string>
     <string name="sink_mode_hint">Samsung InstantProfile lets you receive audio from a phone or PC while still sending audio to headphones. Receiver mode stays on when the sender disconnects or changes codecs.</string>
@@ -114,9 +127,9 @@
     <string name="offload_hint">Move encoding to the audio DSP. If audio cuts out, turn off the affected codec here.</string>
     <string name="offload_hd">Requires aptX HD to be unlocked.</string>
     <string name="offload_aac">Add AAC to the offload list.</string>
-    <string name="offload_ldac">Tested on SM8850. The stock HAL accepts only HIGH. The Companion LDAC patch enables HIGH / MID / LOW / ABR. Without it, Bluetooth retries with HIGH if the HAL rejects the selection. Turn this off if audio skips or goes silent.</string>
+    <string name="offload_ldac">For Snapdragon Galaxy devices, including the S23–S26 series. Tested on the Galaxy S26 Ultra. The stock HAL accepts only HIGH. The Companion LDAC patch enables HIGH / MID / LOW / ABR. If the stock HAL rejects the selection, Bluetooth retries with HIGH. Turn this off if audio skips or goes silent.</string>
     <string name="fast_sample_rate_switch">Fast sample rate switching</string>
-    <string name="fast_sample_rate_hint">Shortens the silence when changing the A2DP sample rate (kHz). Enable System Framework as well to unmute audio sooner.</string>
+    <string name="fast_sample_rate_hint">Reduces silence when switching A2DP sample rates (kHz). Enable System Framework in Vector to avoid unnecessary muting. On supported devices, the Companion APM patch shortens the delay further.</string>
     <string name="fast_sample_rate_saved">Fast switching setting saved. No Bluetooth restart needed.</string>
     <string name="low_latency_mode">Low latency mode (experimental)</string>
     <string name="low_latency_hint">Allows the Bluetooth low latency path and requests LL for aptX Adaptive at 48 kHz and a 10 ms interval for supported LHDC v5 devices. Standard offload tries a maximum latency of 60 ms and restores the original value if rejected. Turn this off if dropouts or noise increase.</string>
@@ -157,7 +170,7 @@
     <string name="stock_hd">Priority is disabled and HAL updates skip aptX HD.</string>
     <string name="change_hd">Enables software encoding and optionally registers the DSP route.</string>
     <string name="stock_ldac">High-quality mode normally uses software encoding.</string>
-    <string name="change_ldac">ADSP offload verified on SM8850. The Companion LDAC patch supports HIGH / MID / LOW / ABR. If the stock HAL rejects a mode, Bluetooth retries with the HIGH tag and keeps the requested bitrate.</string>
+    <string name="change_ldac">ADSP offload targets Snapdragon Galaxy devices, including the S23–S26 series. Tested on the Galaxy S26 Ultra. The Companion LDAC patch supports HIGH / MID / LOW / ABR. If the stock HAL rejects a mode, Bluetooth retries with the HIGH tag and keeps the requested bitrate.</string>
     <string name="stock_lhdc">Android defines the codec, but the native stack rejects it.</string>
     <string name="change_lhdc">Enables the built-in software encoder for compatible receivers.</string>
     <string name="stock_opus">The native stack forces the A2DP priority to −1.</string>

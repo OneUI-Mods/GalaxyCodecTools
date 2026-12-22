@@ -245,13 +245,25 @@ qhs_mount() {
 }
 
 qhs_bt_healthy() {
-    bt_bin=${GALAXY_CODEC_BT_HAL_BIN:-android.hardware.bluetooth@aidl-service-qti}
+    bt_bin=${GALAXY_CODEC_BT_HAL_BIN:-}
     previous_pid=
     changes=0
     sample=0
     while [ "$sample" -lt 6 ]; do
         # Bluetooth がオフで一度も起動しない場合と、起動直後の消滅を区別する。
-        pid=$(pidof "$bt_bin" 2>/dev/null) || pid=
+        if [ -n "$bt_bin" ]; then
+            pid=$(pidof "$bt_bin" 2>/dev/null) || pid=
+        else
+            # 最初に稼働を確認した実装だけを追跡し、消滅時に別の HAL へ乗り換えない。
+            for candidate in android.hardware.bluetooth@aidl-service-qti android.hardware.bluetooth-service-qti \
+                             android.hardware.bluetooth@1.1-service-qti android.hardware.bluetooth@1.0-service-qti; do
+                pid=$(pidof "$candidate" 2>/dev/null) || pid=
+                if [ -n "$pid" ]; then
+                    bt_bin=$candidate
+                    break
+                fi
+            done
+        fi
         if [ -n "$previous_pid" ] && [ "$pid" != "$previous_pid" ]; then
             [ -n "$pid" ] || return 1
             changes=$((changes + 1))

@@ -13,9 +13,11 @@ import android.widget.BaseAdapter
 import android.widget.ListAdapter
 import android.widget.ListView
 import io.github.libxposed.api.XposedInterface.Chain
+import java.lang.reflect.Executable
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.WeakHashMap
+import java.util.concurrent.CopyOnWriteArraySet
 
 internal class SettingsCodecDialogHooks(
     private val module: HookEntry,
@@ -24,7 +26,10 @@ internal class SettingsCodecDialogHooks(
     val epoch: Long,
     val flags: WeakHashMap<Any, BooleanArray>,
 ) {
-    val ids = java.util.concurrent.CopyOnWriteArraySet<String>()
+    val ids = CopyOnWriteArraySet<String>()
+    private val hookedMethods = CopyOnWriteArraySet<Method>()
+    private val attemptedDeopt = mutableSetOf<Executable>()
+    private val autoDeoptimizer = InlineDeoptimizer(context, loader, DexFeatureCache.SETTINGS_DEOPT)
     @Volatile private var retired = false
     @Volatile private var adaptiveTypeEnabled = false
     @Volatile private var aptxLlTypeEnabled = false
@@ -47,6 +52,7 @@ internal class SettingsCodecDialogHooks(
     @Synchronized fun retire() {
         retired = true
         cache.retire()
+        autoDeoptimizer.retire()
     }
 
     fun install(
@@ -71,8 +77,7 @@ internal class SettingsCodecDialogHooks(
             val enabled = dialogFlags(dialog) ?: return@after
             guardClicks(dialog, chain.args[0]!!, enabled)
         }
-        runCatching { module.deoptimize(symbols.create) }
-            .onFailure { context.hookError("deopt.Settings.onCreateDialog", it) }
+        deoptimize("deopt.Settings.onCreateDialog", symbols.create)
         after(symbols.create, "codec.Settings.onCreateDialog") { chain, result ->
             if (!symbols.listFragment.isInstance(chain.thisObject) || !symbols.dialog.isInstance(result)) return@after
             val enabled = dialogFlags(chain.thisObject!!) ?: return@after
@@ -87,15 +92,23 @@ internal class SettingsCodecDialogHooks(
         if (Build.VERSION.SDK_INT >= 35) {
             val resolver = A2dpSymbols(loader)
             val installed = CodecApi35.installAdaptiveFactories(module, resolver, "codec.Settings", ids,
-                { id, error -> context.hookError(id, error) },
+                { id, error -> context.hookError(id, error) }, hookedMethods = hookedMethods,
                 aptxLlEnabled = { !retired && aptxLlTypeEnabled }) { !retired && adaptiveTypeEnabled }
             if (installed) resolver.codecTypeCallers().forEach { caller ->
-                runCatching { module.deoptimize(caller) }
-                    .onFailure { context.hookError("deopt.Settings.Builder.setCodecType", it) }
+                deoptimize("deopt.Settings.Builder.setCodecType", caller)
             }
+        }
+        autoDeoptimizer.schedule(hookedMethods) { callers ->
+            callers.forEach { deoptimize("deopt.auto", it) }
         }
         context.diagnostic("settings_hooks", "count=${ids.size} ${ids.joinToString()}")
         onReady()
+    }
+
+    // 同期処理と自動探索が同じ呼び出し元を見つけても、同一世代では一度だけ処理する。
+    @Synchronized private fun deoptimize(tag: String, caller: Executable) {
+        if (retired || !attemptedDeopt.add(caller)) return
+        runCatching { module.deoptimize(caller) }.onFailure { context.hookError(tag, it) }
     }
 
     private fun after(method: Method, id: String, action: (Chain, Any?) -> Unit) {
@@ -105,6 +118,7 @@ internal class SettingsCodecDialogHooks(
             if (!retired) runCatching { action(chain, original) }.onFailure { context.hookError(id, it) }
             original
         }
+        hookedMethods.add(method)
         ids.add(id)
     }
 

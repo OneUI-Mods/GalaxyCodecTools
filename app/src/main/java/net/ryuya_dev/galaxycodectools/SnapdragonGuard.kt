@@ -36,6 +36,9 @@ internal object SnapdragonGuard {
     const val COMPANION_STATE = "debug.galaxycodectools.aptx_ad_hal_state"
     const val COMPANION_VERSION = "debug.galaxycodectools.aptx_ad_hal_ver"
     const val COMPANION_PROC = "debug.galaxycodectools.aptx_ad_hal_proc"
+    const val APM_FAST_SWITCH = "debug.galaxycodectools.apm_fast_switch"
+    const val APM_FAST_SWITCH_STATE = "debug.galaxycodectools.apm_fast_switch_state"
+    const val APM_FAST_SWITCH_PROC = "debug.galaxycodectools.apm_fast_switch_proc"
     const val APTX_R22 = "persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support"
     const val QHS_NVM = "debug.galaxycodectools.qhs_nvm"
     const val QHS_NVM_STATE = "debug.galaxycodectools.qhs_nvm_state"
@@ -67,11 +70,16 @@ internal object SnapdragonGuard {
 
     fun aptxAdaptiveCompanionActive(props: Map<String, String> = properties()) = props[COMPANION] == "1"
 
+    fun apmFastSwitchActive(props: Map<String, String> = properties()) = props[APM_FAST_SWITCH] == "1"
+
+    fun companionActive(props: Map<String, String>) =
+        aptxAdaptiveCompanionActive(props) || apmFastSwitchActive(props)
+
     fun companionVersionCode(props: Map<String, String>): Int =
         props[COMPANION_VERSION]?.trim()?.toIntOrNull() ?: 0
 
     fun isCompanionOutdated(props: Map<String, String>, bundledVersionCode: Int, pendingReboot: Boolean) =
-        aptxAdaptiveCompanionActive(props) && !pendingReboot && companionVersionCode(props) < bundledVersionCode
+        companionActive(props) && !pendingReboot && companionVersionCode(props) < bundledVersionCode
 
     fun canSetAptxAdaptive(enabled: Boolean, props: Map<String, String>) =
         !enabled || aptxAdaptiveCompanionActive(props)
@@ -93,21 +101,22 @@ internal object SnapdragonGuard {
     fun reportProperties(report: String) = report.lineSequence().filter { '=' in it }
         .associate { it.substringBefore('=') to it.substringAfter('=') }
 
+    // 削除・復帰後も以前の報告が残るため、Companion の各機能は空欄も含めて現在値を使う。
+    private val liveKeys = setOf(
+        COMPANION, COMPANION_STATE, COMPANION_VERSION, COMPANION_PROC,
+        APM_FAST_SWITCH, APM_FAST_SWITCH_STATE, APM_FAST_SWITCH_PROC,
+        QHS_NVM, QHS_NVM_STATE, QHS_NVM_FILE,
+    )
+
     fun deviceProperties(current: Map<String, String>, report: String): Map<String, String> {
         val reported = reportProperties(report)
         return current.mapValues { (key, value) ->
-            // 削除・復帰後も以前の報告が残るため、HAL と QHS の状態は現在値だけで判定する。
-            when (key) {
-                COMPANION, COMPANION_STATE, COMPANION_VERSION, COMPANION_PROC,
-                QHS_NVM, QHS_NVM_STATE, QHS_NVM_FILE -> value
-                else -> value.ifBlank { reported[key].orEmpty() }
-            }
+            if (key in liveKeys) value else value.ifBlank { reported[key].orEmpty() }
         }
     }
 
-    private val keys = listOf(
-        COMPANION, COMPANION_STATE, COMPANION_VERSION, COMPANION_PROC,
-        QHS_NVM, QHS_NVM_STATE, QHS_NVM_FILE, BT_NV_VER,
+    private val keys = liveKeys + listOf(
+        BT_NV_VER,
         "persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support", APTX_R22,
         "ro.soc.manufacturer", "ro.soc.model", "ro.board.platform",
         "persist.vendor.qcom.bluetooth.soc", "vendor.bluetooth_fw_ver",

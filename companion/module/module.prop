@@ -1,6 +1,6 @@
 id=galaxy_codec_tools_aptx_adaptive
 name=Galaxy Codec Tools - aptX Adaptive HAL Companion
-version=v0.3.22
-versionCode=32
+version=v0.3.24
+versionCode=33
 author=ryuya-dev
-description=Enables aptX Adaptive (R2.1 / R2.2) and LDAC offload quality modes (HIGH / MID / LOW / ABR) in the vendor Bluetooth Audio AIDL HAL while preserving all stock codecs, including SSC and Opus. Optional QHS Bluetooth NVM overlay for aptX Lossless (opt-in).
+description=Enables aptX Adaptive (R2.1 / R2.2) and LDAC offload quality modes in the Bluetooth Audio HAL, plus faster kHz switching via an AudioPolicyManager (APM) patch. Optional QHS NVM overlay for aptX Lossless.
