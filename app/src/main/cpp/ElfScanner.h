@@ -8,6 +8,8 @@
 
 namespace codec {
 using Address = uintptr_t;
+inline constexpr char aptxVoiceKey[] = "bluetooth.hfp.codec_aptx_voice.enabled";
+inline constexpr char leCodecExtKey[] = "bluetooth.core.le_audio.codec_extension_aidl.enabled";
 
 struct Range {
   Address start{}, end{};
@@ -34,6 +36,8 @@ struct Targets {
   Address supported{}, create{}, update{}, getInterface{}, halInfo{}, sinkSupported{}, getDecoder{};
   // 診断専用。未検出でも本体の判定には影響させない。
   Address avdtMsgPrsCfg{}, avdtMsgBldCfg{}, avdtSetconfigRej{}, avdtSetconfigRsp{};
+  // プロパティ参照の解決結果は必須マスクから独立させる。
+  Address sysPropOptionalBool{}, osiPropGetBool{};
   // LE Audio の照合は任意。両方の要素サイズを確認できた場合だけ使用する。
   Address leAudioPreferredMatch{};
   size_t leAudioAseStride{};
@@ -43,6 +47,9 @@ struct Targets {
         leAudioReqStride >= 0x80 && leAudioReqStride <= 0x1000 &&
         leAudioAseStride % 8 == 0 && leAudioReqStride % 8 == 0;
   }
+  // 実通話と仮想通話の両フィールドを確認できた場合だけ使う任意の入口。
+  Address leAudioContextOverride{};
+  Address leAudioEncodingMetadata{};
   Address inlineAptxHdPatch{}, inlineLc3Patch{};
   uint32_t inlineAptxHdReplacement{}, inlineLc3Replacement{}, inlineAptxHdOriginal{}, inlineLc3Original{};
   Address inlineSourceLoopPatch{};
@@ -65,6 +72,8 @@ struct Targets {
 
 bool isBluetooth(std::string_view name);
 Image findImage();
+Address findLeAudioContextOverride(const Image &image);
+Address findLeAudioEncodingMetadata(const Image &image);
 Targets resolve(const Image &image);
 
 struct AptxAdaptiveTargets {

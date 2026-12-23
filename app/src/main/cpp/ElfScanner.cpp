@@ -9,6 +9,7 @@
 namespace codec {
 namespace {
 constexpr uint32_t paciasp = 0xd503233f;
+constexpr uint32_t saveShadowCallStack = 0xf800865e;
 // 最初の四つは診断用ゲートマスクのビット順と一致させる。
 enum TextIndex : size_t {
   AptxHd, Lhdcv5, Opus, Lc3, OpusPriority, HalDisabled, HalUpdate, SinkSupport, Decoder, TextCount,
@@ -49,15 +50,19 @@ int64_t adrOffset(uint32_t op) {
 
 bool isBti(uint32_t op) { return op == 0xd503245f || op == 0xd50324df; }
 
+bool isReturn(uint32_t op) {
+  return (op & 0xfffffc1f) == 0xd65f0000 || op == 0xd65f0bff || op == 0xd65f0fff;
+}
+
 bool isPrologue(Range segment, Address pc) {
   if (!segment.contains(pc, 4))
     return false;
   const auto op = word(pc);
   const auto prev = pc >= segment.start + 4 ? word(pc - 4) : 0;
   // BTI、PAC、シャドウコールスタックが連続する場合は先頭だけを採用する。
-  if (isBti(op) || op == paciasp || op == 0xf800865e)
-    return !((isBti(prev) || prev == 0xf800865e) && op == paciasp) &&
-           !(op == 0xf800865e && (isBti(prev) || prev == paciasp));
+  if (isBti(op) || op == paciasp || op == saveShadowCallStack)
+    return !((isBti(prev) || prev == saveShadowCallStack) && op == paciasp) &&
+           !(op == saveShadowCallStack && (isBti(prev) || prev == paciasp));
   const bool boundary = (prev & 0xfffffc1f) == 0xd65f0000 ||
       (prev & 0xfc000000) == 0x14000000 || prev == 0xd503201f ||
       (prev & 0xffe0001f) == 0xd4200000;
@@ -582,6 +587,41 @@ Image findImage() {
 namespace {
 void findAvdtBuilder(const Image &, Address, Candidate &);
 
+// キーを x0 に設定した直後の最初の呼び出しだけを数える。分岐や引数の再代入を越えない。
+struct PropertyCalls {
+  Candidate target{};
+  Address firstCall{};
+  bool repeated{};
+
+  void observe(const Image &image, Range segment, Address load) {
+    if ((word(load) & 31) != 0) return;
+    for (Address offset = 4; offset <= 6 * 4 && segment.contains(load, offset + 4); offset += 4) {
+      const auto pc = load + offset;
+      const auto callee = branch(pc);
+      if (callee) {
+        if (!image.isCode(callee)) return;
+        target.record(callee);
+        if (!firstCall) firstCall = pc;
+        if (firstCall != pc) repeated = true;
+        return;
+      }
+      if (invalidatesPage(word(pc), 0) || isPrologue(segment, pc)) return;
+    }
+  }
+};
+
+// 参照回数によらず、値と有効フラグを w0 にまとめる命令まで確認する。
+bool returnsOptionalBool(const Image &image, Address start) {
+  if (!start || !isPrologue(codeRange(image, start), start)) return false;
+  const auto fn = functionRange(image, start, scanWindow);
+  for (auto pc = fn.start + 4; pc < fn.end; pc += 4) {
+    const auto op = word(pc);
+    if ((op & 0xffe0fc1f) == 0x2a002000) return true;
+    if (isReturn(op)) break;
+  }
+  return false;
+}
+
 bool invalidatesLeAudioRegister(uint32_t op, unsigned reg) {
   // 空配列などを除外する条件分岐は、分岐しない経路のレジスタを変更しない。
   if ((op & 0xff000010) == 0x54000000 ||
@@ -590,6 +630,82 @@ bool invalidatesLeAudioRegister(uint32_t op, unsigned reg) {
   // スタック保護用の MRS は出力先だけを書き換える。
   if ((op & 0xfff00000) == 0xd5300000) return (op & 31) == reg;
   return invalidatesPage(op, reg);
+}
+
+// 「Override」の先頭 2 バイトに続く 3 個の MOVK が同じレジスタで定数を完成させることを確認する。
+bool loadsOverride(Range segment, Address pc) {
+  const auto first = word(pc);
+  const auto reg = first & 31;
+  if ((first & ~31u) != (0xd2800000u | (0x764fu << 5)) || reg == 31) return false;
+  constexpr uint32_t parts[] = {0, 0x7265, 0x6972, 0x6564};
+  unsigned seen = 0;
+  for (Address offset = 4; offset <= 40 && segment.contains(pc, offset + 4); offset += 4) {
+    const auto op = word(pc + offset);
+    if ((op & 0xff80001f) == (0xf2800000u | reg)) {
+      const auto part = (op >> 21) & 3;
+      if (!part || ((op >> 5) & 0xffff) != parts[part] || (seen & (1u << part))) return false;
+      seen |= 1u << part;
+      if (seen == 0xe) return true;
+    } else if (invalidatesLeAudioRegister(op, reg) || isPrologue(segment, pc + offset)) {
+      return false;
+    }
+  }
+  return false;
+}
+
+Address prologueStart(Range segment, Address load, Address limit) {
+  // フレーム確保の直前に並ぶ BTI・PAC・シャドウコールスタック退避を入口に含める。
+  const auto entry = [&](Address pc) {
+    while (pc >= segment.start + 4) {
+      const auto prev = word(pc - 4);
+      if (!isBti(prev) && prev != paciasp && prev != saveShadowCallStack) break;
+      pc -= 4;
+      if (isPrologue(segment, pc)) break;
+    }
+    return pc;
+  };
+  Address frame = 0;
+  for (Address pc = load; pc > segment.start && load - pc < limit;) {
+    const auto op = word(pc -= 4);
+    if (isReturn(op)) break;
+    if (op == paciasp) return entry(pc);
+    const bool subSp = (op & 0xff8003ff) == 0xd10003ff;
+    const bool pushFrame = (op & 0xffc07fff) == 0xa9807bfd;
+    if (subSp || pushFrame) return entry(pc);
+    // オフセット指定の STP の前に SUB や PACIASP があればそちらを優先する。
+    if ((op & 0xffc07fff) == 0xa9007bfd) frame = entry(pc);
+  }
+  return frame;
+}
+
+// レジスタ退避と交互に並ぶこともあるため、確定した入口から即値ロード直前までを調べる。
+bool hasCallContextFields(Address start, Address load) {
+  bool readsCall = false, writesVoip = false;
+  for (Address pc = start; pc < load; pc += 4) {
+    const auto op = word(pc);
+    if ((op & ~31u) == (0x39400000u | (0x0eu << 10))) readsCall = true;
+    if ((op & ~31u) == (0x39000000u | (0x0fu << 10))) writesVoip = true;
+  }
+  return readsCall && writesVoip;
+}
+
+// 純正は両方向をまとめてゼロ初期化する場合と、方向別に半語を書き込む場合がある。
+bool hasEncodingContextFields(Range fn) {
+  bool writesSink = false, writesSource = false, readsCall = false, writesVoip = false;
+  for (Address pc = fn.start; pc < fn.end; pc += 4) {
+    const auto op = word(pc);
+    if (isReturn(op)) break;
+    const auto base = (op >> 5) & 31;
+    if (base == 31) continue;
+    const auto access = op & 0xfffffc00u;
+    if ((base == 0 || base == 19) &&
+        ((access == (0xb9000000u | (0x08u / 4 << 10)) && (op & 31) == 31) ||
+         access == (0x79000000u | (0x08u / 2 << 10)))) writesSink = true;
+    if (access == (0x79000000u | (0x0au / 2 << 10))) writesSource = true;
+    if (access == (0x39400000u | (0x0eu << 10))) readsCall = true;
+    if (access == (0x39000000u | (0x0fu << 10))) writesVoip = true;
+  }
+  return writesSink && writesSource && readsCall && writesVoip;
 }
 
 // 無条件分岐や呼び出しを越えず、使用したレジスタを最後に定義した命令まで戻る。
@@ -688,9 +804,44 @@ void resolveLeAudioPreferredMatch(const Image &image, Targets &out) {
 }
 }
 
+Address findLeAudioContextOverride(const Image &image) {
+  Candidate candidate{};
+  for (auto segment : image.executable) {
+    if (!segment.start) break;
+    for (Address pc = segment.start; segment.contains(pc, 16); pc += 4) {
+      if (!loadsOverride(segment, pc)) continue;
+      const auto start = prologueStart(segment, pc, scanWindow);
+      if (start && hasCallContextFields(start, pc)) candidate.record(start);
+      if (candidate.conflict) return 0;
+    }
+  }
+  return candidate.unique();
+}
+
+Address findLeAudioEncodingMetadata(const Image &image) {
+  constexpr Address limit = 0x600;
+  Candidate candidate{};
+  for (auto segment : image.executable) {
+    if (!segment.start) break;
+    for (Address pc = segment.start; segment.contains(pc, 8); pc += 4) {
+      Address addPc{};
+      const auto data = dataAddress(segment, pc, addPc);
+      if (!data || constant(image, data) != "SetEncodingSessionMetadata") continue;
+      const auto start = prologueStart(segment, pc, limit);
+      if (!start || start == candidate.value) continue;
+      const auto fn = functionRange(image, start, limit);
+      if (!fn.contains(addPc, 4) || !hasEncodingContextFields(fn)) continue;
+      candidate.record(start);
+      if (candidate.conflict) return 0;
+    }
+  }
+  return candidate.unique();
+}
+
 Targets resolve(const Image &image) {
   Candidate parser{}, builder{}, rejection{}, response{};
   Candidate preferredMatch{};
+  PropertyCalls voice{}, extension{};
   Targets result{};
   Address opusStart{};
   uint32_t anchorGates{}, supportedGates{};
@@ -714,6 +865,8 @@ Targets resolve(const Image &image) {
       const Address data = direct ? pc + adrOffset(op) : dataAddress(segment, pc, addPc);
       if (!data) continue;
       const auto label = constant(image, data);
+      if (label == aptxVoiceKey) voice.observe(image, segment, direct ? pc : addPc);
+      if (label == leCodecExtKey) extension.observe(image, segment, direct ? pc : addPc);
       if (start) {
         if (label == "avdt_msg_prs_cfg") parser.record(start);
         if (label == "avdt_scb_hdl_setconfig_rej") rejection.record(start);
@@ -826,6 +979,23 @@ Targets resolve(const Image &image) {
   result.avdtSetconfigRsp = optional(response);
   result.leAudioPreferredMatch = optional(preferredMatch);
   resolveLeAudioPreferredMatch(image, result);
+  const auto propertyTarget = [&](const PropertyCalls &calls) -> Address {
+    const auto address = optional(calls.target);
+    return address != result.leAudioPreferredMatch && address != result.halInfo ? address : 0;
+  };
+  const auto sys = propertyTarget(voice);
+  const auto osi = propertyTarget(extension);
+  // 同じキーを複数回使う二引数版を、一引数の関数として登録しない。
+  if (sys != osi && returnsOptionalBool(image, sys)) result.sysPropOptionalBool = sys;
+  if (extension.repeated && osi != result.sysPropOptionalBool) result.osiPropGetBool = osi;
+  const auto contextTarget = [&](Address address) -> Address {
+    if (address == result.leAudioPreferredMatch || address == result.sysPropOptionalBool ||
+        address == result.osiPropGetBool || address == result.halInfo) return 0;
+    return optional(Candidate{address});
+  };
+  result.leAudioContextOverride = contextTarget(findLeAudioContextOverride(image));
+  const auto encoding = contextTarget(findLeAudioEncodingMetadata(image));
+  if (encoding != result.leAudioContextOverride) result.leAudioEncodingMetadata = encoding;
   return result;
 }
 

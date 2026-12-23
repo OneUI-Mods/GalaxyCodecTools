@@ -2,7 +2,7 @@
 
 日本語 · [English](README.en.md)
 
-**最新版 `v0.3.27`**
+**最新版 `v0.3.28`**
 
 Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Bluetooth オーディオコーデックを解放・拡張するためのアプリ（Vector モジュール）です。  
 **aptX HD / aptX Adaptive / aptX Lossless / LHDC v5 / Opus** の利用や、Galaxy を **Bluetooth スピーカー（受信側）** として使うことができます。
@@ -16,13 +16,22 @@ Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Blue
 - **ADSP ハードウェアオフロード拡張**: `aptX HD` / `AAC` / `LDAC` の ADSP オフロードに対応し、省電力・安定再生をサポートします。
 - **コーデック優先度・低遅延モードの調整**: 「高音質優先」「低遅延優先」「カスタム順序」の切り替えや、低遅延モード（LL / ULL・実験的）の設定ができます。
 - **サンプルレート（kHz）の高速切替**では、`system_server` のフックが A2DP の設定変更時に余分なミュートやフェードインを抑えます。対応端末では Companion の Audio Policy Manager（APM）パッチがミュート解除までの待ち時間をさらに短縮します。
-- **LE Audio（実験的）**では、他社製デュアルモードイヤホン（Bluetooth Classic ＋ LE Audio）に対する Samsung の LE Audio 制限を解除し、再ペアリングせずにワンタップで再検出・接続できます。2-ASE ステレオ機器を含む対応イヤホンでは、「高音質優先」（155B 構成など）と「低遅延優先」（7.5 ms フレーム＋ゲームモード）のプロファイルを選べます。モード切替時は VCP で一時ミュートし、ポップノイズを抑えます。Opus の利用には端末と接続先の両方の対応が必要です。
+- **LE Audio の拡張（実験的）**: 他社製デュアルモードイヤホン（Bluetooth Classic ＋ LE Audio）に対する Samsung の LE Audio 制限を解除し、再ペアリングせずにワンタップで再検出・接続できます。
+  - **再生プロファイル**: 2-ASE ステレオ機器を含む対応イヤホンで「高音質優先」（155B 構成など）と「低遅延優先」（7.5 ms フレーム＋ゲームモード）を選べます。切替時は VCP で一時ミュートし、ポップノイズを抑えます。
+  - **Auracast**: 48 kHz の高音質ブロードキャストを優先します。BASS アシスタントの制限を解除し、他社製の対応イヤホンで受信する配信をスマホから選べるようにします。
+  - **ベンダー拡張（実験的・オプトイン）**: `aptX Adaptive LE` / `aptX Lite` の拡張を有効にできます。利用には端末とイヤホンの両方の対応が必要です。
+- **HFP 高音質通話（32 kHz SWB）**: 対応イヤホンで `HFP LC3-SWB` と `aptX Voice`（Qualcomm SWB）を解放します。
+- **通話・マイク制御（オプトイン）**
+  - **アプリ通話（VoIP）の高音質維持**: Discord・LINE の通話やゲームのボイスチャット中も、通話用コーデックへの切替を抑え、イヤホンでの高音質再生を維持します。出力には Bluetooth Classic（A2DP）または LE Audio（48 kHz）、入力にはスマホの内蔵マイクを使います。通常の電話（キャリア通話・着信）や有線・USB ヘッドセットの使用時は自動で純正動作に戻ります。
+  - **Bluetooth イヤホンのマイク無効化**: 録音・音声認識・VoIP などでイヤホンのマイク入力を無効にし、スマホの内蔵マイクを優先します。有線・USB マイクや通常の電話には影響しません。
 - **Galaxy を Bluetooth オーディオ受信機（A2DP Sink）化**: イヤホン送信機能を残したまま、iPhone・Mac・他 Android 端末から **AAC / SBC / Opus** で音声を受信できます。
 - **アプリ内で状態を確認**: 「対応一覧」タブで各コーデックの対応状況を確認でき、「診断」タブではフック状態や **ADSP ライブ計測（QHS・Bluetooth レベル・エンコーダーレベル／Lossless 到達状態）** を確認できます。
 
 ---
 
 ## 対応コーデック一覧
+
+**A2DP**
 
 | コーデック | 送信（イヤホン等へ） | 受信（他端末から） | ADSP オフロード | 必要なもの | 備考 |
 |---|:---:|:---:|:---:|---|---|
@@ -37,6 +46,17 @@ Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Blue
 
 - 開発者向けオプションの「Bluetooth オーディオコーデック」一覧にも対応コーデックが表示され、再生中にサンプルレート（44.1 / 48 / 96 kHz）を切り替えられます。
 - aptX Adaptive / Lossless の詳しい仕様・制約・実機計測データは [aptX Adaptive / Lossless（QHS）仕様・制約まとめ](docs/APTX_ADAPTIVE_LOSSLESS_SPECS.md) にまとめています。
+
+**LE Audio / HFP**
+
+| 方式 | コーデック・機能 | サンプルレート | 処理 | 備考 |
+|---|---|---|---|---|
+| LE Audio | **LC3** | 16 / 24 / 32 / 48 kHz | ADSP | 純正。「高音質」「低遅延」を選択可能 |
+| LE Audio | **Opus / Opus Hi-Res** | 48 / 96 kHz | ADSP | オプトイン。端末とイヤホンの両方の対応が必要 |
+| LE Audio | **Auracast** | 24 / 48 kHz | ADSP | 48 kHz 配信を優先。他社製の BASS 対応イヤホンでも配信を選択可能 |
+| LE Audio | **aptX Adaptive LE / aptX Lite** | 48 / 96 kHz | HAL / ADSP | 実験的・オプトイン。端末の Bluetooth HAL とイヤホンの対応が必要 |
+| HFP | **HFP LC3-SWB** | 32 kHz | ADSP / コントローラー | 対応機器で LC3-SWB が未設定・無効でも通話に利用可能 |
+| HFP | **aptX Voice** | 32 kHz | ADSP | Qualcomm SWB。音声認識の開始時も設定を維持 |
 
 ---
 
@@ -57,7 +77,7 @@ Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Blue
 2. **Vector** で「Galaxy Codec Tools」を有効にし、適用範囲を選びます。
    - **Bluetooth**（`com.android.bluetooth`）— **必須**
    - **設定**（`com.android.settings`）— 開発者向けオプションの表示拡張を使う場合（推奨）
-   - **システムフレームワーク**（`system`）— サンプルレートの高速切替で `system_server` のフックを使う場合（有効化後に端末を再起動）
+   - **システムフレームワーク**（`system`）— サンプルレートの高速切替や通話・マイク制御（VoIP の高音質維持／Bluetooth マイク無効化）で `system_server` のフックを使う場合（有効化後に端末を再起動）
 3. Bluetooth を一度オフ→オン（または端末を再起動）し、アプリの「診断」タブでフックが有効になっていれば完了です。
 
 ---
@@ -93,7 +113,7 @@ Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Blue
 - **QHS 4 層フォールバック**: 未署名 BT NVM の TLV 長完全一致チェック（署名付き／未知構造を拒否）、OTA 変更検出、起動未完了時の自動オフ、Bluetooth HAL 異常時の自動撤去を備えています。
 - **Companion モジュール管理**: アプリ起動時に内蔵 Companion とのバージョン差を検出し、更新・再導入を上部の永続バナーから行えます。
 - **永続診断ログ**: 最大 400 行のイベントログを MAC アドレス匿名化（`<MAC>`）付きで保存・共有・コピーできます。
-- **非対応項目**: TWS+（旧左右独立 2 リンク）、モノラル専用機器、aptX Adaptive の SW エンコード／A2DP Sink 受信、aptX Voice（通話時 SWB）。
+- **非対応項目**: TWS+（旧左右独立 2 リンク）、モノラル専用機器、aptX Adaptive の SW エンコード／A2DP Sink 受信、LC3Q（ADSP デコーダーのみで送信エンコード非対応）。
 
 ### ビルド・テスト
 APK ビルド時に Android NDK 29 で Companion モジュールを生成して内蔵します。単体 ZIP は `bash companion/build_companion.sh` で `artifacts/` に出力できます。  

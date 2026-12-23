@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicReference
 /** システム起動中の設定取得と正常起動の確定を音声処理から分離する。 */
 internal class SystemAudioSync(
     private val reportState: () -> String,
-    private val applySettings: (Boolean, Boolean) -> Unit,
+    private val applySettings: (Boolean, Boolean, Boolean, Boolean) -> Unit,
 ) {
     @Volatile private var retired = false
     private var blocked = false
@@ -119,7 +119,9 @@ internal class SystemAudioSync(
                     return true
                 }
                 if (!blocked) applySettings(
-                    data.getBoolean("masterEnabled", true), data.getBoolean("fastSampleRateSwitch", true))
+                    data.getBoolean("masterEnabled", true), data.getBoolean("fastSampleRateSwitch", true),
+                    data.getBoolean(KEEP_HIGH_QUALITY_IN_VOIP_KEY, false),
+                    data.getBoolean(DISABLE_BLUETOOTH_MIC_KEY, false))
             }
             if (retired || Thread.currentThread().isInterrupted) return false
             val state = if (blocked) "crash_guard" else reportState()

@@ -21,6 +21,7 @@ import net.ryuya_dev.galaxycodectools.LeAudioPolicy.SAMPLE_RATE_48000
 import net.ryuya_dev.galaxycodectools.LeAudioPolicy.SAMPLE_RATE_96000
 import net.ryuya_dev.galaxycodectools.LeAudioPolicy.selectPreferredOutput
 import net.ryuya_dev.galaxycodectools.LeAudioPolicy.selectPreferredOutputs
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -29,6 +30,24 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LeAudioPolicyTest {
+    @Test fun microphoneOptOutMasksOnlyInputWithoutRequiringCodecControl() {
+        val settings = CodecSettings(disableBluetoothMic = true)
+        assertFalse(settings.leAudioActive)
+        with(LeAudioPolicy) {
+            assertEquals(1, DIRECTION_OUT)
+            assertEquals(2, DIRECTION_IN)
+            for (directions in 0..7) {
+                assertEquals(directions, maskAudioDirections(false, directions))
+                assertEquals(directions and 5, maskAudioDirections(settings.disableBluetoothMicActive, directions))
+            }
+            assertEquals(DIRECTION_OUT, maskAudioDirections(true, DIRECTION_IN or DIRECTION_OUT))
+            val state = formatStateSummary("installed", null, null, emptyList(), AUTO, null, false,
+                btMicOff = settings.disableBluetoothMicActive)
+            assertTrue(";btMicOff=true" in state)
+            assertFalse("btMicOff" in formatStateSummary("installed", null, null, emptyList(), AUTO, null, false))
+        }
+    }
+
     private val lc3 = LeAudioCodecSpec(CODEC_LC3, 1001, SAMPLE_RATE_48000, BITS_PER_SAMPLE_16,
         CHANNEL_COUNT_2, FRAME_10000, 120)
     private val opus = LeAudioCodecSpec(CODEC_OPUS, 2001, SAMPLE_RATE_48000, BITS_PER_SAMPLE_16,
@@ -40,16 +59,41 @@ class LeAudioPolicyTest {
     private val bassUuid = "0000184F-0000-1000-8000-00805F9B34FB"
     private val batteryUuid = "0000180f-0000-1000-8000-00805f9b34fb"
 
+    @Test fun highQualityReplacesAllSubgroupsWithoutChangingStockArray() {
+        val stock = intArrayOf(0, 1, -1, 2)
+        assertSame(stock, LeAudioPolicy.enforceBroadcastHighQuality(false, stock))
+        val updated = LeAudioPolicy.enforceBroadcastHighQuality(true, stock)
+        assertArrayEquals(intArrayOf(1, 1, 1, 1), updated)
+        assertArrayEquals(intArrayOf(0, 1, -1, 2), stock)
+        assertSame(updated, LeAudioPolicy.enforceBroadcastHighQuality(true, updated))
+        assertTrue(LeAudioPolicy.enforceBroadcastHighQuality(true, intArrayOf()).isEmpty())
+    }
+
+    @Test fun vendorNamesRequireBothIdentifiersAndExtendDiagnostics() {
+        assertEquals("aptX Adaptive LE", LeAudioPolicy.vendorCodecLabel(0x000a, 1))
+        assertEquals("aptX Lite", LeAudioPolicy.vendorCodecLabel(0x000a, 2))
+        assertNull(LeAudioPolicy.vendorCodecLabel(0x000a, 3))
+        assertNull(LeAudioPolicy.vendorCodecLabel(0x000b, 1))
+        val named = vendor.copy(vendorLabel = LeAudioPolicy.vendorCodecLabel(0x000a, 1))
+        val state = LeAudioPolicy.formatStateSummary("installed", 1, named, listOf(vendor), AUTO, null, false,
+            auracast = true, codecExt = false)
+        assertTrue("out=aptX Adaptive LE/" in state)
+        assertTrue("sel=Vendor/" in state)
+        assertTrue(";auracast=true;codecExt=false" in state)
+    }
+
     @Test fun onlyAscsConfirmsUnicastAudioAndBothUuidsIgnoreCase() {
         for (uuids in listOf(emptyList(), listOf(batteryUuid, "184e"))) {
             assertFalse(LeAudioPolicy.hasLeAudioUuid(uuids))
             assertFalse(LeAudioPolicy.hasLeAudioOrBassUuid(uuids))
         }
         for (uuid in listOf(ascsUuid, ascsUuid.lowercase())) {
+            assertFalse(LeAudioPolicy.hasBassUuid(listOf(batteryUuid, uuid)))
             assertTrue(LeAudioPolicy.hasLeAudioUuid(listOf(batteryUuid, uuid)))
             assertTrue(LeAudioPolicy.hasLeAudioOrBassUuid(listOf(uuid)))
         }
         for (uuid in listOf(bassUuid, bassUuid.lowercase())) {
+            assertTrue(LeAudioPolicy.hasBassUuid(listOf(batteryUuid, uuid)))
             assertFalse(LeAudioPolicy.hasLeAudioUuid(listOf(uuid)))
             assertTrue(LeAudioPolicy.hasLeAudioOrBassUuid(listOf(batteryUuid, uuid)))
         }

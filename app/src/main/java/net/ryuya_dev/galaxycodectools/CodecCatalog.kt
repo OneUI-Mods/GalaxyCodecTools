@@ -1,6 +1,7 @@
 package net.ryuya_dev.galaxycodectools
 
 internal enum class Category { UNLOCKABLE, STOCK_ENHANCEABLE, UNSUPPORTED }
+internal enum class CodecDomain { A2DP, LE_AUDIO, HFP }
 internal enum class CodecState { UNLOCKED_ADSP, UNLOCKED_SW, ACTIVE_ADSP, ACTIVE_SW, DISABLED, UNSUPPORTED }
 
 internal data class CodecEntry(
@@ -13,10 +14,17 @@ internal data class CodecEntry(
     val path: String,
     val stock: Int,
     val change: Int,
+    val domain: CodecDomain = CodecDomain.A2DP,
 ) {
     fun specs(formatLimit: (String) -> String): String {
-        val rate = if (bitrate.startsWith("up to ")) formatLimit(bitrate.removePrefix("up to ")) else bitrate
-        return "$rate kbps  ·  $sampleRate kHz  ·  $depth bit\n$path"
+        val value = bitrate.removeSuffix(" / ch")
+        val rate = if (value.startsWith("up to ")) formatLimit(value.removePrefix("up to ")) else value
+        val unit = when {
+            value == "—" || value == "ABR" -> ""
+            bitrate.endsWith(" / ch") -> " kbps / ch"
+            else -> " kbps"
+        }
+        return "$rate$unit  ·  $sampleRate kHz  ·  $depth bit\n$path"
     }
 }
 
@@ -60,6 +68,13 @@ internal fun sinkOpusHits(status: String) = sinkHits(status, "sink_opus_hits")
 internal fun sinkAacHits(status: String) = sinkHits(status, "sink_aac_hits")
 
 internal object CodecCatalog {
+    private const val LE_LC3 = "LC3 (LE Audio)"
+    private const val LE_OPUS = "Opus / Opus Hi-Res (LE Audio)"
+    private const val AURACAST = "Auracast (Broadcast)"
+    private const val LE_APTX = "aptX Adaptive LE / aptX Lite"
+    private const val HFP_LC3 = "HFP LC3-SWB"
+    private const val APTX_VOICE = "aptX Voice"
+
     // 送信側の優先度やオフロード対象とは別に、今回の受信初期化で確認した種類を示す。
     fun sinkCodecs(report: Snapshot): List<String> {
         if (report.sinkMode != true) return emptyList()
@@ -101,6 +116,20 @@ internal object CodecCatalog {
             R.string.stock_adaptive, R.string.change_adaptive),
         CodecEntry("aptX Lossless", null, Category.UNLOCKABLE, "up to 1200", "44.1", "24", "ADSP + QHS (opt-in)",
             R.string.stock_lossless, R.string.change_lossless),
+        CodecEntry(LE_LC3, null, Category.STOCK_ENHANCEABLE, "64–124 / ch", "16 / 24 / 32 / 48", "16 / 24",
+            "ADSP · LE Audio", R.string.stock_le_lc3, R.string.change_le_lc3, CodecDomain.LE_AUDIO),
+        CodecEntry(LE_OPUS, null, Category.UNLOCKABLE, "up to 256", "48 / 96", "16 / 24",
+            "ADSP · LE Audio (opt-in)", R.string.stock_le_opus, R.string.change_le_opus, CodecDomain.LE_AUDIO),
+        CodecEntry(AURACAST, null, Category.STOCK_ENHANCEABLE, "up to 96 / ch", "24 / 48", "16 / 24",
+            "ADSP · LE Audio Broadcast", R.string.stock_auracast, R.string.change_auracast, CodecDomain.LE_AUDIO),
+        CodecEntry(LE_APTX, null, Category.UNLOCKABLE, "ABR", "48 / 96", "24",
+            "HAL / ADSP · Experimental", R.string.stock_le_aptx, R.string.change_le_aptx, CodecDomain.LE_AUDIO),
+        CodecEntry("LC3Q", null, Category.UNSUPPORTED, "—", "48", "16 / 24",
+            "ADSP decoder only", R.string.stock_lc3q, R.string.reason_lc3q, CodecDomain.LE_AUDIO),
+        CodecEntry(HFP_LC3, null, Category.UNLOCKABLE, "64", "32", "16",
+            "ADSP / Controller · HFP SWB", R.string.stock_hfp_lc3, R.string.change_hfp_lc3, CodecDomain.HFP),
+        CodecEntry(APTX_VOICE, null, Category.UNLOCKABLE, "64", "32", "16",
+            "ADSP · HFP SWB (Qualcomm)", R.string.stock_aptx_voice, R.string.change_aptx_voice, CodecDomain.HFP),
     )
     val categories = entries.map { it.category }.toSet()
 
@@ -108,8 +137,9 @@ internal object CodecCatalog {
         report: Snapshot,
         qhsActive: Boolean = SnapdragonGuard.qhsNvmActive(SnapdragonGuard.reportProperties(report.properties)),
     ): List<String> {
-        val evidence = CodecEvidence.from(report)
+        val evidence = report.a2dpEvidence
         return entries.mapNotNull { entry ->
+            if (entry.domain != CodecDomain.A2DP) return@mapNotNull null
             when (state(entry, evidence, qhsActive)) {
                 CodecState.DISABLED, CodecState.UNSUPPORTED -> null
                 else -> entry.name
@@ -117,7 +147,43 @@ internal object CodecCatalog {
         }
     }
 
+    fun waiting(domain: CodecDomain, report: Snapshot): Boolean = when (domain) {
+        CodecDomain.A2DP -> report.prioritiesSummary.isBlank() || report.supportedCodecTypes.isBlank()
+        CodecDomain.LE_AUDIO -> report.leAudioState.isBlank()
+        CodecDomain.HFP -> report.hfpState.isBlank()
+    }
+
+    fun state(
+        entry: CodecEntry, report: Snapshot,
+        qhsActive: Boolean = SnapdragonGuard.qhsNvmActive(SnapdragonGuard.reportProperties(report.properties)),
+    ): CodecState {
+        val fields = when (entry.domain) {
+            CodecDomain.A2DP -> return state(entry, report.a2dpEvidence, qhsActive)
+            CodecDomain.LE_AUDIO -> report.leAudioState.split(';')
+            CodecDomain.HFP -> report.hfpState.split(';')
+        }
+        if (fields.first() == "unmatched") return CodecState.DISABLED
+        if (entry.category == Category.UNSUPPORTED) return CodecState.UNSUPPORTED
+        // 選択候補や現在の出力に現れただけの Opus は、オフロード登録の根拠にしない。
+        val enabled = when (entry.name) {
+            LE_LC3 -> fields.first() == "installed" || "policy=unlocked" in fields
+            LE_OPUS -> fields.any { it.startsWith("offload=") && "Opus" in it }
+            AURACAST -> "auracast=true" in fields
+            LE_APTX -> "codecExt=true" in fields && report.status["osi_prop_bool_ready"] == "1"
+            HFP_LC3 -> "lc3Swb=true" in fields
+            APTX_VOICE -> "aptxVoice=true" in fields &&
+                (report.status["aptx_voice_prop_ready"] == "1" || report.status["osi_prop_bool_ready"] == "1")
+            else -> false
+        }
+        return when {
+            !enabled -> CodecState.DISABLED
+            entry.category == Category.UNLOCKABLE -> CodecState.UNLOCKED_ADSP
+            else -> CodecState.ACTIVE_ADSP
+        }
+    }
+
     fun state(entry: CodecEntry, evidence: CodecEvidence, qhsActive: Boolean = false): CodecState {
+        if (entry.category == Category.UNSUPPORTED) return CodecState.UNSUPPORTED
         // Lossless は独立した優先度を持たず、Adaptive の送信・ADSP 実績を共有する。
         val index = entry.index ?: when {
             entry.name != "aptX Lossless" -> return CodecState.UNSUPPORTED

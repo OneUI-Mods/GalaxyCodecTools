@@ -1,5 +1,6 @@
 // 内部のフックを直接呼び、実機やフック用ライブラリを使わずに委譲を確認する。
 #include "BluetoothCodecHook.cpp"
+#include "LeAudioVoipContext.h"
 #include <array>
 #include <cassert>
 #include <string>
@@ -538,6 +539,165 @@ void checkCoreDiagnostics() {
   assert(ready && calls == 5 && originalAvdtPrs && originalAvdtBld && originalAvdtRej && originalAvdtRsp);
 }
 
+// Override の並びは録音入力、再生出力の順。会話以外の用途はそのまま残す。
+static_assert(adjustLeAudioVoipContext({0x0002, 0x0002}, 0) == LeAudioVoipContext{0, 4});
+static_assert(adjustLeAudioVoipContext({0x0002, 0x0000}, 0) == LeAudioVoipContext{0, 0});
+static_assert(adjustLeAudioVoipContext({0x0000, 0x0002}, 0) == LeAudioVoipContext{0, 4});
+static_assert(adjustLeAudioVoipContext({0x0002, 0x0006}, 0) == LeAudioVoipContext{0, 4});
+static_assert(adjustLeAudioVoipContext({0x0002, 0x0002}, 1) == LeAudioVoipContext{2, 2});
+static_assert(adjustLeAudioVoipContext({0x0020, 0x0010}, 0) == LeAudioVoipContext{0x20, 0x10});
+
+// エンコード情報の VoIP フラグは実通話中だけ維持する。
+static_assert(adjustLeAudioVoipContext({2, 2, 1}, 0) == LeAudioVoipContext{0, 4, 0});
+static_assert(adjustLeAudioVoipContext({2, 0, 1}, 0) == LeAudioVoipContext{0, 0, 0});
+static_assert(adjustLeAudioVoipContext({2, 2, 1}, 255) == LeAudioVoipContext{2, 2, 1});
+
+void checkLeAudioContextOverride() {
+  static uint8_t manager[16]{};
+  static uint16_t contexts[2]{2, 2};
+  static uint16_t sink{}, source{};
+  static bool copied{}, fail = true;
+  static unsigned calls{};
+  static const auto stock = +[](void *self, const uint16_t *values) {
+    ++calls;
+    assert(!self || self == manager);
+    copied = values && values != contexts;
+    sink = values ? values[0] : 0;
+    source = values ? values[1] : 0;
+  };
+  installHook = [](void *entry, void *hook, void **backup) {
+    if (reinterpret_cast<Address>(entry) == targets.supported) {
+      *backup = reinterpret_cast<void *>(stockSupport);
+      return 0;
+    }
+    assert(reinterpret_cast<Address>(entry) == targets.leAudioContextOverride);
+    assert(hook == reinterpret_cast<void *>(leAudioContextOverrideHook));
+    if (fail) return -1;
+    *backup = reinterpret_cast<void *>(stock);
+    return 0;
+  };
+  examined = masterEnabled = true;
+  ready = false;
+  image.baseAddress = 0x1000;
+  targets = {.supported = 0x1100, .leAudioContextOverride = 0x1200};
+  installTargets();
+  assert(ready && !leVoipCtxReady && !originalLeAudioContextOverride.load());
+  fail = false;
+  ready = false;
+  targets.supported = 0;
+  installTargets();
+  assert(!ready && leVoipCtxReady && originalLeAudioContextOverride.load() == stock);
+  assert(std::string_view(state.load()) == "signature_not_found");
+  const auto configure = Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureCallAudio;
+  leAudioContextOverrideHook(manager, contexts);
+  assert(!copied && sink == 2 && source == 2);
+  configure(nullptr, nullptr, JNI_TRUE);
+  for (auto call : {1, 255}) {
+    manager[0x0e] = call;
+    leAudioContextOverrideHook(manager, contexts);
+    assert(!copied && sink == 2 && source == 2);
+  }
+  manager[0x0e] = 0;
+  leAudioContextOverrideHook(nullptr, contexts);
+  assert(!copied && sink == 2 && source == 2);
+  leAudioContextOverrideHook(manager, nullptr);
+  assert(!copied && calls == 5 && !leVoipCtxHits);
+  leAudioContextOverrideHook(manager, contexts);
+  assert(copied && sink == 0 && source == 4 && contexts[0] == 2 && contexts[1] == 2);
+  contexts[0] = 0;
+  contexts[1] = 0x12;
+  leAudioContextOverrideHook(manager, contexts);
+  assert(copied && sink == 0 && source == 0x10);
+  contexts[0] = 0x22;
+  contexts[1] = 0x10;
+  leAudioContextOverrideHook(manager, contexts);
+  assert(copied && sink == 0x20 && source == 0x10);
+  contexts[0] = 0;
+  leAudioContextOverrideHook(manager, contexts);
+  assert(!copied && sink == 0 && source == 0x10);
+  configure(nullptr, nullptr, JNI_FALSE);
+  contexts[0] = 2;
+  leAudioContextOverrideHook(manager, contexts);
+  assert(!copied && sink == 2 && source == 0x10 && calls == 10 && leVoipCtxHits == 3);
+  readStatus();
+  assert(status.find(";le_voip_ctx_ready=1;le_voip_ctx_hits=3;rva_le_voip_ctx=0x200;") != status.npos);
+}
+
+void checkLeAudioEncodingMetadata() {
+  struct Manager {
+    uint64_t header;
+    uint16_t sink, source, decoding;
+    uint8_t inCall, inVoip;
+    bool operator==(const Manager &) const = default;
+  };
+  static_assert(sizeof(Manager) == 16);
+  static Manager manager{}, updated{};
+  static unsigned calls{};
+  static bool fail = true;
+  static const auto stock = +[](void *self, const void *tracks) {
+    ++calls;
+    assert(tracks == &updated);
+    if (self) *static_cast<Manager *>(self) = updated;
+  };
+  installHook = [](void *entry, void *hook, void **backup) {
+    const auto address = reinterpret_cast<Address>(entry);
+    if (address == targets.supported) {
+      *backup = reinterpret_cast<void *>(stockSupport);
+      return 0;
+    }
+    if (address == targets.leAudioContextOverride) return -1;
+    assert(address == targets.leAudioEncodingMetadata && hook == reinterpret_cast<void *>(leAudioEncodingMetadataHook));
+    if (fail) return -1;
+    *backup = reinterpret_cast<void *>(stock);
+    return 0;
+  };
+  originalLeAudioContextOverride = nullptr;
+  leVoipCtxHits = 0;
+  ready = false;
+  examined = true;
+  image.baseAddress = 0x1000;
+  targets = {.supported = 0x1100, .leAudioContextOverride = 0x1200, .leAudioEncodingMetadata = 0x1300};
+  installTargets();
+  assert(ready && !leVoipCtxReady && !originalLeAudioEncodingMetadata.load());
+  fail = false;
+  installTargets();
+  assert(ready && leVoipCtxReady && !originalLeAudioContextOverride.load() && originalLeAudioEncodingMetadata == stock);
+
+  // 純正が呼び出し中に通話状態を更新する。復号側と先頭の領域は常に保存する。
+  const auto expect = [&](uint16_t sink, uint16_t source, uint8_t voip, unsigned hits) {
+    const Manager expected{updated.header, sink, source, updated.decoding, updated.inCall, voip};
+    const auto before = calls;
+    leAudioEncodingMetadataHook(&manager, &updated);
+    assert(calls == before + 1 && manager == expected && leVoipCtxHits == hits);
+  };
+  updated = {0x1234, 2, 2, 0x8022, 0, 1};
+  keepHighQualityInVoip = false;
+  expect(2, 2, 1, 0);
+  keepHighQualityInVoip = true;
+  leAudioEncodingMetadataHook(nullptr, &updated);
+  assert(calls == 2 && !leVoipCtxHits);
+  for (auto call : {1, 255}) {
+    updated.inCall = call;
+    expect(2, 2, 1, 0);
+  }
+  updated.inCall = 0;
+  expect(0, 4, 0, 1);
+  updated.inVoip = 0;
+  updated.sink = 0x8020;
+  updated.source = 0x12;
+  expect(0x8020, 0x10, 0, 2);
+  updated.sink = 0x22;
+  updated.source = 0;
+  expect(0x20, 0, 0, 3);
+  updated.sink = 0;
+  expect(0, 0, 0, 3);
+  updated.inVoip = 1;
+  expect(0, 0, 0, 4);
+  keepHighQualityInVoip = false;
+  readStatus();
+  assert(status.find(";le_voip_ctx_ready=1;le_voip_ctx_hits=4;rva_le_voip_ctx=0x200;rva_le_voip_enc=0x300;") != status.npos);
+}
+
 void checkLeAudioPreferredMatch() {
   static VectorView ase{0x2000, 0x2300, 0x3000}, req{0x4000, 0x4100, 0x4200};
   static unsigned delegated{}, checked{}, rejectAt{};
@@ -603,6 +763,59 @@ void checkLeAudioPreferredMatch() {
   readStatus();
   assert(status.find(";le_pref_match_ready=1;le_pref_match_hits=2;rva_le_pref_match=0x140;"
                      "le_ase_stride=0x180;le_req_stride=0x100;rva_avdt_prs=") != status.npos);
+}
+
+void checkBluetoothProperties() {
+  static unsigned sysCalls{}, osiCalls{};
+  static const auto sys = +[](const char *key) -> uint16_t {
+    ++sysCalls;
+    return key ? 0x0100u : 0;
+  };
+  static const auto osi = +[](const char *, bool fallback) {
+    ++osiCalls;
+    return fallback;
+  };
+  static bool failSys = true;
+  installHook = [](void *entry, void *hook, void **backup) {
+    const auto address = reinterpret_cast<Address>(entry);
+    if (address == targets.supported) {
+      *backup = reinterpret_cast<void *>(stockSupport);
+    } else if (address == targets.sysPropOptionalBool) {
+      assert(hook == reinterpret_cast<void *>(sysPropOptionalBoolHook));
+      if (failSys) return -1;
+      *backup = reinterpret_cast<void *>(sys);
+    } else {
+      assert(address == targets.osiPropGetBool && hook == reinterpret_cast<void *>(osiPropGetBoolHook));
+      *backup = reinterpret_cast<void *>(osi);
+    }
+    return 0;
+  };
+  examined = true;
+  image.baseAddress = 0x1000;
+  targets = {.supported = 0x1100, .sysPropOptionalBool = 0x1200, .osiPropGetBool = 0x1300};
+  installTargets();
+  assert(ready && !originalSysPropOptionalBool.load() && originalOsiPropGetBool.load() == osi);
+  failSys = false;
+  installTargets();
+  assert(ready && originalSysPropOptionalBool.load() == sys);
+  const auto configure = Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureBluetoothExtensions;
+  masterEnabled = false;
+  configure(nullptr, nullptr, JNI_TRUE, JNI_TRUE);
+  assert(sysPropOptionalBoolHook(aptxVoiceKey) == 0x0100 && !osiPropGetBoolHook(leCodecExtKey, false));
+  masterEnabled = true;
+  configure(nullptr, nullptr, JNI_TRUE, JNI_FALSE);
+  assert(sysPropOptionalBoolHook(aptxVoiceKey) == 0x0101 && osiPropGetBoolHook(aptxVoiceKey, false));
+  assert(!osiPropGetBoolHook(leCodecExtKey, false) && sysPropOptionalBoolHook(leCodecExtKey) == 0x0100);
+  assert(sysPropOptionalBoolHook(nullptr) == 0 && osiPropGetBoolHook(nullptr, true));
+  configure(nullptr, nullptr, JNI_FALSE, JNI_TRUE);
+  assert(sysPropOptionalBoolHook(aptxVoiceKey) == 0x0100 && !osiPropGetBoolHook(aptxVoiceKey, false));
+  assert(osiPropGetBoolHook(leCodecExtKey, false));
+  assert(osiPropGetBoolHook("persist.vendor.qcom.bluetooth.lossless_aptx_adaptive_le.enabled", false));
+  assert(!osiPropGetBoolHook("bluetooth.core.le_audio.codec_extension_aidl.enabled.extra", false));
+  assert(sysCalls == 4 && osiCalls == 5);
+  readStatus();
+  assert(status.find(";aptx_voice_prop_ready=1;aptx_voice_prop_hits=2;rva_sys_prop_opt=0x200;"
+                     "osi_prop_bool_ready=1;le_codec_ext_prop_hits=2;rva_osi_prop_bool=0x300;") != status.npos);
 }
 
 void checkPlaybackHooks() {
@@ -1589,4 +1802,7 @@ int main() {
   checkQtiCommands();
   checkAptxLlHooks();
   checkLeAudioPreferredMatch();
+  checkLeAudioContextOverride();
+  checkLeAudioEncodingMetadata();
+  checkBluetoothProperties();
 }

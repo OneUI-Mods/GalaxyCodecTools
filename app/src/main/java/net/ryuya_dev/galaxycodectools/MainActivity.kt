@@ -95,8 +95,9 @@ class MainActivity : AppCompatActivity() {
     private var filter: Category? = null
     private var update: (Snapshot) -> Unit = {}
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == "updatedAt" || key == "settingsState" || key == "systemState" || key == "leAudioState")
-            update(store.snapshot())
+        when (key) {
+            "updatedAt", "settingsState", "systemState", "leAudioState", HFP_STATE_KEY -> update(store.snapshot())
+        }
     }
 
     override fun onCreate(state: Bundle?) {
@@ -269,6 +270,7 @@ class MainActivity : AppCompatActivity() {
         shortcuts.rowButton(R.string.open_dev) { open(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS) }
 
         val updateLeAudio = leAudioCard()
+        val updateCalls = callsCard()
 
         val codecs = sectionCard(R.string.section_a2dp, R.string.unlock)
         val unlock = codecs.childColumn()
@@ -414,7 +416,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (systemBlocked) {
                     add(getString(R.string.system_blocked))
-                } else if (supported && settings.masterEnabled && settings.fastSampleRateSwitch) {
+                } else if (supported && settings.masterEnabled &&
+                    (settings.fastSampleRateSwitch || settings.keepHighQualityInVoip || settings.disableBluetoothMic)) {
                     val systemStatus = when (report.systemState.substringBefore(';')) {
                         "installed" -> R.string.system_running
                         "partial" -> R.string.system_partial
@@ -434,6 +437,7 @@ class MainActivity : AppCompatActivity() {
             master.isEnabled = supported
             val available = supported && master.isChecked
             updateLeAudio(available)
+            updateCalls(available)
             updateCodecs(available)
             updateTuning(available)
             updatePriority(available)
@@ -493,6 +497,16 @@ class MainActivity : AppCompatActivity() {
                 if (checked) save(settings.copy(leAudioMode = mode))
             }
         }
+        leAudioOptions.divider()
+        val opus = leAudioOptions.toggle(getString(R.string.le_audio_opus), R.string.le_audio_opus_summary,
+            settings.leAudioUnlockOpus) {
+            save(settings.copy(leAudioUnlockOpus = it))
+        }
+        controls.divider()
+        val auracast = controls.toggle(getString(R.string.le_audio_auracast),
+            R.string.le_audio_auracast_summary, settings.leAudioAuracastHighQuality, singleLineHint = true) {
+            save(settings.copy(leAudioAuracastHighQuality = it))
+        }
         val probe = MaterialButton(this, null, M.attr.materialButtonTonalStyle).apply {
             setText(R.string.le_audio_probe)
             setOnClickListener {
@@ -503,21 +517,55 @@ class MainActivity : AppCompatActivity() {
                     .onFailure { message(R.string.le_audio_probe_failed) }
             }
         }
-        leAudioOptions.addView(probe, LayoutParams(-1, -2).apply { topMargin = dp(10) })
-        leAudioOptions.divider()
-        val opus = leAudioOptions.toggle(getString(R.string.le_audio_opus), R.string.le_audio_opus_summary,
-            settings.leAudioUnlockOpus) {
-            save(settings.copy(leAudioUnlockOpus = it))
+        controls.addView(probe, LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        controls.divider()
+        val codecExtension = controls.toggle(getString(R.string.le_audio_codec_extension),
+            R.string.le_audio_codec_extension_summary, settings.leAudioCodecExtension, singleLineHint = true) {
+            save(settings.copy(leAudioCodecExtension = it))
         }
         panel.expandableDetails(R.string.details_show, listOf(
             enabled.text to R.string.le_audio_hint,
             profile.text to R.string.le_audio_mode_hint,
-            probe.text to R.string.le_audio_probe_hint,
             opus.text to R.string.le_audio_opus_hint,
+            auracast.text to R.string.le_audio_auracast_hint,
+            probe.text to R.string.le_audio_probe_hint,
+            codecExtension.text to R.string.le_audio_codec_extension_hint,
         ))
         return panel.bindControls(controls) {
             leAudioOptions.isVisible = enabled.isChecked
+            probe.isVisible = enabled.isChecked || auracast.isChecked
         }
+    }
+
+    private fun callsCard(): (Boolean) -> Unit {
+        val panel = sectionCard(R.string.section_hfp)
+        val controls = panel.childColumn()
+        val keepQuality = controls.toggle(getString(R.string.keep_quality_voip), R.string.keep_quality_voip_summary,
+            settings.keepHighQualityInVoip) {
+            save(settings.copy(keepHighQualityInVoip = it))
+        }
+        controls.divider()
+        val disableMic = controls.toggle(getString(R.string.disable_bluetooth_mic), R.string.disable_bluetooth_mic_summary,
+            settings.disableBluetoothMic) {
+            save(settings.copy(disableBluetoothMic = it))
+        }
+        controls.divider()
+        val lc3Swb = controls.toggle(getString(R.string.hfp_lc3_swb), R.string.hfp_lc3_swb_summary,
+            settings.hfpLc3Swb) {
+            save(settings.copy(hfpLc3Swb = it))
+        }
+        controls.divider()
+        val aptxVoice = controls.toggle(getString(R.string.hfp_aptx_voice), R.string.hfp_aptx_voice_summary,
+            settings.hfpAptxVoice) {
+            save(settings.copy(hfpAptxVoice = it))
+        }
+        panel.expandableDetails(R.string.details_show, listOf(
+            keepQuality.text to R.string.keep_quality_voip_hint,
+            disableMic.text to R.string.disable_bluetooth_mic_hint,
+            lc3Swb.text to R.string.hfp_lc3_swb_hint,
+            aptxVoice.text to R.string.hfp_aptx_voice_hint,
+        ))
+        return panel.bindControls(controls)
     }
 
     private fun playbackTuningCard(hd: MaterialSwitch): (Boolean) -> Unit {
@@ -602,6 +650,7 @@ class MainActivity : AppCompatActivity() {
         custom.isVisible = settings.preset == PriorityPreset.CUSTOM
         custom.label(getString(R.string.custom_hint))
         for (entry in CodecCatalog.entries) {
+            if (entry.domain != CodecDomain.A2DP) continue
             val index = entry.index ?: continue
             val field = TextInputLayout(this)
             field.hint = entry.name.substringBefore(" /")
@@ -696,9 +745,13 @@ class MainActivity : AppCompatActivity() {
         if (showMessage) {
             message(when {
                 changes.keys == setOf("fastSampleRateSwitch") -> R.string.fast_sample_rate_saved
-                "leAudioUnlockOpus" in changes || ("leAudioEnabled" in changes && next.leAudioUnlockOpus) ->
-                    R.string.le_audio_offload_saved
-                "leAudioEnabled" in changes || "leAudioMode" in changes -> R.string.le_audio_saved
+                LE_AUDIO_CODEC_EXTENSION_KEY in changes || "leAudioUnlockOpus" in changes ||
+                    ("leAudioEnabled" in changes && next.leAudioUnlockOpus) -> R.string.le_audio_offload_saved
+                AURACAST_HIGH_QUALITY_KEY in changes || "leAudioEnabled" in changes ||
+                    "leAudioMode" in changes -> R.string.le_audio_saved
+                HFP_LC3_SWB_KEY in changes || HFP_APTX_VOICE_KEY in changes -> R.string.hfp_saved
+                KEEP_HIGH_QUALITY_IN_VOIP_KEY in changes || DISABLE_BLUETOOTH_MIC_KEY in changes ->
+                    R.string.call_audio_saved
                 latencyChanged -> R.string.low_latency_saved
                 sinkChanged -> R.string.sink_saved
                 else -> R.string.restart
@@ -710,15 +763,36 @@ class MainActivity : AppCompatActivity() {
 
     private val reminder = Runnable { message(R.string.restart) }
 
+    private fun domainLabel(domain: CodecDomain) = getString(when (domain) {
+        CodecDomain.A2DP -> R.string.domain_a2dp
+        CodecDomain.LE_AUDIO -> R.string.domain_le_audio
+        CodecDomain.HFP -> R.string.domain_hfp
+    })
+
     private fun profileSummary(report: Snapshot, props: Map<String, String>): String {
-        val source = CodecCatalog.sourceCodecs(report, SnapdragonGuard.qhsNvmActive(props))
+        val qhs = SnapdragonGuard.qhsNvmActive(props)
+        val source = CodecCatalog.sourceCodecs(report, qhs)
             .joinToString(", ").ifBlank { getString(R.string.unknown) }
         val sink = when (report.sinkMode) {
             true -> CodecCatalog.sinkCodecs(report).joinToString(" / ")
             false -> getString(R.string.disabled)
             null -> getString(R.string.unknown)
         }
-        return getString(R.string.profile_summary, source, sink)
+        return buildString {
+            append(getString(R.string.profile_summary, source, sink))
+            for (domain in listOf(CodecDomain.LE_AUDIO, CodecDomain.HFP)) {
+                val codecs = CodecCatalog.entries.filter { it.domain == domain }.mapNotNull { entry ->
+                    when (CodecCatalog.state(entry, report, qhs)) {
+                        CodecState.DISABLED, CodecState.UNSUPPORTED -> null
+                        else -> entry.name.removeSuffix(" (LE Audio)").removeSuffix(" (Broadcast)").removePrefix("HFP ")
+                    }
+                }
+                val summary = codecs.joinToString(", ").ifBlank {
+                    getString(if (CodecCatalog.waiting(domain, report)) R.string.unknown else R.string.no_enabled_codecs)
+                }
+                append("\n${domainLabel(domain)} · $summary")
+            }
+        }
     }
 
     private fun catalog() {
@@ -728,12 +802,19 @@ class MainActivity : AppCompatActivity() {
             isSelectionRequired = true
         }
         content.addView(chips, -1, -2)
-        content.label(getString(R.string.counts), M.style.TextAppearance_Material3_TitleSmall, androidx.appcompat.R.attr.colorPrimary)
+        val entries = CodecCatalog.entries
+        content.label(getString(R.string.counts, entries.size, entries.count { it.category == Category.UNLOCKABLE },
+            entries.count { it.category == Category.STOCK_ENHANCEABLE }, entries.count { it.category == Category.UNSUPPORTED }),
+            M.style.TextAppearance_Material3_TitleSmall, androidx.appcompat.R.attr.colorPrimary)
         val note = content.label("")
-        val panels = CodecCatalog.entries.associateWith { entry ->
+        val panels = entries.associateWith { entry ->
             val panel = card()
+            val header = panel.row()
+            header.label(domainLabel(entry.domain), M.style.TextAppearance_Material3_LabelLarge,
+                androidx.appcompat.R.attr.colorPrimary).layoutParams = LayoutParams(0, -2, 1f)
+            val badge = header.label("")
             panel.label(entry.name, M.style.TextAppearance_Material3_TitleLarge, M.attr.colorOnSurface)
-            val badge = panel.label("")
+                .isAccessibilityHeading = true
             val specs = entry.specs { getString(R.string.bitrate_limit, it) }
             panel.label(specs, M.style.TextAppearance_Material3_BodyMedium, androidx.appcompat.R.attr.colorPrimary)
             panel.section(R.string.stock_label, entry.stock)
@@ -758,14 +839,15 @@ class MainActivity : AppCompatActivity() {
         update = { report ->
             val props = deviceProperties(report)
             profiles.text = profileSummary(report, props)
-            val data = CodecEvidence.from(report)
-            val waiting = report.prioritiesSummary.isBlank() || report.supportedCodecTypes.isBlank()
-            note.text = getString(if (waiting) R.string.no_data else R.string.evidence)
+            val qhs = SnapdragonGuard.qhsNvmActive(props)
+            note.text = getString(if (CodecDomain.entries.all { CodecCatalog.waiting(it, report) })
+                R.string.no_data else R.string.evidence)
             for ((entry, views) in panels) {
                 val (card, badge) = views
                 card.isVisible = filter == null || entry.category == filter
-                if (waiting && entry.category != Category.UNSUPPORTED) badge.pill(R.string.unknown, Tone.NEUTRAL)
-                else when (CodecCatalog.state(entry, data, SnapdragonGuard.qhsNvmActive(props))) {
+                if (entry.category != Category.UNSUPPORTED && CodecCatalog.waiting(entry.domain, report)) {
+                    badge.pill(R.string.unknown, Tone.NEUTRAL)
+                } else when (CodecCatalog.state(entry, report, qhs)) {
                     CodecState.ACTIVE_ADSP -> badge.pill(R.string.active_adsp, Tone.PRIMARY)
                     CodecState.ACTIVE_SW -> badge.pill(R.string.active_sw, Tone.SECONDARY)
                     CodecState.UNLOCKED_ADSP -> badge.pill(R.string.unlocked_adsp, Tone.PRIMARY)
@@ -1266,6 +1348,7 @@ class MainActivity : AppCompatActivity() {
     private fun diagnostics() {
         val updateAdsp = adspTelemetryCard()
         val hardware = card(R.string.hardware).reportText()
+        val routing = card(R.string.audio_routing).reportText()
         val native = card(R.string.native_hooks).reportText()
         val host = card(R.string.snapshot).reportText()
         content.button(R.string.refresh) {
@@ -1286,9 +1369,15 @@ class MainActivity : AppCompatActivity() {
                 getString(if (compatible) R.string.supported else R.string.unsupported),
                 getString(R.string.diagnostic_model, Build.MODEL, SnapdragonGuard.oneUi(props)),
                 profileSummary(report, props),
-                getString(R.string.le_audio_state, report.leAudioState.replace(';', '\n').ifBlank { getString(R.string.unknown) }),
                 props.summary(),
             ).joinToString("\n"))
+            fun stateLines(state: String) = DiagnosticText.clean(state).replace(';', '\n')
+                .ifBlank { getString(R.string.unknown) }
+            routing.text = listOf(
+                getString(R.string.system_audio_state, stateLines(report.systemState)),
+                getString(R.string.hfp_state, stateLines(report.hfpState)),
+                getString(R.string.le_audio_state, stateLines(report.leAudioState)),
+            ).joinToString("\n\n")
             native.text = buildString {
                 appendLine(companionStatus(props))
                 appendLine(qhsStatus(props))
@@ -1300,11 +1389,17 @@ class MainActivity : AppCompatActivity() {
                     "aptx_ll_ready" to "aptX Low Latency",
                     "create_codec" to "createCodec", "update_hal" to "updateHalCodecInfo",
                     "sink_supported" to "A2DP_IsSinkCodecSupported",
-                    "sink_decoder" to "A2DP_GetDecoderInterface")) {
+                    "sink_decoder" to "A2DP_GetDecoderInterface",
+                    "le_pref_match_ready" to "LE Audio 2-ASE match",
+                    "le_voip_ctx_ready" to "LE Audio VoIP ctx",
+                    "aptx_voice_prop_ready" to "aptX Voice prop",
+                    "osi_prop_bool_ready" to "LE Audio ext prop")) {
                     val label = if (data[key] == "1") R.string.installed else R.string.missing
                     appendLine("$name  ${getString(label)}")
+                    if (key == "le_voip_ctx_ready") appendLine("rva_le_voip_ctx  ${data["rva_le_voip_ctx"] ?: "—"}")
                 }
                 for ((key, value) in data) {
+                    if (key == "rva_le_voip_ctx") continue
                     if (key.startsWith("rva_") || key.endsWith("_idx") || key in setOf("scan_mask", "conflicts", "gates"))
                         appendLine("$key  $value")
                 }
@@ -1322,6 +1417,10 @@ class MainActivity : AppCompatActivity() {
                 appendLine(getString(R.string.sink_codec_hits, data["sink_codec_hits"] ?: "—"))
                 appendLine("Opus priority  ${data["priority_hits"] ?: "—"}   HAL  ${data["hal_hits"] ?: "—"}")
                 fun counter(key: String) = data[key]?.ifBlank { "—" } ?: "—"
+                appendLine("LE Audio 2-ASE  ${counter("le_pref_match_hits")}")
+                appendLine("LE Audio VoIP ctx  ${counter("le_voip_ctx_hits")}")
+                appendLine("aptX Voice prop  ${counter("aptx_voice_prop_hits")}   " +
+                    "LE Audio ext prop  ${counter("le_codec_ext_prop_hits")}")
                 appendLine("aptX AD compat  ${counter("aptx_ad_compat_level")}   R2.2 peer  ${counter("aptx_ad_r22_peer_cap")}")
                 if ("rva_btm_vsc" in data) {
                     appendLine("BTM VSC  ${counter("rva_btm_vsc")}   QTI START / STOP  " +
@@ -1337,7 +1436,6 @@ class MainActivity : AppCompatActivity() {
                 appendLine(updated(report))
                 appendLine("hookReady=${report.hookReady}")
                 appendLine("settingsState=${report.settingsState}")
-                appendLine("systemState=${report.systemState}")
                 appendLine("snapdragonSupported=${report.snapdragonSupported}")
                 appendLine("nativeStatus=${report.nativeStatus}")
                 appendLine("\n[Adaptive Diagnosis]")

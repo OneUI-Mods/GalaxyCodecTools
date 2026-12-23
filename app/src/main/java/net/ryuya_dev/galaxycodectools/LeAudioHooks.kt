@@ -12,6 +12,7 @@ import java.lang.ref.WeakReference
 import java.lang.reflect.Array as ReflectArray
 import java.lang.reflect.Executable
 import java.lang.reflect.Method
+import java.util.Optional
 import java.util.concurrent.ConcurrentHashMap
 
 private const val CONFIG = "android.bluetooth.BluetoothLeAudioCodecConfig"
@@ -39,11 +40,101 @@ internal fun leAudioInitCallers(service: Class<*>): List<Executable> =
 internal fun leAudioGameCallers(service: Class<*>): List<Executable> =
     service.declaredMethods.filter { it.name == "processGameImportanceChange" || it.name == "onUidImportance" }
 
-internal fun leAudioPolicyCallers(phonePolicy: Class<*>?, service: Class<*>?): List<Executable> {
-    fun callers(owner: Class<*>?, name: String) =
-        runCatching { owner?.declaredMethods?.filter { it.name == name } }.getOrNull().orEmpty()
-    return callers(phonePolicy, "processInitProfilePriorities") + callers(service, "deviceConnected")
+private fun callers(owner: Class<*>?, name: String) =
+    runCatching { owner?.declaredMethods?.filter { it.name == name } }.getOrNull().orEmpty()
+
+internal fun leAudioBroadcastCallers(service: Class<*>?, bass: Class<*>?): List<Executable> =
+    callers(service, "createBroadcast") + callers(bass, "connect")
+
+// ブロードキャストのメタデータと純正の配列は共有するため、変更があるときだけ引数を複製する。
+internal fun broadcastArgs(enabled: Boolean, args: List<Any?>): Array<Any?>? {
+    val original = args.getOrNull(4) as? IntArray ?: return null
+    val updated = LeAudioPolicy.enforceBroadcastHighQuality(enabled, original)
+    return if (updated === original) null else args.toTypedArray().apply { this[4] = updated }
 }
+
+// 旧方向は純正側の切断判定に必要なので、新しい方向だけから入力を除く。
+internal fun leAudioInputArgs(disableBluetoothMicActive: Boolean, args: List<Any?>): Array<Any?>? {
+    val directions = args.getOrNull(3) as? Int ?: return null
+    val masked = LeAudioPolicy.maskAudioDirections(disableBluetoothMicActive, directions)
+    return if (masked == directions) null else args.toTypedArray().apply { this[3] = masked }
+}
+
+private fun leAudioInputField(service: Any) =
+    service.javaClass.getDeclaredField("mActiveAudioInDevice").apply { isAccessible = true }
+
+private fun leAudioInputNotifier(loader: ClassLoader, service: Any, deviceType: Class<*>): ((Any?, Any?) -> Unit)? {
+    val manager = service.profileField("mAudioManager") ?: return null
+    val infoType = loader.loadClass("android.media.BluetoothProfileConnectionInfo")
+    val bool = java.lang.Boolean.TYPE
+    val info = infoType.profileMethod("createLeAudioInfo", bool, bool).invoke(null, false, false) ?: return null
+    val notify = manager.javaClass.profileMethod("handleBluetoothActiveDeviceChanged", deviceType, deviceType, infoType)
+    return { next, previous -> notify.invoke(manager, next, previous, info) }
+}
+
+// 同一グループ内の更新では、純正処理が入力を消しても解除を通知せずに false を返すことがある。
+internal fun updateLeAudioInput(
+    loader: ClassLoader, service: Any?, disableBluetoothMicActive: Boolean, args: List<Any?>,
+    proceed: (Array<Any?>?) -> Any?,
+): Any? {
+    val updated = leAudioInputArgs(disableBluetoothMicActive, args) ?: return proceed(null)
+    if (service == null) return proceed(updated)
+    val input = runCatching { leAudioInputField(service) }.getOrNull() ?: return proceed(updated)
+    val previous = runCatching { input.get(service) }.getOrNull() ?: return proceed(updated)
+    val result = proceed(updated)
+    if (result == false) runCatching {
+        if (input.get(service) == null) leAudioInputNotifier(loader, service, input.type)?.invoke(null, previous)
+    }.onFailure { hookWarning("leaudio.input", it) }
+    return result
+}
+
+// 入力が登録済みの場合は次のグループ更新を待たずに解除する。通知中に切り替わった機器は消さない。
+internal fun unregisterLeAudioInput(loader: ClassLoader, service: Any, stillDisabled: () -> Boolean) {
+    val input = leAudioInputField(service)
+    val previous = input.get(service) ?: return
+    val notify = leAudioInputNotifier(loader, service, input.type) ?: return
+    if (!stillDisabled() || input.get(service) !== previous) return
+    input.set(service, null)
+    if (runCatching { notify(null, previous) }.isFailure && input.get(service) == null) {
+        input.set(service, previous)
+    }
+}
+
+// 両方のグループ番号が分かるときは、機器の切り替え途中でないことも確かめる。
+private fun supportsLeAudioInput(service: Any, deviceType: Class<*>, outDevice: Any): Boolean {
+    val activeGroup = service.profileCall("getActiveGroupId") as? Int
+    val lookup = runCatching { service.javaClass.profileMethod("getGroupId", deviceType) }.getOrNull()
+    val groupId = if (lookup == null) activeGroup else lookup.invoke(service, outDevice) as? Int
+    if (groupId == null || groupId < 0 || (activeGroup != null && activeGroup != groupId)) return false
+    val group = service.javaClass.profileMethod("getGroupDescriptor", Integer.TYPE).invoke(service, groupId)
+    val descriptor = if (group is Optional<*>) group.orElse(null) else group
+    val direction = (descriptor.profileField("mDirection") as? Number)?.toInt() ?: return false
+    return direction >= 0 && direction and LeAudioPolicy.DIRECTION_IN != 0
+}
+
+// 出力中のグループで入力方向を確認できた場合だけ、再接続を待たずにマイクを戻す。
+internal fun registerLeAudioInput(loader: ClassLoader, service: Any, stillEnabled: () -> Boolean) {
+    runCatching {
+        val input = leAudioInputField(service)
+        if (!stillEnabled() || input.get(service) != null) return
+        val outDevice = service.profileField("mActiveAudioOutDevice") ?: return
+        if (!supportsLeAudioInput(service, input.type, outDevice)) return
+
+        val notify = leAudioInputNotifier(loader, service, input.type) ?: return
+        if (!stillEnabled() || input.get(service) != null ||
+            service.profileField("mActiveAudioOutDevice") !== outDevice) return
+        input.set(service, outDevice)
+        // 通知に失敗しても、純正側が新しく設定した入力は取り消さない。
+        if (runCatching { notify(outDevice, null) }.isFailure && input.get(service) === outDevice) {
+            input.set(service, null)
+        }
+    }.getOrDefault(Unit)
+}
+
+internal val CodecSettings.assistantActive get() = leAudioActive || auracastHighQualityActive
+
+internal fun leAudioPolicyCallers(phonePolicy: Class<*>?, service: Class<*>?): List<Executable> =
+    callers(phonePolicy, "processInitProfilePriorities") + callers(service, "deviceConnected")
 
 private fun Any?.uuidStrings(): List<String> = when (this) {
     is Array<*> -> mapNotNull { it?.toString() }
@@ -61,6 +152,9 @@ internal class PendingLeAudioProbe(
 
     fun accepts(deviceAddress: String, uuidStrings: Iterable<String>, now: Long) =
         address == deviceAddress && !expired(now) && LeAudioPolicy.hasLeAudioUuid(uuidStrings)
+
+    fun acceptsBass(deviceAddress: String, uuidStrings: Iterable<String>, now: Long) =
+        address == deviceAddress && !expired(now) && LeAudioPolicy.hasBassUuid(uuidStrings)
 
     override fun run() = onTimeout(this)
 }
@@ -352,6 +446,13 @@ internal fun leAudioSelectableLines(
     flush()
 }
 
+// 機種側が両方の識別子を公開する場合だけ名前を補う。識別できない場合は従来の表示を保つ。
+internal fun leAudioVendorLabel(value: Any): String? {
+    val company = (value.profileCall("getVendorCompanyId") ?: value.profileCall("getCompanyId")) as? Int ?: return null
+    val codec = value.profileCall("getVendorCodecId") as? Int ?: return null
+    return LeAudioPolicy.vendorCodecLabel(company, codec)
+}
+
 // 非公開の型を直接参照せず、対象プロセスのクラスローダーで解決する。
 private class LeAudioConfigs(loader: ClassLoader) {
     val type: Class<*> = loader.loadClass(CONFIG)
@@ -364,10 +465,12 @@ private class LeAudioConfigs(loader: ClassLoader) {
     fun read(value: Any?): LeAudioCodecSpec? {
         if (value == null) return null
         fun get(name: String) = type.getMethod(name).invoke(value) as Int
+        val codec = get("getCodecType")
         return LeAudioCodecSpec(
-            get("getCodecType"), get("getCodecPriority"), get("getSampleRate"), get("getBitsPerSample"),
+            codec, get("getCodecPriority"), get("getSampleRate"), get("getBitsPerSample"),
             get("getChannelCount"), get("getFrameDuration"), get("getOctetsPerFrame"),
             get("getMinOctetsPerFrame"), get("getMaxOctetsPerFrame"),
+            if (codec == LeAudioPolicy.CODEC_VENDOR_SPECIFIC) leAudioVendorLabel(value) else null,
         )
     }
 
@@ -429,6 +532,8 @@ internal class LeAudioHooks(
     private val configs by lazy { LeAudioConfigs(loader) }
     private val ownGameCall = ThreadLocal<Boolean>()
     @Volatile private var settings = CodecSettings(masterEnabled = false)
+    // ユニキャストの再試行は settings の同一性を使うため、拡張だけの変更では差し替えない。
+    @Volatile private var extensions = settings
     private val preferenceState = LeAudioPreferenceState()
     @Volatile private var fallback: LeAudioPreferenceQueue? = null
     @Volatile private var lastSwitchSettings: CodecSettings? = null
@@ -495,10 +600,13 @@ internal class LeAudioHooks(
     private fun report() {
         val group = selected
         val current = settings
+        val extra = extensions
         val next = LeAudioPolicy.formatStateSummary(
             status, group?.id, group?.currentOutput, group?.selectableOutputs.orEmpty(), current.leAudioMode, inGame,
             current.leAudioActive, group?.currentInput, offloadTypes,
             policyBypass = current.leAudioActive && policyHooksInstalled, probeState = probeState,
+            auracast = extra.auracastHighQualityActive, codecExt = extra.leAudioCodecExtensionActive,
+            btMicOff = extra.disableBluetoothMicActive,
         )
         if (next != summary && !retired) {
             summary = next
@@ -508,18 +616,34 @@ internal class LeAudioHooks(
 
     @Synchronized fun apply(newSettings: CodecSettings) {
         val old = settings
+        val oldExtensions = extensions
+        extensions = newSettings
+        if (oldExtensions.disableBluetoothMicActive != newSettings.disableBluetoothMicActive) {
+            post("input") {
+                if (newSettings.disableBluetoothMicActive != extensions.disableBluetoothMicActive) return@post
+                val service = leAudioService() ?: native.get().profileField("mService") ?: return@post
+                if (newSettings.disableBluetoothMicActive) {
+                    unregisterLeAudioInput(loader, service) { !retired && extensions.disableBluetoothMicActive }
+                } else {
+                    registerLeAudioInput(loader, service) { !retired && !extensions.disableBluetoothMicActive }
+                }
+            }
+        }
         if (old.leAudioActive == newSettings.leAudioActive && old.leAudioMode == newSettings.leAudioMode &&
-            old.leAudioUnlockOpus == newSettings.leAudioUnlockOpus) return
+            old.leAudioUnlockOpus == newSettings.leAudioUnlockOpus) {
+            if (oldExtensions.auracastHighQualityActive != newSettings.auracastHighQualityActive ||
+                oldExtensions.leAudioCodecExtensionActive != newSettings.leAudioCodecExtensionActive) {
+                post("extensions", ::cancelDisabledProbe)
+            }
+            return
+        }
         cancelFallback()
         preferenceState.modeChanged(old.usePreference, newSettings.usePreference)
         lastSwitchSettings = null
         settings = newSettings
         post("apply") {
             if (settings !== newSettings) return@post
-            if (!newSettings.leAudioActive && pendingProbe != null) {
-                cancelPendingProbe()
-                probeState = "disabled"
-            }
+            cancelDisabledProbe()
             val instance = native.get() ?: if (old.usePreference && !newSettings.usePreference) {
                 leAudioService().profileField("mNativeInterface")
             } else null
@@ -786,6 +910,13 @@ internal class LeAudioHooks(
         guarded("report", ::report)
     }
 
+    private fun cancelDisabledProbe() {
+        if (!extensions.assistantActive && pendingProbe != null) {
+            cancelPendingProbe()
+            probeState = "disabled"
+        }
+    }
+
     @Synchronized private fun cancelPendingProbe() {
         val probe = pendingProbe ?: return
         pendingProbe = null
@@ -793,7 +924,7 @@ internal class LeAudioHooks(
     }
 
     @Synchronized private fun awaitDiscovery(address: String): Boolean {
-        if (retired || !settings.leAudioActive) return false
+        if (retired || !extensions.assistantActive) return false
         val probe = PendingLeAudioProbe(address, SystemClock.elapsedRealtime(), ::probeTimedOut)
         pendingProbe = probe
         if (handler.postDelayed(probe, LE_AUDIO_PROBE_TIMEOUT_MS)) return true
@@ -883,13 +1014,37 @@ internal class LeAudioHooks(
         context.diagnostic("leaudio.probe", "addr=${device.address} policy=$policy state=$probeState accepted=$accepted")
     }
 
+    // 保存済みのポリシーに触れるのは明示的な再接続要求で BASS を確認した機器だけ。
+    private fun allowBass(adapter: Any?, device: BluetoothDevice) {
+        val bass = loader.profileService("bass_client.BassClientService",
+            "getBassClientService", "getBassClientService", adapter)
+        val policy = bass.profileCall("getConnectionPolicy", device) as? Int
+        if (retired || !extensions.assistantActive) return
+        val allowed = policy == LeAudioPolicy.CONNECTION_POLICY_ALLOWED ||
+            bass.profileCall("setConnectionPolicy", device, LeAudioPolicy.CONNECTION_POLICY_ALLOWED) == true
+        probeState = if (allowed) "bass_allowed" else "bass_unavailable"
+        context.diagnostic("leaudio.bass", "policy=$policy state=$probeState")
+    }
+
     private fun onUuidsDiscovered(device: BluetoothDevice, values: Any?) {
         val probe = pendingProbe ?: return
-        if (!probe.accepts(device.address, values.uuidStrings(), SystemClock.elapsedRealtime())) return
+        val uuids = values.uuidStrings()
+        val now = SystemClock.elapsedRealtime()
+        val unicast = probe.accepts(device.address, uuids, now)
+        val bass = probe.acceptsBass(device.address, uuids, now)
+        if (!unicast && !bass) return
         post("probe.discovered") {
             if (pendingProbe !== probe || probe.expired(SystemClock.elapsedRealtime())) return@post
+            val adapter = loader.adapterService()
+            if (bass) allowBass(adapter, device)
+            if (!settings.leAudioActive) {
+                if (bass) cancelPendingProbe()
+                return@post
+            }
+            // BASS 単独の通知ではユニキャストを開始せず、ASCS の通知を引き続き待つ。
+            if (!unicast) return@post
             cancelPendingProbe()
-            val service = probeService() ?: return@post
+            val service = probeService(adapter) ?: return@post
             enableLeAudioConnection(service, device, discovered = true)
         }
     }
@@ -914,8 +1069,11 @@ internal class LeAudioHooks(
     @SuppressLint("MissingPermission")
     fun probeAndConnect() = post("probe") {
         cancelPendingProbe()
+        if (!extensions.assistantActive) {
+            probeState = "disabled"
+            return@post
+        }
         val adapter = loader.adapterService()
-        val service = probeService(adapter) ?: return@post
         val device = probeDevice(adapter)
         if (device == null) {
             probeState = "no_device"
@@ -923,14 +1081,21 @@ internal class LeAudioHooks(
         }
         val uuids = (adapter.profileCall("getRemoteUuids", device) ?: runCatching { device.uuids }.getOrNull())
             .uuidStrings()
-        if (LeAudioPolicy.hasLeAudioUuid(uuids)) {
-            enableLeAudioConnection(service, device)
-            return@post
+        if (LeAudioPolicy.hasBassUuid(uuids)) {
+            allowBass(adapter, device)
+            if (!settings.leAudioActive) return@post
+        }
+        if (settings.leAudioActive) {
+            val service = probeService(adapter) ?: return@post
+            if (LeAudioPolicy.hasLeAudioUuid(uuids)) {
+                enableLeAudioConnection(service, device)
+                return@post
+            }
         }
         val address = device.address
         if (!awaitDiscovery(address)) return@post
         val refreshed = refreshGattCache(adapter, device)
-        if (retired || !settings.leAudioActive) return@post
+        if (retired || !extensions.assistantActive) return@post
         val fetched = fetchLeUuids(adapter, device)
         probeState = "discovering"
         context.diagnostic("leaudio.probe", "addr=$address refresh=$refreshed fetch=$fetched uuids=${uuids.size}")
@@ -947,12 +1112,25 @@ internal class LeAudioHooks(
             owner: Class<*>?, name: String, result: Class<*>?, vararg params: Class<*>, intercept: (Chain) -> Any?,
         ): Boolean {
             val method = runCatching { owner?.getDeclaredMethod(name, *params) }.getOrNull() ?: return false
-            if (result != null && method.returnType != result) return false
-            return runCatching { register("leaudio.${method.declaringClass.simpleName}.$name", method, intercept) }
-                .onFailure { context.hookError("leaudio.$name", it) }.getOrDefault(false)
+            return runCatching {
+                (result == null || method.returnType == result) &&
+                    register("leaudio.${method.declaringClass.simpleName}.$name", method, intercept)
+            }.onFailure { context.hookError("leaudio.$name", it) }.getOrDefault(false)
         }
 
         val deviceType = BluetoothDevice::class.java
+        val boxedInt = Int::class.javaObjectType
+        val inputHooked = optionalHook(service, "updateActiveInDevice", null,
+            deviceType, boxedInt, boxedInt, boxedInt) { chain ->
+            updateLeAudioInput(loader, chain.thisObject, !retired && extensions.disableBluetoothMicActive,
+                chain.args) { args ->
+                if (args == null) chain.proceed() else chain.proceed(args)
+            }
+        }
+        if (inputHooked) guarded("deopt.input") {
+            val targets = callers(service, "updateActiveDevices")
+            if (targets.isNotEmpty()) deoptimize("deopt.leaudio.input", targets)
+        }
         val uuidArray = Array<ParcelUuid>::class.java
         val phonePolicy = load("btservice.PhonePolicy")
         val adapterHooked = optionalHook(load("btservice.AdapterService"), "isLeAudioAllowed",
@@ -972,7 +1150,7 @@ internal class LeAudioHooks(
         // UUID 通知は純正の戻り値をそのまま返すため、戻り値の型を限定しない。
         optionalHook(phonePolicy, "onUuidsDiscovered", null, deviceType, uuidArray) { chain ->
             val result = chain.proceed()
-            if (!retired && settings.leAudioActive && pendingProbe != null) guarded("probe.uuids") {
+            if (!retired && extensions.assistantActive && pendingProbe != null) guarded("probe.uuids") {
                 val device = chain.args[0] as? BluetoothDevice ?: return@guarded
                 onUuidsDiscovered(device, chain.args[1])
             }
@@ -982,6 +1160,36 @@ internal class LeAudioHooks(
             val callers = leAudioPolicyCallers(phonePolicy, service.takeIf { adapterHooked })
             if (callers.isNotEmpty()) deoptimize("deopt.leaudio.policy", callers)
         }
+
+        fun highQuality() = !retired && extensions.auracastHighQualityActive
+        val capable = optionalHook(service, "isCapableToReceiveHighQualityBroadcastAudio",
+            Optional::class.java, deviceType) { chain ->
+            if (highQuality()) Optional.of(true) else chain.proceed()
+        }
+        val quality = optionalHook(service, "getBroadcastAudioQualityOnSinkCapabilities",
+            Integer.TYPE, deviceType) { chain ->
+            if (highQuality()) 3 else chain.proceed()
+        }
+        val perSink = optionalHook(service, "getBroadcastAudioQualityPerSinkCapabilities",
+            IntArray::class.java, List::class.java) { chain ->
+            val original = chain.proceed()
+            if (highQuality() && original is IntArray) LeAudioPolicy.enforceBroadcastHighQuality(true, original)
+            else original
+        }
+        val create = optionalHook(load("le_audio.LeAudioBroadcasterNativeInterface"), "createBroadcast", null,
+            java.lang.Boolean.TYPE, String::class.java, ByteArray::class.java, ByteArray::class.java,
+            IntArray::class.java, Array<ByteArray>::class.java) { chain ->
+            val args = broadcastArgs(highQuality(), chain.args)
+            if (args == null) chain.proceed() else chain.proceed(args)
+        }
+        val assistant = optionalHook(load("Utils"), "isSupportAssistantBySmep", java.lang.Boolean.TYPE, deviceType) { chain ->
+            if (!retired && extensions.assistantActive) true else chain.proceed()
+        }
+        val broadcastCallers = leAudioBroadcastCallers(
+            service.takeIf { capable || quality || perSink || create },
+            if (assistant) load("bass_client.BassClientService") else null,
+        )
+        if (broadcastCallers.isNotEmpty()) deoptimize("deopt.leaudio.broadcast", broadcastCallers)
     }
 
     fun install(

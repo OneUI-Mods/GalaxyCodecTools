@@ -6,6 +6,51 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConfigStoreTest {
+    @Test fun extensionsDefaultOffAndRoundTripWithIndependentMasterGates() {
+        val values = mutableMapOf<String, Any>()
+        fun read() = readCodecSettings(
+            { key, default -> values[key] as? Boolean ?: default }, null,
+            { key, default -> values[key] as? Int ?: default },
+        )
+        val defaults = read()
+        assertFalse(defaults.hfpLc3Swb || defaults.hfpAptxVoice ||
+            defaults.leAudioAuracastHighQuality || defaults.leAudioCodecExtension || defaults.keepHighQualityInVoip)
+        assertFalse(CodecSettings().keepHighQualityInVoipActive)
+        assertFalse(defaults.disableBluetoothMic)
+        assertFalse(CodecSettings().disableBluetoothMicActive)
+        for (mask in 0..63) {
+            val configured = defaults.copy(hfpLc3Swb = mask and 1 != 0, hfpAptxVoice = mask and 2 != 0,
+                leAudioAuracastHighQuality = mask and 4 != 0, leAudioCodecExtension = mask and 8 != 0,
+                keepHighQualityInVoip = mask and 16 != 0, disableBluetoothMic = mask and 32 != 0)
+            for (master in listOf(true, false)) {
+                val saved = configured.copy(masterEnabled = master)
+                saved.writeSettings(values::set, values::set, values::set)
+                val restored = read()
+                assertEquals(saved, restored)
+                assertEquals(master && configured.hfpLc3Swb, restored.hfpLc3SwbActive)
+                assertEquals(master && configured.hfpAptxVoice, restored.hfpAptxVoiceActive)
+                assertEquals(master && configured.leAudioAuracastHighQuality, restored.auracastHighQualityActive)
+                assertEquals(master && configured.leAudioCodecExtension, restored.leAudioCodecExtensionActive)
+                assertEquals(configured.keepHighQualityInVoip, values["keepHighQualityInVoip"])
+                assertEquals(master && configured.keepHighQualityInVoip, restored.keepHighQualityInVoipActive)
+                assertEquals(configured.disableBluetoothMic, values["disableBluetoothMic"])
+                assertEquals(master && configured.disableBluetoothMic, restored.disableBluetoothMicActive)
+                assertFalse(restored.leAudioActive)
+            }
+        }
+    }
+
+    @Test fun hfpStateIsRedactedBoundedAndClearedOnRestart() {
+        val previous = Snapshot(pid = 1, updatedAt = 1)
+        assertEquals("", previous.hfpState)
+        val next = previous.copy(hfpState = "installed;peer=AB:CD:EF:01:02:03;" + "x".repeat(600)).forStorage(previous)
+        assertTrue(next.hfpState.startsWith("installed;peer=<MAC>;"))
+        assertEquals(256, next.hfpState.length)
+        assertTrue(next.needsWrite(previous))
+        assertFalse(next.copy(updatedAt = 2).forStorage(next).needsWrite(next))
+        assertEquals("", Snapshot(pid = 2).forStorage(next).hfpState)
+    }
+
     @Test fun leAudioSettingsDefaultToObservationAndStayIndependentOfA2dp() {
         val values = mutableMapOf<String, Any>()
         fun read() = readCodecSettings(
@@ -55,7 +100,8 @@ class ConfigStoreTest {
         assertEquals("crash_guard", bluetooth.forStorage(blocked).systemState)
         assertEquals("crash_guard", blocked.forStorage(previous).systemState)
         assertTrue(blocked.needsWrite(previous))
-        assertEquals(96, bluetooth.copy(systemState = "x".repeat(100)).forStorage(previous).systemState.length)
+        assertEquals(SYSTEM_AUDIO_STATE_LIMIT,
+            bluetooth.copy(systemState = "x".repeat(300)).forStorage(previous).systemState.length)
     }
 
     @Test fun aptxLlDefaultsToOffAndRetainsItsOwnPriority() {

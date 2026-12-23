@@ -10,6 +10,23 @@ import org.junit.Test
 class DiagnosticReportBuilderTest {
     private val time = ZonedDateTime.parse("2026-01-02T03:04:05+09:00")
 
+    @Test fun reportIncludesSavedExtensionsAndSeparateObservedState() {
+        val settings = CodecSettings(hfpLc3Swb = true, hfpAptxVoice = true,
+            leAudioAuracastHighQuality = true, leAudioCodecExtension = true)
+        val snapshot = Snapshot(pid = 1, hfpState = "partial;activeSwb=lc3_swb",
+            leAudioState = "installed;auracast=true;codecExt=true",
+            nativeStatus = "state=partial;aptx_voice_prop_hits=2;le_codec_ext_prop_hits=3;rva_offload_rsp=0x10")
+        val lines = DiagnosticReportBuilder.build("test", 1, emptyMap(), settings,
+            snapshot.forStorage(Snapshot(pid = 1)), emptyList()).lines()
+        for (key in listOf("hfpLc3Swb", "hfpAptxVoice", "leAudioAuracastHighQuality", "leAudioCodecExtension")) {
+            assertTrue("$key=true" in lines)
+        }
+        assertTrue("hfpState=partial;activeSwb=lc3_swb" in lines)
+        assertTrue("leAudioState=installed;auracast=true;codecExt=true" in lines)
+        assertTrue("aptx_voice_prop_hits=2" in lines)
+        assertTrue("le_codec_ext_prop_hits=3" in lines)
+    }
+
     @Test fun leAudioSettingsAndObservedCodecAppearSeparatelyInReport() {
         val settings = CodecSettings(leAudioEnabled = true, leAudioUnlockOpus = true, leAudioMode = LeAudioMode.LOW_LATENCY)
         val state = "installed;group=1;out=LC3/48k/16b/10ms/120B(96kbps);mode=LOW_LATENCY;ingame=true"
@@ -79,13 +96,52 @@ class DiagnosticReportBuilderTest {
         assertEquals(400, text.lineSequence().count { it.startsWith("event=") })
     }
 
+    @Test fun voipPreferenceAndEachProcessStateSurviveExport() {
+        val settings = CodecSettings(masterEnabled = false, keepHighQualityInVoip = true)
+        val hfp = HeadsetPolicy.formatStateSummary("installed", false, false, null, 0,
+            settings.keepHighQualityInVoipActive, 3)
+        val system = formatSystemAudioState("installed", 0, 0, 0, 4, 5, 6)
+        val snapshot = Snapshot(pid = 1, hfpState = hfp, systemState = system,
+            nativeStatus = "le_voip_ctx_ready=1;le_voip_ctx_hits=7;rva_le_voip_ctx=0x4da5d0;" +
+                "rva_le_voip_enc=0x4d9d60;rva_offload_rsp=0x10")
+        val lines = DiagnosticReportBuilder.build("test", 1, emptyMap(), settings,
+            snapshot.forStorage(Snapshot(pid = 1)), emptyList()).lines()
+        assertTrue("keepHighQualityInVoip=true" in lines)
+        assertTrue("hfpState=$hfp" in lines && hfp.endsWith(";voipKeepHq=false;voipBlocked=3"))
+        assertTrue("systemState=$system" in lines && system.endsWith(";voipSco=4;voipA2dp=5;voipMic=6"))
+        assertTrue("le_voip_ctx_ready=1" in lines && "le_voip_ctx_hits=7" in lines)
+        assertTrue("rva_le_voip_ctx=0x4da5d0" in lines)
+        assertTrue("rva_le_voip_enc=0x4d9d60" in lines)
+    }
+
+    @Test fun microphoneSettingAndAppliedPresetsRemainDistinctInDiagnostics() {
+        val settings = CodecSettings(disableBluetoothMic = true)
+        val max = Long.MAX_VALUE
+        val system = formatSystemAudioState("installed", max, max, max, max, max, max,
+            btMicOff = true, micPresets = "0,1,5,6,7,9,10")
+        assertTrue(system.length <= SYSTEM_AUDIO_STATE_LIMIT)
+        val hfp = HeadsetPolicy.formatStateSummary("partial", false, false, null, 0, btMicOff = true, voiceBlocked = 2)
+        val le = LeAudioPolicy.formatStateSummary("installed", null, null, emptyList(), LeAudioMode.AUTO, null,
+            active = false, btMicOff = true)
+        val snapshot = Snapshot(pid = 1, systemState = system, hfpState = hfp, leAudioState = le)
+        val lines = DiagnosticReportBuilder.build("test", 1, emptyMap(), settings,
+            snapshot.forStorage(Snapshot(pid = 1)), emptyList()).lines()
+        assertTrue("disableBluetoothMic=true" in lines)
+        assertTrue("keepHighQualityInVoip=false" in lines)
+        assertTrue("systemState=$system" in lines && system.endsWith(";btMicOff=true;micPresets=0,1,5,6,7,9,10"))
+        assertTrue("hfpState=$hfp" in lines && ";btMicOff=true;voiceBlocked=2" in hfp)
+        assertTrue("leAudioState=$le" in lines && ";btMicOff=true" in le)
+        assertEquals(false, DiagnosticReportBuilder.settingsFields(CodecSettings())["disableBluetoothMic"])
+    }
+
     @Test fun systemMuteCounterSurvivesStorageAndExport() {
         val max = Long.MAX_VALUE
-        assertEquals("installed;cfg=2;unmute=0;nomute=5", formatSystemAudioState("installed", 2, 0, 5))
+        assertEquals("installed;cfg=2;unmute=0;nomute=5;voipSco=0;voipA2dp=0;voipMic=0",
+            formatSystemAudioState("installed", 2, 0, 5))
         for (status in listOf("installed", "partial")) {
-            val state = formatSystemAudioState(status, max, max, max)
-            assertEquals("$status;cfg=$max;unmute=$max;nomute=$max", state)
-            assertTrue(state.length <= 96)
+            val state = formatSystemAudioState(status, max, max, max, max, max, max)
+            assertEquals("$status;cfg=$max;unmute=$max;nomute=$max;voipSco=$max;voipA2dp=$max;voipMic=$max", state)
+            assertTrue(state.length <= SYSTEM_AUDIO_STATE_LIMIT)
             val snapshot = Snapshot(pid = 1, systemState = state).forStorage(Snapshot(pid = 1))
             assertEquals(state, snapshot.systemState)
             val lines = DiagnosticReportBuilder.build("test", 1, emptyMap(), CodecSettings(),

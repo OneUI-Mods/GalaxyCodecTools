@@ -25,12 +25,24 @@ internal data class CodecSettings(
     val leAudioMode: LeAudioMode = LeAudioMode.AUTO,
     // ネイティブの探索結果。ユーザー設定としては保存しない。
     val lhdcv5Supported: Boolean = true,
+    val hfpLc3Swb: Boolean = false,
+    val hfpAptxVoice: Boolean = false,
+    val leAudioAuracastHighQuality: Boolean = false,
+    val leAudioCodecExtension: Boolean = false,
+    val keepHighQualityInVoip: Boolean = false,
+    val disableBluetoothMic: Boolean = false,
 ) {
     val sscIndex get() = if (lhdcv5Supported) 8 else 7
     val lowLatencyEnabled get() = masterEnabled && lowLatencyMode
     val ultraLowLatencyEnabled get() = lowLatencyEnabled && ultraLowLatencyMode
     val sinkEnabled get() = masterEnabled && a2dpSinkMode
     val leAudioActive get() = masterEnabled && leAudioEnabled
+    val hfpLc3SwbActive get() = masterEnabled && hfpLc3Swb
+    val hfpAptxVoiceActive get() = masterEnabled && hfpAptxVoice
+    val auracastHighQualityActive get() = masterEnabled && leAudioAuracastHighQuality
+    val leAudioCodecExtensionActive get() = masterEnabled && leAudioCodecExtension
+    val keepHighQualityInVoipActive get() = masterEnabled && keepHighQualityInVoip
+    val disableBluetoothMicActive get() = masterEnabled && disableBluetoothMic
 }
 
 internal class LhdcLatencyAttempts<D : Any> {

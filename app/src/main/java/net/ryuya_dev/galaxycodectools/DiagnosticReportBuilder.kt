@@ -17,6 +17,11 @@ internal object DiagnosticReportBuilder {
             "fastSampleRateSwitch" to fastSampleRateSwitch,
             "leAudioEnabled" to leAudioEnabled, "leAudioUnlockOpus" to leAudioUnlockOpus,
             "leAudioMode" to leAudioMode.name,
+            HFP_LC3_SWB_KEY to hfpLc3Swb, HFP_APTX_VOICE_KEY to hfpAptxVoice,
+            KEEP_HIGH_QUALITY_IN_VOIP_KEY to keepHighQualityInVoip,
+            DISABLE_BLUETOOTH_MIC_KEY to disableBluetoothMic,
+            AURACAST_HIGH_QUALITY_KEY to leAudioAuracastHighQuality,
+            LE_AUDIO_CODEC_EXTENSION_KEY to leAudioCodecExtension,
             "unlockAptxHd" to unlockAptxHd,
             "unlockAptxAdaptive" to unlockAptxAdaptive,
             "unlockAptxLl" to unlockAptxLl,
@@ -153,10 +158,14 @@ internal object DiagnosticReportBuilder {
             appendLine("hookReady=$hookReady")
             appendLine("settingsState=$settingsState")
             appendLine("leAudioState=$leAudioState")
+            appendLine("hfpState=$hfpState")
             appendLine("systemState=$systemState")
             if (";nomute=" in systemState) {
                 appendLine("system_counters=cfg:config_delay_shortened unmute:unmute_delay_shortened " +
                     "nomute:config_change_mute_suppressed")
+            }
+            if (";voipSco=" in systemState) {
+                appendLine("voip_counters=voipSco:sco_blocked voipA2dp:a2dp_routed voipMic:builtin_mic_forced")
             }
             appendLine("apm_fast_switch=${apmFastSwitch(device, properties)}")
             appendLine("hooks=$hooks")

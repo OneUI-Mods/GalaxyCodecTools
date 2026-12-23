@@ -50,6 +50,11 @@ class SystemAudioSymbolsTest {
         companion object {
             private const val MSG_CHECK_MUTE_MUSIC = 47
             private const val MSG_L_BLUETOOTH_DEVICE_CONFIG_CHANGE = 53
+            private const val MSG_L_SET_WIRED_DEVICE_CONNECTION_STATE = 58
+            private const val MSG_L_SET_BT_ACTIVE_DEVICE = 61
+            private const val MSG_L_SET_MODE_OWNER = 65
+            private const val MSG_RESTORE_DEVICES = 71
+            private const val MSG_L_SET_BT_DUAL_MODE = 2800
         }
 
         class BrokerHandler(looper: Looper) : Handler(looper) {
@@ -96,6 +101,14 @@ class SystemAudioSymbolsTest {
     })
 
     private val symbols = symbolsFor(Broker::class.java)
+
+    @Test fun micRouteChangesPreferVendorFieldsAndReplaceOnlyMissingConstants() {
+        assertEquals(71, symbols.restoreDevicesMessage)
+        assertEquals(setOf(71, 58, 61, 10, 65, 17, 22, 49, 63, 2800), symbols.micRouteMessages())
+        val inlined = symbolsFor(InlinedBroker::class.java)
+        assertEquals(1, inlined.restoreDevicesMessage)
+        assertEquals(setOf(1, 2, 7, 10, 16, 17, 22, 49, 63, 2765), inlined.micRouteMessages())
+    }
 
     @Test fun deoptimizesEveryConcreteBrokerHandlerAndInventoryMemberOnce() {
         val expected = mutableSetOf<Executable>()
@@ -195,6 +208,9 @@ class SystemAudioSymbolsTest {
         assertEquals(11, missing.configChangeMessage())
         assertNull(missing.messageMutesMusic())
         assertNull(missing.checkMessagesMuteMusic())
+        assertNull(missing.startBluetoothSco())
+        assertNull(missing.defaultCommunicationDevice())
+        assertNull(missing.updateCommunicationRoute())
         assertTrue(missing.configChanges().isEmpty())
         assertEquals(null, missing.sendMessage())
         assertEquals(null, missing.brokerHandler())

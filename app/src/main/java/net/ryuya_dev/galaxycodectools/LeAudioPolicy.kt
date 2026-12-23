@@ -14,6 +14,7 @@ internal data class LeAudioCodecSpec(
     val octetsPerFrame: Int = 0,
     val minOctetsPerFrame: Int = 0,
     val maxOctetsPerFrame: Int = 0,
+    val vendorLabel: String? = null,
 ) {
     // 優先度と能力範囲は再生中の構成に含めず、チャネル数を含む実際の要求値で照合する。
     fun matchesCurrent(current: LeAudioCodecSpec?): Boolean =
@@ -27,9 +28,28 @@ internal object LeAudioPolicy {
     const val UUID_BASS = "0000184f-0000-1000-8000-00805f9b34fb"
     const val CONNECTION_POLICY_FORBIDDEN = 0
     const val CONNECTION_POLICY_ALLOWED = 100
+    const val QUALITY_HIGH = 1
+    const val DIRECTION_OUT = 1
+    const val DIRECTION_IN = 2
+
+    fun maskAudioDirections(disableBluetoothMicActive: Boolean, directions: Int): Int =
+        if (disableBluetoothMicActive) directions and DIRECTION_IN.inv() else directions
+
+    fun enforceBroadcastHighQuality(enabled: Boolean, qualities: IntArray): IntArray =
+        if (!enabled || qualities.all { it == QUALITY_HIGH }) qualities else IntArray(qualities.size) { QUALITY_HIGH }
+
+    fun vendorCodecLabel(companyId: Int, codecId: Int): String? = when {
+        companyId != 0x000a -> null
+        codecId == 0x0001 -> "aptX Adaptive LE"
+        codecId == 0x0002 -> "aptX Lite"
+        else -> null
+    }
 
     fun hasLeAudioUuid(uuidStrings: Iterable<String>) =
         uuidStrings.any { it.equals(UUID_LE_AUDIO, ignoreCase = true) }
+
+    fun hasBassUuid(uuidStrings: Iterable<String>) =
+        uuidStrings.any { it.equals(UUID_BASS, ignoreCase = true) }
 
     fun hasLeAudioOrBassUuid(uuidStrings: Iterable<String>) = uuidStrings.any {
         it.equals(UUID_LE_AUDIO, ignoreCase = true) || it.equals(UUID_BASS, ignoreCase = true)
@@ -259,7 +279,7 @@ internal object LeAudioPolicy {
             spec.maxOctetsPerFrame > 0 -> "${spec.minOctetsPerFrame}-${spec.maxOctetsPerFrame}B"
             else -> null
         }
-        return listOfNotNull(codecName(spec.codecType), rate, bits, duration, bytes).joinToString("/")
+        return listOfNotNull(spec.vendorLabel ?: codecName(spec.codecType), rate, bits, duration, bytes).joinToString("/")
     }
 
     fun formatCodecDetailed(spec: LeAudioCodecSpec?): String {
@@ -278,10 +298,14 @@ internal object LeAudioPolicy {
         status: String, groupId: Int?, output: LeAudioCodecSpec?, selectable: List<LeAudioCodecSpec>,
         mode: LeAudioMode, inGame: Boolean?, active: Boolean, input: LeAudioCodecSpec? = null,
         offloadTypes: List<Int>? = null, policyBypass: Boolean? = null, probeState: String? = null,
+        auracast: Boolean? = null, codecExt: Boolean? = null, btMicOff: Boolean = false,
     ) = buildString {
         append("$status;group=${groupId ?: "-"};out=${formatCodecShort(output)}")
         append(";sel=").append(selectable.joinToString(",", limit = 6, transform = ::formatCodecShort).ifEmpty { "-" })
         append(";mode=$mode;ingame=${inGame ?: "?"};active=$active;in=${formatCodecShort(input)}")
+        if (auracast != null) append(";auracast=$auracast")
+        if (codecExt != null) append(";codecExt=$codecExt")
+        if (btMicOff) append(";btMicOff=true")
         if (offloadTypes != null) {
             append(";offload=").append(offloadTypes.distinct().joinToString(",", transform = ::codecName).ifEmpty { "-" })
         }

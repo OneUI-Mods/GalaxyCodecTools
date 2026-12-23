@@ -59,6 +59,255 @@ uint32_t condition(Address pc, Address dest, unsigned cond) {
   return 0x54000000 | ((((dest - pc) >> 2) & 0x7ffff) << 5) | cond;
 }
 
+void checkBluetoothProperties() {
+  constexpr char voice[] = "bluetooth.hfp.codec_aptx_voice.enabled";
+  constexpr char extension[] = "bluetooth.core.le_audio.codec_extension_aidl.enabled";
+  constexpr uint32_t nop = 0xd503201f, ret = 0xd65f03c0;
+  Fixture f;
+  f.source();
+  const auto core = f.scan();
+  const auto expect = [&](Address sys, Address osi) {
+    const auto t = f.scan();
+    assert(t.sysPropOptionalBool == sys && t.osiPropGetBool == osi);
+    assert(t.foundMask == core.foundMask && t.conflictMask == core.conflictMask);
+    assert(t.supported == core.supported && t.gateMask == core.gateMask);
+  };
+  expect(0, 0);
+  const auto sys = f.next();
+  const auto prologue = f.used;
+  f.emit(paciasp);
+  const auto combine = f.used;
+  f.emit(0x2a092100); // w8 と 8 ビット左シフトした w9 を w0 にまとめる。
+  f.emit(ret);
+  const auto osi = f.next();
+  f.emit(paciasp);
+  f.emit(ret);
+  f.emit(paciasp);
+  const auto voiceStart = f.used;
+  f.reference(voice, 0);
+  f.emit(call(f.next(), sys));
+  expect(sys, 0);
+  f.code[prologue] = nop;
+  expect(0, 0);
+  f.code[prologue] = paciasp;
+  f.code[combine] |= 1; // 出力が w1 の場合は根拠にならない。
+  expect(0, 0);
+  // 最初の有効な参照を取り除き、以降は引数の設定と呼び出しまでの距離だけを検証する。
+  f.used = voiceStart;
+  f.code[combine] &= ~1u;
+  f.reference(voice, 8);
+  f.emit(call(f.next(), sys));
+  f.reference(voice, 0);
+  f.emit(0xaa1f03e0); // x0 を上書きする。
+  f.emit(call(f.next(), sys));
+  f.reference(voice, 0);
+  for (int i = 0; i < 6; ++i) f.emit(nop);
+  f.emit(call(f.next(), sys));
+  expect(0, 0);
+  f.reference(voice, 8);
+  f.code[f.used - 1] &= ~31u; // ページの基準は x8、加算結果は x0。
+  for (int i = 0; i < 5; ++i) f.emit(nop);
+  f.emit(call(f.next(), sys));
+  expect(sys, 0);
+
+  const auto patchCall = [&](size_t index, Address target) {
+    f.code[index] = call(reinterpret_cast<Address>(f.code + index), target);
+  };
+  const auto first = f.used;
+  f.reference(extension, 0);
+  f.emit(0x2a1f03e1); // 既定値を偽にする。
+  const auto call1 = f.used;
+  f.emit(call(f.next(), osi));
+  expect(sys, 0);
+  patchCall(call1, sys);
+  expect(0, 0); // 二引数版の参照が一つでも、同じ入口に一引数版を登録しない。
+  patchCall(call1, osi);
+  f.reference(extension, 0);
+  f.emit(0x52800021); // 既定値を真にする。
+  const auto call2 = f.used;
+  f.emit(call(f.next(), osi));
+  expect(sys, osi);
+  patchCall(call1, sys);
+  expect(sys, 0);
+  patchCall(call2, sys);
+  expect(0, sys); // 両方のキーが同じ入口を指すときは二引数版だけを登録する。
+  for (auto target : {core.supported, f.next() + 16}) {
+    patchCall(call1, target);
+    patchCall(call2, target);
+    expect(sys, 0);
+  }
+  patchCall(call1, osi);
+  patchCall(call2, osi);
+  f.code[first + 2] = tail(reinterpret_cast<Address>(f.code + first + 2), osi);
+  expect(sys, 0);
+  f.code[first + 2] = nop;
+  f.strings[f.bytes - 1] = 'x'; // 読み取り範囲に終端がない。
+  expect(sys, 0);
+  f.strings[f.bytes - 1] = 0;
+  f.reference(voice, 0);
+  f.emit(call(f.next(), osi));
+  expect(0, osi); // 通話側の競合は拡張側に波及させない。
+}
+
+void checkRepeatedVoiceCallsWithDefaultArgument() {
+  Fixture f;
+  f.source();
+  const auto osi = f.next();
+  f.emit(paciasp);
+  f.emit(0x2a0103e0); // 第二引数の既定値を w0 に返す。
+  f.emit(0xd65f03c0);
+  f.emit(paciasp);
+  const auto referenceTwice = [&](const char *key) {
+    for (auto defaultValue : {0x2a1f03e1u, 0x52800021u}) {
+      f.reference(key, 0);
+      f.emit(defaultValue); // w1 に偽または真を設定する。
+      f.emit(call(f.next(), osi));
+    }
+  };
+  referenceTwice(aptxVoiceKey);
+  const auto voiceOnly = f.scan();
+  assert(!voiceOnly.sysPropOptionalBool && !voiceOnly.osiPropGetBool);
+  referenceTwice(leCodecExtKey);
+  const auto shared = f.scan();
+  assert(!shared.sysPropOptionalBool && shared.osiPropGetBool == osi);
+}
+
+void checkLeAudioContextOverride() {
+  constexpr uint32_t nop = 0xd503201f, ret = 0xd65f03c0;
+  constexpr uint32_t readCall = 0x39403809, writeVoip = 0x39003c0a;
+  Fixture f;
+  f.source();
+  f.emit(ret);
+  const auto core = f.scan();
+  const auto expect = [&](Address address) {
+    assert(findLeAudioContextOverride(f.image()) == address);
+    const auto t = f.scan();
+    assert(t.leAudioContextOverride == address);
+    assert(t.foundMask == core.foundMask && t.conflictMask == core.conflictMask);
+    assert(t.supported == core.supported);
+  };
+  const auto emitName = [&](unsigned gap) {
+    f.emit(0xd28ec9e8); // x8 に「Ov」を読み込む。
+    f.emit(0xf2ae4ca8);
+    for (unsigned i = 0; i < gap; ++i) f.emit(nop);
+    f.emit(0xf2cd2e48);
+    f.emit(0xf2ecac88);
+  };
+  const auto start = f.next();
+  const auto head = f.used;
+  f.emit(paciasp);
+  f.emit(0xd10083ff);
+  f.emit(0xa9017bfd);
+  const auto fields = f.used;
+  f.emit(readCall);
+  f.emit(writeVoip);
+  const auto name = f.used;
+  emitName(7);
+  expect(start); // 最後の MOVK が先頭からちょうど 40 バイト。
+  std::swap(f.code[head + 2], f.code[fields]);
+  expect(start); // 通話フラグの読み出しがフレームポインタの退避より前にある場合。
+  std::swap(f.code[head + 2], f.code[fields]);
+  for (auto index : {fields, fields + 1}) {
+    const auto saved = f.code[index];
+    f.code[index] = nop;
+    expect(0);
+    f.code[index] = saved | 0x20; // 基準が x0 以外の参照は除外する。
+    expect(0);
+    f.code[index] = saved;
+  }
+  f.code[name + 1] ^= 1; // 別のレジスタの MOVK を混ぜない。
+  expect(0);
+  f.code[name + 1] ^= 1;
+  f.code[name + 2] = 0xd2800008; // 途中で x8 を上書きする。
+  expect(0);
+  f.used = name;
+  emitName(8);
+  expect(0);
+  f.used = name;
+  emitName(0);
+  // S26 Ultra では PACIASP とスタック確保の間に x18 への戻り先退避が入る。
+  f.code[head + 1] = 0xf800865e;
+  f.code[head + 2] = 0xd10103ff;
+  expect(start);
+  f.code[head] = 0xd503245f;
+  f.code[head + 2] = 0xa9bf7bfd;
+  expect(start);
+  f.code[head] = nop;
+  expect(start + 4);
+  f.code[head + 1] = 0xd10083ff;
+  f.code[head + 2] = 0xa9017bfd;
+  expect(start + 4);
+  f.code[head + 1] = nop;
+  f.code[head + 2] = 0xa9bf7bfd;
+  expect(start + 8);
+  f.emit(ret);
+  f.emit(paciasp);
+  f.emit(readCall);
+  f.emit(writeVoip);
+  emitName(0);
+  expect(0); // 二つの関数が一致した場合はどちらにも登録しない。
+}
+
+void checkLeAudioEncodingMetadata() {
+  constexpr char name[] = "SetEncodingSessionMetadata";
+  constexpr uint32_t nop = 0xd503201f, ret = 0xd65f03c0;
+  Fixture f;
+  f.source();
+  f.emit(ret);
+  const auto core = f.scan();
+  const auto expect = [&](Address address) {
+    assert(findLeAudioEncodingMetadata(f.image()) == address);
+    const auto t = f.scan();
+    assert(t.leAudioEncodingMetadata == address && !t.leAudioContextOverride);
+    assert(t.foundMask == core.foundMask && t.conflictMask == core.conflictMask);
+    assert(t.supported == core.supported);
+  };
+  const auto emitFunction = [&] {
+    f.emit(paciasp);
+    f.emit(0xf800865e); // x18 に戻り先を退避する。
+    f.emit(0xd10103ff);
+    f.emit(0xb900081f); // 両方向を一括で初期化する。
+    f.emit(0x39403a68); // x19 の通話フラグを読む。
+    f.reference(name);
+    f.emit(0x79001669); // 再生用の半語を書き込む。
+    f.emit(0x39003e7f); // 仮想通話フラグを消す。
+  };
+  const auto start = f.next();
+  const auto head = f.used;
+  emitFunction();
+  expect(start);
+  for (auto index : {head + 3, head + 4, head + 5, head + 6, head + 7, head + 8}) {
+    const auto saved = f.code[index];
+    f.code[index] = nop;
+    expect(0);
+    f.code[index] = saved;
+  }
+  f.code[head + 3] = 0xb9000808; // 任意の値の一括書き込みは初期化とみなさない。
+  expect(0);
+  f.code[head + 3] = 0x79001268; // x19 を基準にした半語の書き込みにも対応する。
+  expect(start);
+  f.reference(name, 10);
+  expect(start); // 同じ関数からの複数参照は重複扱いしない。
+  f.code[head + 8] = nop;
+  const auto tail = f.used;
+  f.emit(paciasp);
+  f.emit(0x39003e7f);
+  expect(0); // 隣の関数の書き込みを混ぜない。
+  f.code[tail] = ret;
+  expect(0); // 次の関数にプロローグがなくても戻り命令で打ち切る。
+  f.used = tail;
+  while (f.used - head < 0x600 / 4 - 1) f.emit(nop);
+  f.emit(0x39003e7f);
+  expect(start);
+  f.code[f.used - 1] = nop;
+  f.emit(0x39003e7f);
+  expect(0); // 先頭から 0x600 バイト以降は対象外。
+  f.code[head + 8] = 0x39003e7f;
+  f.emit(ret);
+  emitFunction();
+  expect(0);
+}
+
 void checkLeAudioPreferredMatch() {
   constexpr char name[] = "IsAseConfigMatchedWithPreferredRequirements";
   constexpr uint32_t nop = 0xd503201f;
@@ -1268,6 +1517,10 @@ void checkAdaptive() {
 }
 
 int main() {
+  checkBluetoothProperties();
+  checkRepeatedVoiceCallsWithDefaultArgument();
+  checkLeAudioContextOverride();
+  checkLeAudioEncodingMetadata();
   checkLeAudioPreferredMatch();
   checkS26UltraPreferredMatch();
   checkInlineTree(false);

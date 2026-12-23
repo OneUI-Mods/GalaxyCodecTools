@@ -117,6 +117,13 @@ internal class NativeBridge(val loader: ClassLoader) {
     private val configureLeAudio = runCatching {
         bindings.getMethod("configureLeAudio", Boolean::class.javaPrimitiveType)
     }.getOrNull()
+    private val configureCallAudio = runCatching {
+        bindings.getMethod("configureCallAudio", Boolean::class.javaPrimitiveType)
+    }.getOrNull()
+    private val configureBluetoothExtensions = runCatching {
+        bindings.getMethod("configureBluetoothExtensions",
+            Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+    }.getOrNull()
     private val configureSink = bindings.getMethod("configureSink",
         Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
     private val status = bindings.getMethod("nativeStatus")
@@ -135,6 +142,11 @@ internal class NativeBridge(val loader: ClassLoader) {
     fun events() = runCatching { events?.invoke(null) as? String }.getOrNull().orEmpty()
     fun load() { bindings.getMethod("load").invoke(null) }
     fun configure(s: CodecSettings) {
+        runCatching { configureCallAudio?.invoke(null, s.keepHighQualityInVoipActive || s.disableBluetoothMicActive) }
+            .onFailure { hookWarning("configureCallAudio", it) }
+        // 初回の configure でフックが登録されるため、プロパティの判定条件を先に渡す。
+        runCatching { configureBluetoothExtensions?.invoke(null, s.hfpAptxVoiceActive, s.leAudioCodecExtensionActive) }
+            .onFailure { hookWarning("configureBluetoothExtensions", it) }
         if (configure != null) {
             configure.invoke(null, s.masterEnabled, s.unlockAptxHd, s.unlockLhdcv5, s.unlockOpus,
                 s.offloadAptxHd, CodecPolicy.priority(s, 6), s.offloadLdac)
@@ -187,7 +199,7 @@ class HookEntry : XposedModule() {
         }.onFailure { hookWarning("system_start", it) }
     }
 
-    private fun startSystem(loader: ClassLoader, previous: Bundle? = null) {
+    private fun startSystem(loader: ClassLoader, previous: Bundle? = null, previousBroker: Any? = null) {
         if (!SnapdragonGuard.supported(SnapdragonGuard.properties())) return
         systemLoader = loader
         // 同一バージョンのホット更新は同じ起動の続きとして扱う。
@@ -201,7 +213,7 @@ class HookEntry : XposedModule() {
             hooks.reportBlocked()
             return
         }
-        hooks.install(previous)
+        hooks.install(previous, previousBroker)
     }
 
     // モジュール読み込み時点では Context がないため、取得できた時点で開始を記録する。
@@ -338,7 +350,7 @@ class HookEntry : XposedModule() {
     override fun onHotReloading(param: HotReloadingParam): Boolean = runCatching {
         systemLoader?.let { loader ->
             val host = systemHooks
-            param.setSavedInstanceState(arrayOf(loader, host?.reloadState()))
+            param.setSavedInstanceState(arrayOf(loader, host?.reloadState(), host?.currentBroker()))
             host?.retire()
             systemHooks = null
             systemLoader = null
@@ -362,7 +374,7 @@ class HookEntry : XposedModule() {
         }
         host.context.diagnostic("hot_reload", "start")
         param.setSavedInstanceState(arrayOf(host.context, host.loader, host.bridge.loader,
-            host.digest, host.epoch, host.snapshot().bundle(), host.leAudioReloadState()))
+            host.digest, host.epoch, host.reloadState(), host.leAudioReloadState()))
         host.retire()
         current = null
         main.removeCallbacksAndMessages(null)
@@ -392,7 +404,7 @@ class HookEntry : XposedModule() {
             val saved = param.savedInstanceState as Array<*>
             if (saved.firstOrNull() is ClassLoader || param.isSystemServer) {
                 onModuleLoaded(param)
-                startSystem(saved[0] as ClassLoader, saved.getOrNull(1) as? Bundle)
+                startSystem(saved[0] as ClassLoader, saved.getOrNull(1) as? Bundle, saved.getOrNull(2))
                 cleanup(null, systemHooks?.ids ?: emptySet())
                 if (systemHooks?.ids?.isNotEmpty() == true) logReady()
                 return

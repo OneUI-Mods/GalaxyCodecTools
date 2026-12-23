@@ -7,6 +7,7 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothCodecConfig
 import android.bluetooth.BluetoothCodecStatus
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothHeadset
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
@@ -343,6 +344,8 @@ internal class A2dpHooks(
         publish()
     }
     fun leAudioReloadState() = leAudio.reloadState()
+    private val headset = HeadsetHooks(context, loader, handler, previous?.getBundle("headset")) { publish() }
+    fun reloadState() = snapshot().bundle().apply { putBundle("headset", headset.reloadState()) }
     private var receiverRegistered = false
     private var observerRegistered = false
     private var leAudioProbeObserverRegistered = false
@@ -377,12 +380,20 @@ internal class A2dpHooks(
                 }
                 return
             }
+            if (intent.action == BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED) {
+                when (intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)) {
+                    BluetoothProfile.STATE_CONNECTED -> headset.devicesChanged(connected = true)
+                    BluetoothProfile.STATE_DISCONNECTED -> headset.devicesChanged(connected = false)
+                }
+                return
+            }
             if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
             val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
             syncSink(
                 adapterState = state == BluetoothAdapter.STATE_ON,
                 resetLeAudio = shouldResetLeAudioForAdapterState(state),
             )
+            if (state == BluetoothAdapter.STATE_ON) headset.devicesChanged(connected = true)
         }
     }
 
@@ -409,6 +420,7 @@ internal class A2dpHooks(
     @Synchronized fun retire() {
         retired = true
         leAudio.retire()
+        headset.retire()
         serviceRef.clear()
         lastPreferenceBlock.set(null)
         lastNormalization.set(null)
@@ -467,7 +479,10 @@ internal class A2dpHooks(
                 handler.removeCallbacks(refreshProfiles)
                 pendingLeAudioDevice = null
                 profileDiag.set("")
-                if (resetLeAudio ?: shouldResetLeAudioForAdapterState(state)) leAudio.bluetoothOff()
+                if (resetLeAudio ?: shouldResetLeAudioForAdapterState(state)) {
+                    leAudio.bluetoothOff()
+                    headset.bluetoothOff()
+                }
                 serviceRef.clear()
                 lhdcAttempts.reset()
                 resetNegotiation("bt_off")
@@ -536,8 +551,9 @@ internal class A2dpHooks(
     @Synchronized private fun refresh(initial: CodecSettings? = null): Boolean {
         if (retired) return false
         val requested = initial ?: readSettings()
-        // LE Audio は A2DP 用ネイティブシンボルの検出結果に依存しない。
+        // LE Audio と通話の設定は A2DP 用ネイティブシンボルの検出結果に依存しない。
         leAudio.apply(requested)
+        headset.apply(requested)
         val companion = SnapdragonGuard.aptxAdaptiveCompanionActive(properties)
         val next = requested.copy(unlockAptxAdaptive = requested.unlockAptxAdaptive && companion)
         runCatching { bridge.configure(next) }.onFailure {
@@ -604,7 +620,7 @@ internal class A2dpHooks(
 
     fun snapshot(status: String = nativeStatus()) = Snapshot(
         nativeStatus = status, nativeEvents = bridge.events(), supportedCodecTypes = summaries.supported,
-        profileDiag = profileDiag.get(), leAudioState = leAudio.stateSummary(),
+        profileDiag = profileDiag.get(), leAudioState = leAudio.stateSummary(), hfpState = headset.stateSummary(),
         prioritiesSummary = summaries.priorities, offloadingSummary = summaries.offloading,
         hookReady = hookReady, snapdragonSupported = SnapdragonGuard.supported(properties),
         properties = properties.summary(), hooks = ids.joinToString(","), missingHooks = missingHooks, sinkMode = sinkMode,
@@ -838,6 +854,8 @@ internal class A2dpHooks(
         }
         runCatching { leAudio.install(previousLeAudio, ::registerAround, ::deoptimizeCallers) }
             .onFailure { context.hookError("leaudio.install", it) }
+        runCatching { headset.install(::registerAround, ::deoptimizeCallers) }
+            .onFailure { context.hookError("hfp.install", it) }
         reportRegistration("standard", direct.keys)
         runCatching { context.contentResolver.registerContentObserver(ConfigProvider.REFRESH, false, observer) }
             .onSuccess { observerRegistered = true }
@@ -849,6 +867,7 @@ internal class A2dpHooks(
         runCatching {
             val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
             filter.addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+            filter.addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
             filter.addAction(LeAudioHooks.ACTIVE_CHANGED)
             context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
             receiverRegistered = true

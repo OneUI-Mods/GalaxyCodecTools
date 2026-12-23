@@ -10,6 +10,8 @@ internal const val RESET_EPOCH = "guard_reset_epoch"
 // 再生診断はネイティブ状態の末尾にまとめ、通常の保存とログ追記から除外する。
 private const val NATIVE_STATUS_LIMIT = 8192
 private const val LE_AUDIO_STATE_LIMIT = 512
+private const val HFP_STATE_LIMIT = 256
+internal const val SYSTEM_AUDIO_STATE_LIMIT = 256
 internal fun String.persistentStatus() = substringBefore(";rva_offload_rsp=")
 
 private val playbackEvents = setOf("OFFLOAD_REQ", "OFFLOAD_RSP", "A2DP_STARTED", "HAL_START_REQ",
@@ -40,6 +42,7 @@ internal data class Snapshot(
     val profileDiag: String = "",
     val systemState: String = "",
     val leAudioState: String = "",
+    val hfpState: String = "",
 ) {
     fun needsWrite(previous: Snapshot) = previous.updatedAt == 0L || copy(updatedAt = previous.updatedAt) != previous
 
@@ -49,8 +52,9 @@ internal data class Snapshot(
         val unchanged = pid == previous.pid && events != nativeEvents &&
             (events.isEmpty() || previous.nativeEvents.endsWith(events))
         return copy(nativeStatus = nativeStatus.persistentStatus(),
-            systemState = DiagnosticText.clean(systemState).take(96).ifEmpty { previous.systemState },
+            systemState = DiagnosticText.clean(systemState).take(SYSTEM_AUDIO_STATE_LIMIT).ifEmpty { previous.systemState },
             leAudioState = DiagnosticText.clean(leAudioState).take(LE_AUDIO_STATE_LIMIT),
+            hfpState = DiagnosticText.clean(hfpState).take(HFP_STATE_LIMIT),
             nativeEvents = if (unchanged) previous.nativeEvents else events)
     }
 
@@ -69,14 +73,17 @@ internal data class Snapshot(
         putString("hooks", DiagnosticText.clean(hooks))
         putString("missingHooks", DiagnosticText.clean(missingHooks))
         putString("settingsState", DiagnosticText.clean(settingsState))
-        putString("systemState", DiagnosticText.clean(systemState).take(96))
+        putString("systemState", DiagnosticText.clean(systemState).take(SYSTEM_AUDIO_STATE_LIMIT))
         putString("leAudioState", DiagnosticText.clean(leAudioState).take(LE_AUDIO_STATE_LIMIT))
+        putString(HFP_STATE_KEY, DiagnosticText.clean(hfpState).take(HFP_STATE_LIMIT))
         putLong("sinkOpusBaseline", sinkOpusBaseline)
         putLong("sinkAacBaseline", sinkAacBaseline)
         sinkMode?.let { putBoolean("sinkMode", it) }
     }
 
-    val status get() = nativeStatus.split(';').associate { it.substringBefore('=') to it.substringAfter('=', "") }
+    // 対応一覧の各カードで同じ報告を繰り返し解析しない。
+    val status by lazy { nativeStatus.split(';').associate { it.substringBefore('=') to it.substringAfter('=', "") } }
+    val a2dpEvidence by lazy { CodecEvidence.from(this) }
 
     companion object {
         fun from(data: Bundle): Snapshot {
@@ -88,7 +95,8 @@ internal data class Snapshot(
                 data.getInt("pid"), data.getLong("updatedAt"), field("properties"), field("hooks"),
                 data.sinkMode(), data.getLong("sinkOpusBaseline", -1L), data.getLong("sinkAacBaseline", -1L),
                 field("missingHooks"), field("settingsState").take(64), field("nativeEvents"), field("profileDiag", 2048),
-                field("systemState", 96), field("leAudioState", LE_AUDIO_STATE_LIMIT),
+                field("systemState", SYSTEM_AUDIO_STATE_LIMIT), field("leAudioState", LE_AUDIO_STATE_LIMIT),
+                field(HFP_STATE_KEY, HFP_STATE_LIMIT),
             )
         }
     }
@@ -112,6 +120,12 @@ internal fun readCodecSettings(
     leAudioEnabled = getBoolean("leAudioEnabled", false),
     leAudioUnlockOpus = getBoolean("leAudioUnlockOpus", false),
     leAudioMode = LeAudioMode.entries.find { it.name == leAudioModeName } ?: LeAudioMode.AUTO,
+    hfpLc3Swb = getBoolean(HFP_LC3_SWB_KEY, false),
+    hfpAptxVoice = getBoolean(HFP_APTX_VOICE_KEY, false),
+    keepHighQualityInVoip = getBoolean(KEEP_HIGH_QUALITY_IN_VOIP_KEY, false),
+    disableBluetoothMic = getBoolean(DISABLE_BLUETOOTH_MIC_KEY, false),
+    leAudioAuracastHighQuality = getBoolean(AURACAST_HIGH_QUALITY_KEY, false),
+    leAudioCodecExtension = getBoolean(LE_AUDIO_CODEC_EXTENSION_KEY, false),
     unlockAptxLl = getBoolean("unlockAptxLl", false),
     unlockAptxAdaptive = getBoolean("unlockAptxAdaptive", false),
     unlockAptxHd = getBoolean("unlockAptxHd", true),
@@ -140,6 +154,12 @@ internal fun CodecSettings.writeSettings(
     putBoolean("leAudioEnabled", leAudioEnabled)
     putBoolean("leAudioUnlockOpus", leAudioUnlockOpus)
     putString("leAudioMode", leAudioMode.name)
+    putBoolean(HFP_LC3_SWB_KEY, hfpLc3Swb)
+    putBoolean(HFP_APTX_VOICE_KEY, hfpAptxVoice)
+    putBoolean(KEEP_HIGH_QUALITY_IN_VOIP_KEY, keepHighQualityInVoip)
+    putBoolean(DISABLE_BLUETOOTH_MIC_KEY, disableBluetoothMic)
+    putBoolean(AURACAST_HIGH_QUALITY_KEY, leAudioAuracastHighQuality)
+    putBoolean(LE_AUDIO_CODEC_EXTENSION_KEY, leAudioCodecExtension)
     putBoolean("unlockAptxHd", unlockAptxHd)
     putBoolean("unlockAptxLl", unlockAptxLl)
     putBoolean("unlockAptxAdaptive", unlockAptxAdaptive)
@@ -213,6 +233,7 @@ internal class ConfigStore(context: Context) {
             nativeStatus = DiagnosticText.clean(report.nativeStatus).take(NATIVE_STATUS_LIMIT),
             profileDiag = DiagnosticText.clean(report.profileDiag).take(2048),
             leAudioState = DiagnosticText.clean(report.leAudioState).take(LE_AUDIO_STATE_LIMIT),
+            hfpState = DiagnosticText.clean(report.hfpState).take(HFP_STATE_LIMIT),
             nativeEvents = DiagnosticText.clean(report.nativeEvents).take(4096),
             settingsState = DiagnosticText.clean(report.settingsState).take(64).ifEmpty { previous.settingsState },
         )
@@ -228,6 +249,7 @@ internal class ConfigStore(context: Context) {
         reports.edit()
             .putString("profileDiag", s.profileDiag)
             .putString("leAudioState", s.leAudioState)
+            .putString(HFP_STATE_KEY, s.hfpState)
             .putString("nativeEvents", s.nativeEvents)
             .putString("nativeStatus", s.nativeStatus)
             .putString("supportedCodecTypes", s.supportedCodecTypes)

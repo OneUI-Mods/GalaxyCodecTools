@@ -2,7 +2,7 @@
 
 [日本語](README.md) · English
 
-**Latest release `v0.3.27`**
+**Latest release `v0.3.28`**
 
 A Vector (Xposed) module for Snapdragon-powered Samsung Galaxy devices that unlocks restricted Bluetooth audio codecs and adds receiver mode.  
 Use **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, and Opus**, or turn your Galaxy into a **Bluetooth audio receiver (A2DP Sink)**.
@@ -16,13 +16,22 @@ Use **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, and Opus**, or turn your G
 - **ADSP hardware offload**: Expands ADSP hardware offload for **aptX HD**, **AAC**, and **LDAC** for lower power draw and stable playback.
 - **Codec priority & low-latency mode**: Choose from stock order, high-quality priority, low-latency priority, or custom order, plus optional Low-Latency (LL / ULL) mode.
 - **Fast sample rate switching (kHz)** uses `system_server` hooks to prevent unnecessary muting and fade-ins during A2DP configuration changes. On supported devices, the Companion Audio Policy Manager (APM) patch further reduces the delay before audio resumes.
-- **LE Audio (experimental)** lifts Samsung’s LE Audio restrictions on third-party dual-mode earbuds (Bluetooth Classic + LE Audio). Rediscover and connect to them in one tap without re-pairing. On compatible earbuds, including 2-ASE stereo models, choose a profile that prioritizes audio quality (e.g., 155-byte frames) or low latency (7.5 ms frames and game mode). A brief VCP mute reduces pops when switching modes. Opus requires support on both the phone and the connected device.
+- **LE Audio enhancements (experimental)**: Lift Samsung’s LE Audio restrictions on third-party dual-mode earbuds (Bluetooth Classic + LE Audio). Rediscover and connect to them in one tap without re-pairing.
+  - **Playback profiles**: On compatible earbuds, including 2-ASE stereo models, prioritize audio quality (e.g., 155-byte frames) or low latency (7.5 ms frames and game mode). A brief VCP mute reduces pops when switching modes.
+  - **Auracast**: Prioritize high-quality 48 kHz broadcasts and unlock the BASS assistant to select broadcasts from your phone for compatible third-party earbuds.
+  - **Vendor extensions (experimental, opt-in)**: Enable extensions for **aptX Adaptive LE / aptX Lite**. Both your phone and earbuds must support the codec.
+- **High-quality HFP calls (32 kHz SWB)**: Unlock **HFP LC3-SWB** and **aptX Voice** (Qualcomm SWB) on compatible headsets.
+- **Call & microphone controls (opt-in)**
+  - **Keep high-quality playback during app calls (VoIP)**: Reduce codec downgrades during Discord or LINE calls and in-game voice chat. Listen through your earbuds over Bluetooth Classic (A2DP) or LE Audio (48 kHz) and use the phone’s built-in mic. Audio routing automatically returns to stock for cellular calls (including incoming calls) and wired or USB headsets.
+  - **Disable the Bluetooth headset mic**: Block Bluetooth mic input for recording, voice recognition, and VoIP, giving priority to the phone’s built-in mic. This leaves wired and USB microphones and regular cellular calls unaffected.
 - **Bluetooth receiver (A2DP Sink) mode**: Stream high-quality **AAC / SBC / Opus** audio from an iPhone, Mac, or another Android device to your Galaxy without disabling normal earphone playback.
 - **Built-in compatibility & live diagnostics**: Check supported codecs in the **Codecs** tab and inspect live hook status or run a 3-second **Live ADSP capture** (QHS, Bluetooth level, encoder level / Lossless status) in **Diagnostics**.
 
 ---
 
 ## Supported Codecs
+
+**A2DP**
 
 | Codec | Send (Source) | Receive (Sink) | ADSP Offload | Requirements | Notes |
 |---|:---:|:---:|:---:|---|---|
@@ -37,6 +46,17 @@ Use **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, and Opus**, or turn your G
 
 - Unlocked codecs also appear in Developer Options (**Bluetooth Audio Codec**), and sample rates (44.1 / 48 / 96 kHz) can be switched live during playback.
 - For detailed aptX Adaptive / Lossless behavior, constraints, and real-device ADSP measurements, see [aptX Adaptive / Lossless (QHS) Specifications & Constraints](docs/APTX_ADAPTIVE_LOSSLESS_SPECS.en.md).
+
+**LE Audio / HFP**
+
+| Type | Codec / Feature | Sample Rate | Processing | Notes |
+|---|---|---|---|---|
+| LE Audio | **LC3** | 16 / 24 / 32 / 48 kHz | ADSP | Stock codec with High quality and Low latency profiles |
+| LE Audio | **Opus / Opus Hi-Res** | 48 / 96 kHz | ADSP | Opt-in. Requires support on both the phone and earbuds |
+| LE Audio | **Auracast** | 24 / 48 kHz | ADSP | Prefers 48 kHz broadcasts. Select broadcasts for third-party earbuds with BASS support |
+| LE Audio | **aptX Adaptive LE / aptX Lite** | 48 / 96 kHz | HAL / ADSP | Experimental, opt-in. Requires support from the phone’s Bluetooth HAL and earbuds |
+| HFP | **HFP LC3-SWB** | 32 kHz | ADSP / Controller | Enables LC3-SWB on compatible headsets even when unset or disabled |
+| HFP | **aptX Voice** | 32 kHz | ADSP | Qualcomm SWB. Stays enabled when voice recognition starts |
 
 ---
 
@@ -57,7 +77,7 @@ Use **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, and Opus**, or turn your G
 2. Enable **Galaxy Codec Tools** in **Vector** and select scopes:
    - **Bluetooth** (`com.android.bluetooth`) — **Required**
    - **Settings** (`com.android.settings`) — Recommended (for the Developer Options codec list)
-   - **System Framework** (`system`) — Enables the `system_server` hooks for fast sample rate switching. Reboot the device after enabling this scope.
+   - **System Framework** (`system`) — Enables `system_server` hooks for fast sample rate switching and call & microphone controls. Use this scope to keep high-quality playback during VoIP calls or disable the Bluetooth mic. Reboot after enabling it.
 3. Toggle Bluetooth off and back on (or reboot), then open **Diagnostics** in the app to confirm the hooks are active.
 
 ---
@@ -93,7 +113,7 @@ Use **aptX HD, aptX Adaptive, aptX Lossless, LHDC v5, and Opus**, or turn your G
 - **4-Layer QHS Fallback**: Strict TLV length validation (rejects signed files, trailing bytes, or unknown tags), OTA build/hash tracking, incomplete-boot auto-disable, and Bluetooth HAL crash detection with automatic rollback.
 - **Companion Management**: Detects outdated active Companion modules on launch and manages installation/updates via the Settings banner.
 - **Diagnostic Log Export**: Stores up to 400 chronological events with MAC addresses redacted (`<MAC>`) for save/share/copy.
-- **Unsupported**: Legacy TWS+ (dual-link), mono-only devices, software aptX Adaptive encoding, aptX Adaptive as an A2DP Sink, and aptX Voice (SWB HFP calls).
+- **Unsupported**: Legacy TWS+ (dual-link), mono-only devices, software aptX Adaptive encoding, aptX Adaptive as an A2DP Sink, and LC3Q (ADSP decoder only, no encoder for transmission).
 
 ### Build & Tests
 The APK build generates and bundles the Companion ZIP with Android NDK 29. Run `bash companion/build_companion.sh` for a standalone ZIP under `artifacts/`.  

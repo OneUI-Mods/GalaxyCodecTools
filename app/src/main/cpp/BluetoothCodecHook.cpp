@@ -5,10 +5,12 @@
 #include "NativeEvents.h"
 #include <cinttypes>
 #include "AacSinkDecoder.h"
+#include "LeAudioVoipContext.h"
 #include "SinkCodecPolicy.h"
 #include <algorithm>
 #ifdef __ANDROID__
 #include <android/api-level.h>
+#include <dlfcn.h>
 #include <sys/system_properties.h>
 #endif
 #include <atomic>
@@ -33,6 +35,10 @@ using SinkCtor = void (*)(void *, int);
 using Update = void (*)(void *);
 using GetInterface = const void *(*)(int);
 using LeAudioPreferredMatch = bool (*)(const void *, const void *, uint8_t);
+using LeAudioContextOverride = void (*)(void *, const uint16_t *);
+using LeAudioEncodingMetadata = void (*)(void *, const void *);
+using SysPropOptionalBool = uint16_t (*)(const char *);
+using OsiPropGetBool = bool (*)(const char *, bool);
 
 std::atomic<bool> masterEnabled{}, unlockAptxHd{}, unlockLhdcv5{}, unlockOpus{}, offloadAptxHd{};
 std::atomic<bool> offloadLdac{}, ldacExamined{}, playbackScanned{};
@@ -42,6 +48,15 @@ std::atomic<bool> leAudioEnabled{false};
 std::atomic<bool> leAudioPrefMatchReady{false};
 std::atomic<uint64_t> leAudioPrefMatchHits{0};
 std::atomic<LeAudioPreferredMatch> originalLeAudioPreferredMatch{nullptr};
+std::atomic<bool> keepHighQualityInVoip{false};
+std::atomic<uint64_t> leVoipCtxHits{0};
+std::atomic<bool> leVoipCtxReady{false};
+std::atomic<LeAudioContextOverride> originalLeAudioContextOverride{nullptr};
+std::atomic<LeAudioEncodingMetadata> originalLeAudioEncodingMetadata{nullptr};
+std::atomic<bool> hfpAptxVoiceEnabled{}, leAudioCodecExtEnabled{};
+std::atomic<uint64_t> aptxVoicePropHits{}, leCodecExtPropHits{};
+std::atomic<SysPropOptionalBool> originalSysPropOptionalBool{};
+std::atomic<OsiPropGetBool> originalOsiPropGetBool{};
 std::atomic<int32_t> opusPriority{4501};
 std::atomic<uint64_t> hdHits{}, lhdcHits{}, opusHits{}, priorityHits{}, halHits{};
 std::atomic<uint64_t> sinkOpusHits{}, sinkAacHits{}, sinkAacDecoderHits{}, sinkAacCtorHits{};
@@ -173,6 +188,65 @@ template<class F> F loadOriginal(const std::atomic<F> &slot) {
 template<class F, class... Args> auto delegate(const std::atomic<F> &slot, Args... args) {
   auto original = loadOriginal(slot);
   return original ? original(args...) : decltype(original(args...)){};
+}
+
+uint16_t sysPropOptionalBoolHook(const char *key) {
+  if (enabled() && hfpAptxVoiceEnabled.load() && key && std::strcmp(key, aptxVoiceKey) == 0) {
+    ++aptxVoicePropHits;
+    // 下位バイトが真偽値、上位バイトが値の有無を表す。
+    return 0x0101u;
+  }
+  return delegate(originalSysPropOptionalBool, key);
+}
+
+bool osiPropGetBoolHook(const char *key, bool defaultValue) {
+  if (enabled() && key) {
+    if (hfpAptxVoiceEnabled.load() && std::strcmp(key, aptxVoiceKey) == 0) {
+      ++aptxVoicePropHits;
+      return true;
+    }
+    if (leAudioCodecExtEnabled.load() && (std::strcmp(key, leCodecExtKey) == 0 ||
+        std::strcmp(key, "persist.vendor.qcom.bluetooth.lossless_aptx_adaptive_le.enabled") == 0)) {
+      ++leCodecExtPropHits;
+      return true;
+    }
+  }
+  const auto original = loadOriginal(originalOsiPropGetBool);
+  return original ? original(key, defaultValue) : defaultValue;
+}
+
+void leAudioContextOverrideHook(void *self, const uint16_t *contexts) {
+  const auto orig = loadOriginal(originalLeAudioContextOverride);
+  if (!orig) return;
+  if (!keepHighQualityInVoip.load() || !self || !contexts) return orig(self, contexts);
+  // 純正の Override は端末側の録音入力 [0] を +0x0c、再生出力 [1] を +0x0a に格納する。
+  const uint8_t inCall = *(static_cast<const uint8_t *>(self) + 0x0e);
+  const LeAudioVoipContext current{contexts[0], contexts[1]};
+  const auto next = adjustLeAudioVoipContext(current, inCall);
+  if (next == current) return orig(self, contexts);
+  const uint16_t adjusted[2] = {next.sink, next.source};
+  ++leVoipCtxHits;
+  orig(self, adjusted);
+}
+
+void leAudioEncodingMetadataHook(void *self, const void *tracks) {
+  const auto orig = loadOriginal(originalLeAudioEncodingMetadata);
+  if (!orig) return;
+  // トラックの解析は純正に任せ、更新後の通話状態とエンコード用の値だけを参照する。
+  orig(self, tracks);
+  if (!keepHighQualityInVoip.load(std::memory_order_relaxed) || !self) return;
+  auto *manager = static_cast<uint8_t *>(self);
+  // 端末から見て +0x08 は入力側（sink）、+0x0a は再生出力側（source）。+0x0c の復号側は触らない。
+  LeAudioVoipContext current{};
+  std::memcpy(&current.sink, manager + 0x08, sizeof(current.sink));
+  std::memcpy(&current.source, manager + 0x0a, sizeof(current.source));
+  current.inVoip = manager[0x0f];
+  const auto next = adjustLeAudioVoipContext(current, manager[0x0e]);
+  if (next == current) return;
+  std::memcpy(manager + 0x08, &next.sink, sizeof(next.sink));
+  std::memcpy(manager + 0x0a, &next.source, sizeof(next.source));
+  manager[0x0f] = next.inVoip;
+  ++leVoipCtxHits;
 }
 
 // 純正の照合関数は先頭・末尾・確保領域の末尾を持つベクターを読み取るだけで、所有権は移らない。
@@ -1007,7 +1081,23 @@ void updateHal(void *info) noexcept {
   }
 }
 
+struct HookBackend {
+  InstallHook install{installHook.load()};
+  RemoveHook remove{removeHook.load()};
+};
+
+HookBackend callAudioBackend() noexcept {
+#ifdef __ANDROID__
+  // Dobby が公開されていない環境では既存の Xposed のネイティブ API を使う。
+  const auto install = reinterpret_cast<InstallHook>(dlsym(RTLD_DEFAULT, "DobbyHook"));
+  const auto remove = reinterpret_cast<RemoveHook>(dlsym(RTLD_DEFAULT, "DobbyDestroy"));
+  if (install && remove) return {install, remove};
+#endif
+  return {};
+}
+
 struct Transaction {
+  HookBackend backend{};
   static constexpr size_t capacity = AptxAdaptiveTargets::hookCount + 4;
   void *installed[capacity]{};
   struct SharedSlot {
@@ -1025,7 +1115,7 @@ struct Transaction {
     if (count == std::size(installed)) return false;
     void *backup = nullptr;
     auto entry = reinterpret_cast<void *>(address);
-    rc = installHook.load()(entry, reinterpret_cast<void *>(replacement), &backup);
+    rc = backend.install(entry, reinterpret_cast<void *>(replacement), &backup);
     if (rc != 0) return false;
     installed[count++] = entry;
     if (!backup || backup == entry) {
@@ -1069,7 +1159,7 @@ struct Transaction {
     while (count) {
       auto entry = installed[--count];
       try {
-        if (removeHook.load()(entry) == 0 && shared[count].clear)
+        if (backend.remove(entry) == 0 && shared[count].clear)
           shared[count].clear(shared[count].slot);
       } catch (...) {
       }
@@ -1080,13 +1170,13 @@ struct Transaction {
 // 診断フックごとに登録を完結させ、失敗時はその入口だけを元に戻す。
 template<class F>
 void installDiagnostic(const char *name, Address address, F hook, std::atomic<F> &original,
-                       const Transaction &required) noexcept {
+                       const Transaction &required, HookBackend backend = {}) noexcept {
   if (!address || original.load()) return;
   for (size_t i = 0; i < required.count; ++i)
     if (required.installed[i] == reinterpret_cast<void *>(address)) return;
   for (auto core : {targets.supported, targets.create, targets.update, targets.sinkSupported, targets.getDecoder})
     if (address == core) return;
-  Transaction tx{};
+  Transaction tx{backend};
   try {
     if (tx.add(name, address, hook, original)) return;
   } catch (...) {
@@ -1294,6 +1384,22 @@ bool patchInlineGates(const Image &im, const Targets &t, Protect protect = mprot
 
 void installTargets() noexcept {
   Transaction tx{};
+  // 通話コンテキストの登録と解除は A2DP 本体の成否から独立させる。
+  if (targets.leAudioContextOverride || targets.leAudioEncodingMetadata) {
+    const auto backend = callAudioBackend();
+    installDiagnostic("leAudioContextOverride", targets.leAudioContextOverride,
+                      leAudioContextOverrideHook, originalLeAudioContextOverride, tx, backend);
+    installDiagnostic("leAudioEncodingMetadata", targets.leAudioEncodingMetadata,
+                      leAudioEncodingMetadataHook, originalLeAudioEncodingMetadata, tx, backend);
+    leVoipCtxReady = originalLeAudioContextOverride.load() || originalLeAudioEncodingMetadata.load();
+  }
+  if (!targets.supported && (!targets.inlineGates() || targets.conflictMask)) {
+    state = "signature_not_found";
+    coreFailStep = "resolve";
+    coreFailRc = -1;
+    recordEvent("HOOK", "core=resolve mask=%x conflicts=%x", targets.foundMask, targets.conflictMask);
+    return;
+  }
   try {
     if (tx.add("supported", targets.supported, supported, originalSupport) &&
         tx.add("create", targets.create, createCodec, originalCreate) &&
@@ -1318,6 +1424,10 @@ void installTargets() noexcept {
                           leAudioPreferredMatchHook, originalLeAudioPreferredMatch, tx);
         leAudioPrefMatchReady = originalLeAudioPreferredMatch.load() != nullptr;
       }
+      installDiagnostic("sysPropOptionalBool", targets.sysPropOptionalBool,
+                        sysPropOptionalBoolHook, originalSysPropOptionalBool, tx);
+      installDiagnostic("osiPropGetBool", targets.osiPropGetBool,
+                        osiPropGetBoolHook, originalOsiPropGetBool, tx);
       attemptPlaybackHooks();
       return;
     }
@@ -1344,13 +1454,6 @@ void attempt() noexcept {
   image = candidate;
   targets = resolve(image);
   examined = true;
-  if (!targets.supported && (!targets.inlineGates() || targets.conflictMask)) {
-    state = "signature_not_found";
-    coreFailStep = "resolve";
-    coreFailRc = -1;
-    recordEvent("HOOK", "core=resolve mask=%x conflicts=%x", targets.foundMask, targets.conflictMask);
-    return;
-  }
   installTargets();
 }
 
@@ -1426,6 +1529,19 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureLeAudi
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureCallAudio(
+    JNIEnv *, jclass, jboolean enabled) {
+  keepHighQualityInVoip = enabled != JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureBluetoothExtensions(
+    JNIEnv *, jclass, jboolean enableHfpAptxVoice, jboolean enableLeAudioCodecExt) {
+  hfpAptxVoiceEnabled = enableHfpAptxVoice != JNI_FALSE;
+  leAudioCodecExtEnabled = enableLeAudioCodecExt != JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxAdaptive(
     JNIEnv *, jclass, jboolean enable) {
   unlockAptxAdaptive = enable;
@@ -1498,6 +1614,9 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       ";sink_aac_hits=%llu;sink_decoder=%d;sink_aac_decoder_hits=%llu"
       ";sink_aac_ctor=%d;sink_aac_ctor_hits=%llu"
       ";aptx_ad_lossless_hits=%llu;aptx_ad_rate=%d;aptx_ad_qhs=%d"
+      ";aptx_voice_prop_ready=%d;aptx_voice_prop_hits=%" PRIu64 ";rva_sys_prop_opt=0x%llx"
+      ";osi_prop_bool_ready=%d;le_codec_ext_prop_hits=%" PRIu64 ";rva_osi_prop_bool=0x%llx"
+      ";le_voip_ctx_ready=%d;le_voip_ctx_hits=%llu;rva_le_voip_ctx=0x%llx;rva_le_voip_enc=0x%llx"
       ";le_pref_match_ready=%d;le_pref_match_hits=%" PRIu64 ";rva_le_pref_match=0x%" PRIxPTR
       ";le_ase_stride=0x%zx;le_req_stride=0x%zx;"
       "rva_avdt_prs=0x%llx;rva_avdt_bld=0x%llx;rva_avdt_rej=0x%llx;rva_avdt_rsp=0x%llx;"
@@ -1568,6 +1687,10 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       static_cast<unsigned long long>(sinkAacDecoderHits.load()), active && hasAacSinkCtor(),
       static_cast<unsigned long long>(sinkAacCtorHits.load()),
       static_cast<unsigned long long>(aptxAdLosslessHits.load()), aptxAdRate.load(), diag.qhsActive,
+      originalSysPropOptionalBool.load() != nullptr, aptxVoicePropHits.load(), rva(scan.sysPropOptionalBool),
+      originalOsiPropGetBool.load() != nullptr, leCodecExtPropHits.load(), rva(scan.osiPropGetBool),
+      leVoipCtxReady.load(), static_cast<unsigned long long>(leVoipCtxHits.load()), rva(scan.leAudioContextOverride),
+      rva(scan.leAudioEncodingMetadata),
       leAudioPrefMatchReady.load(), leAudioPrefMatchHits.load(), static_cast<uintptr_t>(rva(scan.leAudioPreferredMatch)),
       scan.leAudioAseStride, scan.leAudioReqStride,
       rva(scan.avdtMsgPrsCfg ? scan.avdtMsgPrsCfg : ad.avdtMsgPrsCfg),

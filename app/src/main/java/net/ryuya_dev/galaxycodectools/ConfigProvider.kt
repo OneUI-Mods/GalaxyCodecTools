@@ -11,9 +11,16 @@ import android.os.Process
 import android.os.SystemClock
 import java.util.concurrent.atomic.AtomicLong
 
-// 設定の保存と Bluetooth プロセスへの受け渡しに同じキーを使う。
+// 設定の保存と Bluetooth・システムサーバーへの受け渡しに同じキーを使う。
 internal const val SINK_OPUS_KEY = "unlockSinkOpus"
 internal const val SINK_AAC_KEY = "unlockSinkAac"
+internal const val HFP_LC3_SWB_KEY = "hfpLc3Swb"
+internal const val HFP_APTX_VOICE_KEY = "hfpAptxVoice"
+internal const val KEEP_HIGH_QUALITY_IN_VOIP_KEY = "keepHighQualityInVoip"
+internal const val DISABLE_BLUETOOTH_MIC_KEY = "disableBluetoothMic"
+internal const val AURACAST_HIGH_QUALITY_KEY = "leAudioAuracastHighQuality"
+internal const val LE_AUDIO_CODEC_EXTENSION_KEY = "leAudioCodecExtension"
+internal const val HFP_STATE_KEY = "hfpState"
 
 class ConfigProvider : ContentProvider() {
     private val store by lazy { ConfigStore(requireNotNull(context)) }
@@ -33,7 +40,7 @@ class ConfigProvider : ContentProvider() {
                 throw SecurityException("UID $uid")
             }
             val state = extras?.getString("state") ?: return null
-            store.reportSystem(DiagnosticText.clean(state).take(96))
+            store.reportSystem(DiagnosticText.clean(state).take(SYSTEM_AUDIO_STATE_LIMIT))
             return Bundle.EMPTY
         }
         if (method == "report_settings") {
