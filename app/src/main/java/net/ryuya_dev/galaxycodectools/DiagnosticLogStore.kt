@@ -131,7 +131,7 @@ internal class DiagnosticLogStore(
     }
 
     fun append(level: String, source: String, event: String, detail: String): Boolean = synchronized(state) {
-        require(level in setOf("I", "W", "E") && source in setOf("APP", "BT", "SETTINGS"))
+        require(level in ALLOWED_LEVELS && source in ALLOWED_SOURCES)
         val next = Event(level, source, DiagnosticText.line(event), DiagnosticText.line(detail))
         val now = clockMs()
         if (next == state.last && now - state.lastWrittenAt in 0 until dedupWindowMs) {
@@ -168,6 +168,8 @@ internal class DiagnosticLogStore(
     fun size() = readLines().size
 
     private companion object {
+        val ALLOWED_LEVELS = setOf("I", "W", "E")
+        val ALLOWED_SOURCES = setOf("APP", "BT", "SETTINGS", "SYSTEM")
         val states = mutableMapOf<String, State>()
     }
 }

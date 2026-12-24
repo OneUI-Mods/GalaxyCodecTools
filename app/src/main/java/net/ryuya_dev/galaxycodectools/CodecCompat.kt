@@ -6,6 +6,7 @@ import android.bluetooth.BluetoothCodecConfig
 import android.bluetooth.BluetoothCodecType
 import android.os.Build
 import androidx.annotation.RequiresApi
+import dev.ryuya.xposedkit.HotReloadGate
 import java.lang.reflect.Method
 
 @Suppress("DEPRECATION")
@@ -62,7 +63,7 @@ internal object CodecApi35 {
     fun installAdaptiveFactories(
         module: HookEntry, resolver: A2dpSymbols, prefix: String, ids: MutableSet<String>,
         onError: (String, Throwable) -> Unit, aptxLlEnabled: () -> Boolean = { false },
-        hookedMethods: MutableSet<Method>? = null, enabled: () -> Boolean,
+        hookedMethods: MutableSet<Method>? = null, reloadGate: HotReloadGate? = null, enabled: () -> Boolean,
     ): Boolean {
         var installed = false
         fun register(method: Method?, adaptiveKey: Any, llKey: Any) {
@@ -70,14 +71,17 @@ internal object CodecApi35 {
             val id = "$prefix.BluetoothCodecType.${method.name}"
             runCatching {
                 module.hook(method).setId(id).intercept { chain ->
-                    val original = chain.proceed()
-                    val key = chain.args[0]
-                    when {
-                        original != null -> original
-                        key == llKey && aptxLlEnabled() -> aptxLlCodecType()
-                        key == adaptiveKey && enabled() -> adaptiveCodecType()
-                        else -> null
+                    fun active(): Any? {
+                        val original = chain.proceed()
+                        val key = chain.args[0]
+                        return when {
+                            original != null -> original
+                            key == llKey && aptxLlEnabled() -> aptxLlCodecType()
+                            key == adaptiveKey && enabled() -> adaptiveCodecType()
+                            else -> null
+                        }
                     }
+                    if (reloadGate == null) active() else reloadGate.invoke(chain) { active() }
                 }
                 hookedMethods?.add(method)
                 ids.add(id)

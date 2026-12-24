@@ -5,6 +5,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Message
 import android.os.SystemClock
+import dev.ryuya.xposedkit.HotReloadGate
 import io.github.libxposed.api.XposedInterface.Chain
 import java.lang.ref.WeakReference
 import java.lang.reflect.Executable
@@ -348,7 +349,8 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
         val routingEnabled get() = voipEnabled || micDisabled
     }
 
-    @Volatile private var retired = false
+    private val reloadGate = HotReloadGate { hookWarning("system.retire", it) }
+    private val retired get() = reloadGate.isRetired
     @Volatile private var settings = Settings()
     @Volatile private var lastBroker = WeakReference<Any>(null)
     private var micPolicy: ((Any, Boolean, Boolean) -> BuiltinMicScope)? = null
@@ -365,6 +367,14 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
     private val sync = SystemAudioSync(::reportState) { master, fast, keep, disableMic ->
         settings = Settings(master, fast, keep, disableMic)
         refreshMicPreference()
+    }
+
+    init {
+        reloadGate.addRetireAction {
+            runCatching { micPreference?.update { BuiltinMicScope.NONE } }
+            lastBroker.clear()
+            runCatching { sync.retire() }
+        }
     }
 
     private fun reportState(): String {
@@ -393,6 +403,7 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
     fun currentBroker(): Any? = lastBroker.get()
 
     fun install(previous: Bundle? = null, previousBroker: Any? = null) {
+        reloadGate.track()
         // 再取得までの間も無効化された設定を尊重する。
         settings = Settings(
             previous?.getBoolean("masterEnabled", true) ?: true,
@@ -429,12 +440,7 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
 
     fun reportBlocked() = sync.start(blocked = true)
 
-    fun retire() {
-        retired = true
-        runCatching { micPreference?.update { BuiltinMicScope.NONE } }
-        lastBroker.clear()
-        runCatching { sync.retire() }
-    }
+    fun tryRetire(save: () -> Unit): Boolean = reloadGate.tryRetire(save)
 
     private fun installCallAudio(symbols: SystemAudioSymbols) {
         val routes = CallAudioRoutes(loader)
@@ -549,7 +555,9 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
     }
 
     private fun register(id: String, method: Method, intercept: (Chain) -> Any?): Boolean = runCatching {
-        module.hook(method).setId(id).intercept { chain -> intercept(chain) }
+        module.hook(method).setId(id).intercept { chain ->
+            reloadGate.invoke(chain) { intercept(chain) }
+        }
         ids.add(id)
     }.onFailure { hookWarning(id, it) }.isSuccess
 

@@ -21,6 +21,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import dev.ryuya.xposedkit.HotReloadGate
 import io.github.libxposed.api.XposedInterface.Chain
 import java.lang.ref.WeakReference
 import java.lang.reflect.Executable
@@ -287,7 +288,8 @@ internal class A2dpHooks(
     @Volatile private var bindings = emptyMap<A2dpTarget, A2dpBinding>()
     private val disabled = CodecSettings(masterEnabled = false)
     @Volatile private var settings = disabled
-    @Volatile private var retired = false
+    private val reloadGate = HotReloadGate { context.hookError("a2dp.retire", it) }
+    private val retired get() = reloadGate.isRetired
     @Volatile private var serviceRef = WeakReference<Any>(null)
     private val latencyOverrideLogged = AtomicBoolean()
     private val fastReconfigLogged = AtomicBoolean()
@@ -346,9 +348,6 @@ internal class A2dpHooks(
     fun leAudioReloadState() = leAudio.reloadState()
     private val headset = HeadsetHooks(context, loader, handler, previous?.getBundle("headset")) { publish() }
     fun reloadState() = snapshot().bundle().apply { putBundle("headset", headset.reloadState()) }
-    private var receiverRegistered = false
-    private var observerRegistered = false
-    private var leAudioProbeObserverRegistered = false
     private var requestedSinkCodecs: SinkCodecs? = null
     private var restartAt = 0L
     private val restartSink = Runnable { syncSink() }
@@ -397,6 +396,24 @@ internal class A2dpHooks(
         }
     }
 
+    init {
+        // 後から登録する受信処理と監視を解除してから、共有状態を片付ける。
+        reloadGate.addRetireAction {
+            synchronized(this) {
+                leAudio.retire()
+                headset.retire()
+                serviceRef.clear()
+                lastPreferenceBlock.set(null)
+                lastNormalization.set(null)
+                cancelActivation()
+                cancelRetry()
+                cache.retire()
+                autoDeoptimizer.retire()
+                handler.removeCallbacksAndMessages(null)
+            }
+        }
+    }
+
     @Synchronized private fun disconnected(device: BluetoothDevice?) {
         if (retired) return
         synchronized(retry) {
@@ -417,35 +434,7 @@ internal class A2dpHooks(
         bridge.resetAdaptiveNegotiation(reason)
     }
 
-    @Synchronized fun retire() {
-        retired = true
-        leAudio.retire()
-        headset.retire()
-        serviceRef.clear()
-        lastPreferenceBlock.set(null)
-        lastNormalization.set(null)
-        cancelActivation()
-        cancelRetry()
-        cache.retire()
-        autoDeoptimizer.retire()
-        handler.removeCallbacksAndMessages(null)
-        if (receiverRegistered) {
-            receiverRegistered = false
-            runCatching { context.unregisterReceiver(receiver) }.onFailure {
-                if (it !is IllegalArgumentException) context.hookError("unregisterReceiver", it)
-            }
-        }
-        if (observerRegistered) {
-            observerRegistered = false
-            runCatching { context.contentResolver.unregisterContentObserver(observer) }
-                .onFailure { context.hookError("unregister", it) }
-        }
-        if (leAudioProbeObserverRegistered) {
-            leAudioProbeObserverRegistered = false
-            runCatching { context.contentResolver.unregisterContentObserver(leAudioProbeObserver) }
-                .onFailure { context.hookError("leaudio.probe.unregister", it) }
-        }
-    }
+    fun tryRetire(save: () -> Unit): Boolean = reloadGate.tryRetire(save)
 
     // 実行元は BLUETOOTH_CONNECT を持つ Bluetooth プロセス。
     @SuppressLint("MissingPermission")
@@ -684,7 +673,9 @@ internal class A2dpHooks(
 
     private fun registerAround(id: String, method: Method, intercept: (Chain) -> Any?): Boolean =
         runCatching {
-            module.hook(method).setId(id).intercept { chain -> intercept(chain) }
+            module.hook(method).setId(id).intercept { chain ->
+                reloadGate.invoke(chain) { intercept(chain) }
+            }
             hookedMethods.add(method)
             ids.add(id)
         }.onFailure {
@@ -714,7 +705,8 @@ internal class A2dpHooks(
     private fun installPreferenceChecks(resolver: A2dpSymbols) {
         if (Build.VERSION.SDK_INT >= 35) {
             val installed = CodecApi35.installAdaptiveFactories(module, resolver, "codec", ids,
-                { id, error -> context.hookError(id, error) }, hookedMethods = hookedMethods, aptxLlEnabled = {
+                { id, error -> context.hookError(id, error) }, hookedMethods = hookedMethods, reloadGate = reloadGate,
+                aptxLlEnabled = {
                     val s = settings
                     !retired && s.masterEnabled && s.unlockAptxLl
                 }) {
@@ -759,6 +751,7 @@ internal class A2dpHooks(
         initial: CodecSettings?, onReady: () -> Unit, previousLeAudio: Array<*>? = null, onFinished: () -> Unit = {},
     ) {
         if (retired) return onFinished()
+        reloadGate.track()
         runCatching { refresh(initial) }.onFailure { context.hookError("refresh", it) }
         val direct = A2dpTarget.entries.mapNotNull { target ->
             resolver.lookup(target)?.let { target to it }
@@ -857,12 +850,19 @@ internal class A2dpHooks(
         runCatching { headset.install(::registerAround, ::deoptimizeCallers) }
             .onFailure { context.hookError("hfp.install", it) }
         reportRegistration("standard", direct.keys)
-        runCatching { context.contentResolver.registerContentObserver(ConfigProvider.REFRESH, false, observer) }
-            .onSuccess { observerRegistered = true }
-            .onFailure { context.hookError("observer", it) }
+        runCatching {
+            context.contentResolver.registerContentObserver(ConfigProvider.REFRESH, false, observer)
+            reloadGate.addRetireAction {
+                runCatching { context.contentResolver.unregisterContentObserver(observer) }
+                    .onFailure { context.hookError("unregister", it) }
+            }
+        }.onFailure { context.hookError("observer", it) }
         runCatching {
             context.contentResolver.registerContentObserver(ConfigProvider.LE_AUDIO_PROBE, false, leAudioProbeObserver)
-            leAudioProbeObserverRegistered = true
+            reloadGate.addRetireAction {
+                runCatching { context.contentResolver.unregisterContentObserver(leAudioProbeObserver) }
+                    .onFailure { context.hookError("leaudio.probe.unregister", it) }
+            }
         }.onFailure { context.hookError("leaudio.probe.observer", it) }
         runCatching {
             val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
@@ -870,7 +870,11 @@ internal class A2dpHooks(
             filter.addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
             filter.addAction(LeAudioHooks.ACTIVE_CHANGED)
             context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
-            receiverRegistered = true
+            reloadGate.addRetireAction {
+                runCatching { context.unregisterReceiver(receiver) }.onFailure {
+                    if (it !is IllegalArgumentException) context.hookError("unregisterReceiver", it)
+                }
+            }
         }.onFailure { context.hookError("registerReceiver", it) }
         syncSink()
         if (hookReady) onReady()

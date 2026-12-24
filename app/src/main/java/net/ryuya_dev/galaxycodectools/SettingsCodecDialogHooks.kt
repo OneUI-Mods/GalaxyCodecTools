@@ -12,6 +12,7 @@ import android.view.ViewGroup
 import android.widget.BaseAdapter
 import android.widget.ListAdapter
 import android.widget.ListView
+import dev.ryuya.xposedkit.HotReloadGate
 import io.github.libxposed.api.XposedInterface.Chain
 import java.lang.reflect.Executable
 import java.lang.reflect.Method
@@ -30,7 +31,8 @@ internal class SettingsCodecDialogHooks(
     private val hookedMethods = CopyOnWriteArraySet<Method>()
     private val attemptedDeopt = mutableSetOf<Executable>()
     private val autoDeoptimizer = InlineDeoptimizer(context, loader, DexFeatureCache.SETTINGS_DEOPT)
-    @Volatile private var retired = false
+    private val reloadGate = HotReloadGate { context.hookError("settings.retire", it) }
+    private val retired get() = reloadGate.isRetired
     @Volatile private var adaptiveTypeEnabled = false
     @Volatile private var aptxLlTypeEnabled = false
     private val cache = DexFeatureCache(context, DexFeatureCache.SETTINGS) {
@@ -38,6 +40,15 @@ internal class SettingsCodecDialogHooks(
     }
     private lateinit var symbols: SettingsSymbols
     private val skipped = mutableMapOf<String, String>()
+
+    init {
+        reloadGate.addRetireAction {
+            synchronized(this) {
+                cache.retire()
+                autoDeoptimizer.retire()
+            }
+        }
+    }
 
     private fun skip(stage: String, reason: String) {
         if (synchronized(skipped) { skipped.put(stage, reason) != reason }) {
@@ -49,11 +60,7 @@ internal class SettingsCodecDialogHooks(
         synchronized(skipped) { skipped.remove(stage) }
     }
 
-    @Synchronized fun retire() {
-        retired = true
-        cache.retire()
-        autoDeoptimizer.retire()
-    }
+    fun tryRetire(save: () -> Unit): Boolean = reloadGate.tryRetire(save)
 
     fun install(
         onReady: () -> Unit, onFinished: (matched: Boolean) -> Unit = {}, onCleanup: () -> Unit = {},
@@ -69,6 +76,7 @@ internal class SettingsCodecDialogHooks(
 
     @Synchronized private fun attach(resolved: SettingsSymbols, onReady: () -> Unit) {
         if (retired) return
+        reloadGate.track()
         symbols = resolved
         context.diagnostic("settings_controller", resolved.controller.name)
         // 両方の選択防止処理が登録できてから一覧の拡張を開始する。
@@ -92,12 +100,13 @@ internal class SettingsCodecDialogHooks(
         if (Build.VERSION.SDK_INT >= 35) {
             val resolver = A2dpSymbols(loader)
             val installed = CodecApi35.installAdaptiveFactories(module, resolver, "codec.Settings", ids,
-                { id, error -> context.hookError(id, error) }, hookedMethods = hookedMethods,
+                { id, error -> context.hookError(id, error) }, hookedMethods = hookedMethods, reloadGate = reloadGate,
                 aptxLlEnabled = { !retired && aptxLlTypeEnabled }) { !retired && adaptiveTypeEnabled }
             if (installed) resolver.codecTypeCallers().forEach { caller ->
                 deoptimize("deopt.Settings.Builder.setCodecType", caller)
             }
         }
+        if (retired) return
         autoDeoptimizer.schedule(hookedMethods) { callers ->
             callers.forEach { deoptimize("deopt.auto", it) }
         }
@@ -114,9 +123,11 @@ internal class SettingsCodecDialogHooks(
     private fun after(method: Method, id: String, action: (Chain, Any?) -> Unit) {
         check(!Modifier.isStatic(method.modifiers))
         module.hook(method).setId(id).intercept { chain ->
-            val original = chain.proceed()
-            if (!retired) runCatching { action(chain, original) }.onFailure { context.hookError(id, it) }
-            original
+            reloadGate.invoke(chain) {
+                val original = chain.proceed()
+                if (!retired) runCatching { action(chain, original) }.onFailure { context.hookError(id, it) }
+                original
+            }
         }
         hookedMethods.add(method)
         ids.add(id)

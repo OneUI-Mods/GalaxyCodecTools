@@ -4,6 +4,7 @@ import java.time.LocalDateTime
 import java.util.concurrent.Executors
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -11,6 +12,21 @@ import org.junit.rules.TemporaryFolder
 
 class DiagnosticLogStoreTest {
     @get:Rule val folder = TemporaryFolder()
+
+    @Test fun appendsAndReadsAllProviderSources() {
+        val logs = DiagnosticLogStore(folder.newFile("events.log"))
+        for (source in listOf("APP", "BT", "SETTINGS", "SYSTEM")) {
+            assertTrue(logs.append("I", source, "start", ""))
+            assertTrue(" | $source | " in logs.readLines().last())
+        }
+    }
+
+    @Test fun rejectsInvalidSourceAndLevelWithoutWriting() {
+        val logs = DiagnosticLogStore(folder.newFile("events.log"))
+        assertThrows(IllegalArgumentException::class.java) { logs.append("I", "UNKNOWN", "start", "") }
+        assertThrows(IllegalArgumentException::class.java) { logs.append("D", "SYSTEM", "start", "") }
+        assertTrue(logs.readLines().isEmpty())
+    }
 
     @Test fun formatAndRedactBeforeTruncation() {
         val time = LocalDateTime.of(2026, 12, 14, 2, 3, 4, 5_000_000)

@@ -10,6 +10,7 @@ import android.os.Looper
 import android.os.Process
 import android.util.Log
 import dalvik.system.PathClassLoader
+import dev.ryuya.xposedkit.ProcessGuards
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
 import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
@@ -238,7 +239,13 @@ class HookEntry : XposedModule() {
     override fun onPackageReady(param: PackageReadyParam) {
         runCatching {
             val target = param.packageName
-            if (!param.isFirstPackage || processName != target || (target != HOST && target != SETTINGS)) return
+            if (target != HOST && target != SETTINGS) return
+            if (!ProcessGuards.isEligibleAppProcess(
+                    packageName = target,
+                    processName = processName,
+                    isFirstPackage = param.isFirstPackage,
+                    requireMainProcess = true,
+                )) return
             val props = SnapdragonGuard.properties()
             if (!SnapdragonGuard.supported(props)) {
                 // 対象外の端末では attach にも介入せず、起動処理が終わってから報告する。
@@ -350,17 +357,24 @@ class HookEntry : XposedModule() {
     override fun onHotReloading(param: HotReloadingParam): Boolean = runCatching {
         systemLoader?.let { loader ->
             val host = systemHooks
-            param.setSavedInstanceState(arrayOf(loader, host?.reloadState(), host?.currentBroker()))
-            host?.retire()
+            if (host == null) {
+                param.setSavedInstanceState(arrayOf(loader, null, null))
+                systemLoader = null
+                return true
+            }
+            if (!host.tryRetire {
+                    param.setSavedInstanceState(arrayOf(loader, host.reloadState(), host.currentBroker()))
+                }) return false
             systemHooks = null
             systemLoader = null
             return true
         }
         settingsHooks?.let { host ->
+            if (!host.tryRetire {
+                    // 一覧を表示したまま更新しても、次の状態更新まで選択制限を引き継ぐ。
+                    param.setSavedInstanceState(arrayOf(host.context, host.loader, host.epoch, host.flags))
+                }) return false
             host.context.diagnostic("hot_reload", "start")
-            // 一覧を表示したまま更新しても、次の状態更新まで選択制限を引き継ぐ。
-            param.setSavedInstanceState(arrayOf(host.context, host.loader, host.epoch, host.flags))
-            host.retire()
             settingsHooks = null
             main.removeCallbacksAndMessages(null)
             return true
@@ -372,10 +386,11 @@ class HookEntry : XposedModule() {
             host.context.diagnostic("hot_reload", "native_changed", "W")
             return false
         }
+        if (!host.tryRetire {
+                param.setSavedInstanceState(arrayOf(host.context, host.loader, host.bridge.loader,
+                    host.digest, host.epoch, host.reloadState(), host.leAudioReloadState()))
+            }) return false
         host.context.diagnostic("hot_reload", "start")
-        param.setSavedInstanceState(arrayOf(host.context, host.loader, host.bridge.loader,
-            host.digest, host.epoch, host.reloadState(), host.leAudioReloadState()))
-        host.retire()
         current = null
         main.removeCallbacksAndMessages(null)
         true
