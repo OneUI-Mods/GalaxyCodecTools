@@ -34,8 +34,8 @@ android {
         applicationId = "net.ryuya_dev.galaxycodectools"
         minSdk = 34
         targetSdk = 37
-        versionCode = 54
-        versionName = "0.3.30"
+        versionCode = 55
+        versionName = "0.3.31"
         buildConfigField("String", "COMPANION_MODULE_ID", "\"${companionProperties.getProperty("id")}\"")
         buildConfigField("String", "COMPANION_VERSION_NAME", "\"${companionProperties.getProperty("version")}\"")
         buildConfigField("int", "COMPANION_VERSION_CODE", companionProperties.getProperty("versionCode").toInt().toString())
@@ -109,27 +109,23 @@ val companionTools = androidComponents.sdkComponents.ndkDirectory.map { ndk ->
         .firstOrNull { it.resolve("aarch64-linux-android34-clang++").canExecute() && it.resolve("llvm-strip").canExecute() }
         ?: error("NDK に arm64 用のコンパイラと llvm-strip が見つかりません")
 }
-fun registerPatcher(taskSuffix: String, binaryName: String): TaskProvider<Exec> {
-    val unstripped = layout.buildDirectory.file("intermediates/companion/$binaryName")
-    val compile = tasks.register<Exec>("compile$taskSuffix") {
-        val source = companionDir.resolve("patcher/$binaryName.cpp")
-        val compiler = companionTools.get().resolve("aarch64-linux-android34-clang++")
-        inputs.files(source, compiler)
-        outputs.file(unstripped)
-        commandLine(compiler, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-static-libstdc++",
-            "-Wl,-z,max-page-size=16384", source, "-o", unstripped.get().asFile)
-    }
-    return tasks.register<Exec>("strip$taskSuffix") {
-        val strip = companionTools.get().resolve("llvm-strip")
-        val binary = layout.buildDirectory.file("intermediates/companion/stripped/$binaryName")
-        inputs.files(compile, strip)
-        outputs.file(binary)
-        commandLine(strip, "-o", binary.get().asFile, unstripped.get().asFile)
-    }
+val companionBinary = layout.buildDirectory.file("intermediates/companion/codec_patcher")
+val compileCompanionPatcher = tasks.register<Exec>("compileCompanionPatcher") {
+    val sources = listOf("codec_patcher", "patch_bt_audio_hal", "patch_bt_nvm", "patch_audio_policy")
+        .map { companionDir.resolve("patcher/$it.cpp") }
+    val compiler = companionTools.get().resolve("aarch64-linux-android34-clang++")
+    inputs.files(sources, compiler)
+    outputs.file(companionBinary)
+    commandLine(compiler, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-static-libstdc++",
+        "-Wl,-z,max-page-size=16384", *sources.toTypedArray(), "-o", companionBinary.get().asFile)
 }
-val stripCompanionPatcher = registerPatcher("CompanionPatcher", "patch_bt_audio_hal")
-val stripNvmPatcher = registerPatcher("NvmPatcher", "patch_bt_nvm")
-val stripAudioPolicyPatcher = registerPatcher("AudioPolicyPatcher", "patch_audio_policy")
+val stripCompanionPatcher = tasks.register<Exec>("stripCompanionPatcher") {
+    val strip = companionTools.get().resolve("llvm-strip")
+    val binary = layout.buildDirectory.file("intermediates/companion/stripped/codec_patcher")
+    inputs.files(compileCompanionPatcher, strip)
+    outputs.file(binary)
+    commandLine(strip, "-o", binary.get().asFile, companionBinary.get().asFile)
+}
 val packageCompanionAsset = tasks.register<Zip>("packageCompanionAsset") {
     archiveFileName.set("aptx_adaptive_companion.zip")
     destinationDirectory.set(companionAssets.map { it.dir("companion") })
@@ -141,7 +137,7 @@ val packageCompanionAsset = tasks.register<Zip>("packageCompanionAsset") {
         include("customize.sh", "post-fs-data.sh", "service.sh", "uninstall.sh", "qhs.sh", "apm.sh")
         filePermissions { unix("0755") }
     }
-    from(files(stripCompanionPatcher, stripNvmPatcher, stripAudioPolicyPatcher)) {
+    from(stripCompanionPatcher) {
         into("bin")
         filePermissions { unix("0755") }
     }
@@ -156,7 +152,7 @@ tasks.configureEach {
 
 dependencies {
     implementation("com.google.android.material:material:1.14.0")
-    implementation("dev.ryuya.xposedkit:xposed-runtime-kit:0.2.1")
+    implementation("dev.ryuya.xposedkit:xposed-runtime-kit:0.2.2")
     implementation("org.luckypray:dexkit:2.3.1")
     compileOnly("io.github.libxposed:api:102.0.0")
     testImplementation("junit:junit:4.13.2")

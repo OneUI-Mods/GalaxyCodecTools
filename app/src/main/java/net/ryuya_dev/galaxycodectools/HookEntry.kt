@@ -57,6 +57,9 @@ internal fun Context.exchange(method: String, extras: Bundle? = null): Bundle? =
     }
 }.getOrNull()
 
+// 空の応答を既定値で補ってマスターを有効にしない。
+internal fun Context.readConfiguration() = exchange("read")?.takeIf { it.containsKey("masterEnabled") }
+
 internal fun Context.reportSettings(state: String) {
     exchange("report_settings", Bundle().apply { putString("state", state) })
 }
@@ -189,6 +192,18 @@ class HookEntry : XposedModule() {
     @Volatile private var systemHooks: SystemAudioHooks? = null
     @Volatile private var systemLoader: ClassLoader? = null
     private val main by lazy { Handler(Looper.getMainLooper()) }
+    private var waiting: PendingStart? = null
+    private var retired = false
+
+    private inner class PendingStart(
+        val app: Application, val loader: ClassLoader, val onReady: () -> Unit,
+    ) : Runnable {
+        val backoff = SyncBackoff(1_000L, 60_000L)
+
+        override fun run() {
+            runCatching { resumeStart(this) }.onFailure { app.hookError("startup", it) }
+        }
+    }
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
@@ -275,10 +290,21 @@ class HookEntry : XposedModule() {
         }
     }
 
-    private fun start(context: Context, loader: ClassLoader) {
+    @Synchronized private fun start(app: Application, loader: ClassLoader, onReady: () -> Unit = {}) {
+        if (retired || current != null || settingsHooks != null) return
+        val previous = waiting
+        if (previous != null && (previous.app !== app || previous.loader !== loader)) return
+        val pending = previous ?: PendingStart(app, loader, onReady).also { waiting = it }
+        resumeStart(pending)
+    }
+
+    @Synchronized private fun resumeStart(pending: PendingStart) {
+        if (retired || waiting !== pending || current != null || settingsHooks != null) return
+        main.removeCallbacks(pending)
+        val context = pending.app
+        val loader = pending.loader
         val props = SnapdragonGuard.properties()
         val supported = SnapdragonGuard.supported(props)
-        recordStart(context, supported, props)
         fun stop(reason: String, detail: String = "") {
             context.diagnostic(reason, detail, if (reason == "startup_error") "E" else "W")
             // 設定アプリから Bluetooth 側の診断情報を上書きしない。
@@ -286,15 +312,24 @@ class HookEntry : XposedModule() {
             context.exchange("report", Snapshot(nativeStatus = "state=$reason",
                 snapdragonSupported = supported, properties = props.summary()).bundle())
         }
-        if (!supported) return stop("unsupported_soc")
+        val data = if (supported) context.readConfiguration() else null
+        if (supported && data == null) {
+            // 未取得の間は起動失敗として数えず、同じプロセスに一つだけ予約を残す。
+            val delay = pending.backoff.delayMs()
+            main.postDelayed(pending, delay)
+            if (delay == 1_000L) stop("config_unavailable")
+            return
+        }
+        waiting = null
+        recordStart(context, supported, props)
+        if (data == null) return stop("unsupported_soc")
         DexFeatureCache.configureModule(moduleApplicationInfo)
-        val data = context.exchange("read") ?: return stop("config_unavailable")
         val storage = context.createDeviceProtectedStorageContext()
         val epoch = data.getLong(RESET_EPOCH)
         if (!CrashGuard.beginAttempt(storage, resetEpoch = epoch)) return stop("crash_guard")
         runCatching {
             if (context.packageName == SETTINGS) {
-                connectSettings(context, loader, epoch)
+                connectSettings(context, loader, epoch, DialogCodecTypes.read(data::getBoolean), onReady = pending.onReady)
                 return
             }
             val info = moduleApplicationInfo
@@ -303,7 +338,7 @@ class HookEntry : XposedModule() {
                 else "${info.sourceDir}!/lib/arm64-v8a"
             val bridge = NativeBridge(PathClassLoader(info.sourceDir, libraries, ClassLoader.getSystemClassLoader()))
             bridge.load()
-            connect(context, loader, bridge, digest, epoch, null, settingsFrom(data))
+            connect(context, loader, bridge, digest, epoch, null, settingsFrom(data), pending.onReady)
         }.onFailure {
             hookWarning("startup", it)
             stop("startup_error", it.diagnosticSummary())
@@ -311,11 +346,11 @@ class HookEntry : XposedModule() {
     }
 
     private fun connectSettings(
-        context: Context, loader: ClassLoader, epoch: Long,
+        context: Context, loader: ClassLoader, epoch: Long, initial: DialogCodecTypes,
         flags: WeakHashMap<Any, BooleanArray> = WeakHashMap(), onReady: () -> Unit = {},
         onCleanup: (Set<String>) -> Unit = {},
     ): SettingsCodecDialogHooks {
-        val hooks = SettingsCodecDialogHooks(this, context, loader, epoch, flags)
+        val hooks = SettingsCodecDialogHooks(this, context, loader, epoch, flags, initial)
         settingsHooks = hooks
         hooks.install(
             onCleanup = { onCleanup(hooks.ids) },
@@ -354,7 +389,14 @@ class HookEntry : XposedModule() {
         return hooks
     }
 
-    override fun onHotReloading(param: HotReloadingParam): Boolean = runCatching {
+    @Synchronized override fun onHotReloading(param: HotReloadingParam): Boolean = runCatching {
+        waiting?.let { pending ->
+            param.setSavedInstanceState(arrayOf(pending.app, pending.loader))
+            retired = true
+            waiting = null
+            main.removeCallbacks(pending)
+            return true
+        }
         systemLoader?.let { loader ->
             val host = systemHooks
             if (host == null) {
@@ -372,9 +414,10 @@ class HookEntry : XposedModule() {
         settingsHooks?.let { host ->
             if (!host.tryRetire {
                     // 一覧を表示したまま更新しても、次の状態更新まで選択制限を引き継ぐ。
-                    param.setSavedInstanceState(arrayOf(host.context, host.loader, host.epoch, host.flags))
+                    param.setSavedInstanceState(arrayOf(host.context, host.loader, host.epoch, host.flags, host.types.save()))
                 }) return false
             host.context.diagnostic("hot_reload", "start")
+            retired = true
             settingsHooks = null
             main.removeCallbacksAndMessages(null)
             return true
@@ -391,6 +434,7 @@ class HookEntry : XposedModule() {
                     host.digest, host.epoch, host.reloadState(), host.leAudioReloadState()))
             }) return false
         host.context.diagnostic("hot_reload", "start")
+        retired = true
         current = null
         main.removeCallbacksAndMessages(null)
         true
@@ -433,12 +477,20 @@ class HookEntry : XposedModule() {
                 context.diagnostic("hot_reload", "ready version=${BuildConfig.VERSION_CODE}")
                 logReady()
             }
+            if (saved.size == 2) {
+                // 設定待ちの旧世代には attach フックしかない。再接続は新世代だけで行う。
+                cleanup(context, emptySet())
+                start(context as Application, loader, ::ready)
+                return
+            }
             when (param.processName) {
                 SETTINGS -> {
                     check(SnapdragonGuard.supported(SnapdragonGuard.properties()))
                     @Suppress("UNCHECKED_CAST")
                     val flags = saved[3] as WeakHashMap<Any, BooleanArray>
-                    connectSettings(context, loader, saved[2] as Long, flags, ::ready) { cleanup(context, it) }
+                    val initial = context.readConfiguration()?.let { DialogCodecTypes.read(it::getBoolean) }
+                        ?: DialogCodecTypes.restore(saved.getOrNull(4) as? BooleanArray)
+                    connectSettings(context, loader, saved[2] as Long, initial, flags, ::ready) { cleanup(context, it) }
                 }
                 HOST -> {
                     val digest = saved[3] as String

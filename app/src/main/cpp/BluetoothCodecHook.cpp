@@ -1584,6 +1584,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
   const auto response = offloadResponse.last.load(), started = a2dpStarted.last.load();
   const auto request = halStartRequest.last.load();
   const auto update = halUpdateConfig.snapshot(), session = halStartSession.snapshot();
+  // 復号数はデコーダーが PCM を引き渡した回数。デコーダーの取得回数とは分けて報告する。
   const auto aac = aacSinkDiagSnapshot();
   const auto adRejection = adLastRejection.load();
   refreshAdaptiveQhs();

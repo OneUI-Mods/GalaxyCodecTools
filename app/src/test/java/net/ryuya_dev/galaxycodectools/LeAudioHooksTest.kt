@@ -608,6 +608,41 @@ class LeAudioHooksTest {
         assertTrue(leAudioBroadcastCallers(null, null).isEmpty())
     }
 
+    private class ObservedCodec(val octetsPerFrame: Int) {
+        var reads = 0
+        fun getCodecType(): Int {
+            reads++
+            return LeAudioPolicy.CODEC_LC3
+        }
+        fun getCodecPriority() = 0
+        fun getSampleRate() = 128
+        fun getBitsPerSample() = 1
+        fun getChannelCount() = 1
+        fun getFrameDuration() = 2
+        fun getMinOctetsPerFrame() = 0
+        fun getMaxOctetsPerFrame() = 155
+    }
+
+    @Test fun codecNotificationsReadOnlyTheChangedSideOfTheGroup() {
+        val loader = object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String): Class<*> =
+                if (name == "android.bluetooth.BluetoothLeAudioCodecConfig") ObservedCodec::class.java
+                else super.loadClass(name)
+        }
+        val configs = LeAudioConfigs(loader)
+        val current = ObservedCodec(120)
+        val selectable = ObservedCodec(155)
+        val first = LeAudioHooks.Group(2).withCurrent(configs, null, current)
+        val second = first.withSelectable(configs, null, arrayOf(selectable))
+        val third = second.withCurrent(configs, null, null)
+        assertEquals(1, current.reads)
+        assertEquals(1, selectable.reads)
+        assertSame(first.currentOutput, second.currentOutput)
+        assertSame(second.selectableOutputs, third.selectableOutputs)
+        assertNull(third.currentOutput)
+        assertEquals(155, third.selectableOutputs.single().octetsPerFrame)
+    }
+
     @Test fun vendorLabelLookupToleratesMissingAccessors() {
         val config = object {
             fun getVendorCompanyId() = 10

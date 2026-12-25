@@ -447,50 +447,72 @@ internal fun leAudioSelectableLines(
 }
 
 // 機種側が両方の識別子を公開する場合だけ名前を補う。識別できない場合は従来の表示を保つ。
-internal fun leAudioVendorLabel(value: Any): String? {
-    val company = (value.profileCall("getVendorCompanyId") ?: value.profileCall("getCompanyId")) as? Int ?: return null
-    val codec = value.profileCall("getVendorCodecId") as? Int ?: return null
-    return LeAudioPolicy.vendorCodecLabel(company, codec)
+internal class LeAudioVendorIds(private val type: Class<*>) {
+    private fun optional(name: String) = runCatching { type.profileMethod(name) }.getOrNull()
+    val vendorCompany = optional("getVendorCompanyId")
+    val company = optional("getCompanyId")
+    val codec = optional("getVendorCodecId")
 }
 
-// 非公開の型を直接参照せず、対象プロセスのクラスローダーで解決する。
-private class LeAudioConfigs(loader: ClassLoader) {
+internal fun leAudioVendorLabel(value: Any, ids: LeAudioVendorIds = LeAudioVendorIds(value.javaClass)): String? {
+    fun read(method: Method?) = runCatching { method?.invoke(value) as? Int }.getOrNull()
+    val company = read(ids.vendorCompany) ?: read(ids.company) ?: return null
+    return LeAudioPolicy.vendorCodecLabel(company, read(ids.codec) ?: return null)
+}
+
+// 対象のクラスローダーごとに一組だけ保持し、読み取り専用の経路ではビルダーを解決しない。
+internal class LeAudioConfigs(loader: ClassLoader) {
     val type: Class<*> = loader.loadClass(CONFIG)
     val arrayType: Class<*> = ReflectArray.newInstance(type, 0).javaClass
+    private val fields = listOf("CodecPriority", "SampleRate", "BitsPerSample", "ChannelCount", "FrameDuration",
+        "OctetsPerFrame", "MinOctetsPerFrame", "MaxOctetsPerFrame")
+    // 欠けているメソッドも記録し、非対応の機種で毎回探索しない。
+    private val codecType by lazy { runCatching { type.profileMethod("getCodecType") } }
+    private val getters by lazy { fields.associateWith { runCatching { type.profileMethod("get$it") } } }
+    private val vendorIds by lazy { LeAudioVendorIds(type) }
     private val builder by lazy { loader.loadClass("$CONFIG\$Builder") }
-    private val codecType by lazy { type.getMethod("getCodecType") }
+    private val constructor by lazy { builder.getConstructor() }
+    private val setters by lazy {
+        (fields + "CodecType").associateWith { runCatching { builder.profileMethod("set$it", Integer.TYPE) } }
+    }
+    private val buildMethod by lazy { builder.getMethod("build") }
+    private val preferences = ConcurrentHashMap<Class<*>, Result<Method>>()
 
-    fun types(values: Array<*>) = values.mapNotNull { value -> value?.let { codecType.invoke(it) as Int } }
+    fun preferenceMethod(owner: Class<*>) = preferences.computeIfAbsent(owner) {
+        runCatching { it.profileMethod("setCodecConfigPreference", Integer.TYPE, type, type) }
+    }
+
+    fun types(values: Array<*>) = values.mapNotNull { value -> value?.let { codecType.getOrThrow().invoke(it) as Int } }
 
     fun read(value: Any?): LeAudioCodecSpec? {
         if (value == null) return null
-        fun get(name: String) = type.getMethod(name).invoke(value) as Int
-        val codec = get("getCodecType")
+        fun get(name: String) = getters.getValue(name).getOrThrow().invoke(value) as Int
+        val codec = codecType.getOrThrow().invoke(value) as Int
         return LeAudioCodecSpec(
-            codec, get("getCodecPriority"), get("getSampleRate"), get("getBitsPerSample"),
-            get("getChannelCount"), get("getFrameDuration"), get("getOctetsPerFrame"),
-            get("getMinOctetsPerFrame"), get("getMaxOctetsPerFrame"),
-            if (codec == LeAudioPolicy.CODEC_VENDOR_SPECIFIC) leAudioVendorLabel(value) else null,
+            codec, get("CodecPriority"), get("SampleRate"), get("BitsPerSample"),
+            get("ChannelCount"), get("FrameDuration"), get("OctetsPerFrame"),
+            get("MinOctetsPerFrame"), get("MaxOctetsPerFrame"),
+            if (codec == LeAudioPolicy.CODEC_VENDOR_SPECIFIC) leAudioVendorLabel(value, vendorIds) else null,
         )
     }
 
     fun list(values: Any?) = (values as? Array<*>)?.mapNotNull(::read).orEmpty()
 
     fun build(spec: LeAudioCodecSpec): Any {
-        val instance = builder.getConstructor().newInstance()
+        val instance = constructor.newInstance()
         fun set(name: String, value: Int) {
-            builder.getMethod(name, Integer.TYPE).invoke(instance, value)
+            setters.getValue(name).getOrThrow().invoke(instance, value)
         }
-        set("setCodecType", spec.codecType)
-        set("setCodecPriority", spec.priority)
-        set("setSampleRate", spec.sampleRate)
-        set("setBitsPerSample", spec.bitsPerSample)
-        set("setChannelCount", spec.channelCount)
-        set("setFrameDuration", spec.frameDuration)
-        set("setOctetsPerFrame", spec.octetsPerFrame)
-        set("setMinOctetsPerFrame", spec.minOctetsPerFrame)
-        set("setMaxOctetsPerFrame", spec.maxOctetsPerFrame)
-        return requireNotNull(builder.getMethod("build").invoke(instance))
+        set("CodecType", spec.codecType)
+        set("CodecPriority", spec.priority)
+        set("SampleRate", spec.sampleRate)
+        set("BitsPerSample", spec.bitsPerSample)
+        set("ChannelCount", spec.channelCount)
+        set("FrameDuration", spec.frameDuration)
+        set("OctetsPerFrame", spec.octetsPerFrame)
+        set("MinOctetsPerFrame", spec.minOctetsPerFrame)
+        set("MaxOctetsPerFrame", spec.maxOctetsPerFrame)
+        return requireNotNull(buildMethod.invoke(instance))
     }
 
     fun augment(original: Any?): Any? {
@@ -516,17 +538,25 @@ internal class LeAudioHooks(
         const val ACTIVE_CHANGED = "android.bluetooth.action.LE_AUDIO_ACTIVE_DEVICE_CHANGED"
     }
 
-    private inner class Group(
+    internal data class Group(
         val id: Int,
         val input: Any? = null,
         val output: Any? = null,
         val inputs: Array<*>? = null,
         val outputs: Array<*>? = null,
+        val currentInput: LeAudioCodecSpec? = null,
+        val currentOutput: LeAudioCodecSpec? = null,
+        val selectableInputs: List<LeAudioCodecSpec> = emptyList(),
+        val selectableOutputs: List<LeAudioCodecSpec> = emptyList(),
     ) {
-        val currentInput = input?.let { configs.read(it) }
-        val currentOutput = output?.let { configs.read(it) }
-        val selectableInputs = inputs?.let { configs.list(it) }.orEmpty()
-        val selectableOutputs = outputs?.let { configs.list(it) }.orEmpty()
+        fun withCurrent(configs: LeAudioConfigs, input: Any?, output: Any?) = copy(
+            input = input, output = output, currentInput = configs.read(input), currentOutput = configs.read(output),
+        )
+
+        fun withSelectable(configs: LeAudioConfigs, inputs: Array<*>?, outputs: Array<*>?) = copy(
+            inputs = inputs, outputs = outputs,
+            selectableInputs = configs.list(inputs), selectableOutputs = configs.list(outputs),
+        )
     }
 
     private val configs by lazy { LeAudioConfigs(loader) }
@@ -702,7 +732,7 @@ internal class LeAudioHooks(
     private fun updateGroup(id: Int, selectable: Boolean, input: Any?, output: Any?) {
         val previous = groups[id]
         if (selectable) {
-            val group = Group(id, previous?.input, previous?.output, input as? Array<*>, output as? Array<*>)
+            val group = (previous ?: Group(id)).withSelectable(configs, input as? Array<*>, output as? Array<*>)
             groups[id] = group
             if (previous == null || group.selectableOutputs != previous.selectableOutputs ||
                 group.selectableInputs != previous.selectableInputs) {
@@ -711,7 +741,7 @@ internal class LeAudioHooks(
                 }
             }
         } else {
-            val group = Group(id, input, output, previous?.inputs, previous?.outputs)
+            val group = (previous ?: Group(id)).withCurrent(configs, input, output)
             groups[id] = group
             if (previous == null || group.currentOutput != previous.currentOutput ||
                 group.currentInput != previous.currentInput) {
@@ -864,13 +894,9 @@ internal class LeAudioHooks(
     private fun setCodecPreference(
         instance: Any, service: Any?, id: Int, input: LeAudioCodecSpec, output: LeAudioCodecSpec, current: CodecSettings,
     ): Boolean {
-        val arguments = arrayOf(Integer.TYPE, configs.type, configs.type)
-        val setter = service?.let {
-            runCatching { it.javaClass.profileMethod("setCodecConfigPreference", *arguments) }.getOrNull()
-        }
+        val setter = service?.let { configs.preferenceMethod(it.javaClass).getOrNull() }
         // サービスの呼び出し自体が失敗した場合は、その検証を迂回して再送しない。
-        val method = setter ?: instance.javaClass.getMethod("setCodecConfigPreference", *arguments)
-        method.isAccessible = true
+        val method = setter ?: configs.preferenceMethod(instance.javaClass).getOrThrow()
         val inputConfig = configs.build(input)
         val outputConfig = configs.build(output)
         if (retired || settings !== current) return false
@@ -1339,7 +1365,8 @@ internal class LeAudioHooks(
             inGame = previous.getOrNull(1) as? Boolean
             gameRequested = previous.getOrNull(2) == true
             if (id != null && previous.size >= 8) {
-                groups[id] = Group(id, previous[4], previous[5], previous[6] as? Array<*>, previous[7] as? Array<*>)
+                groups[id] = Group(id).withCurrent(configs, previous[4], previous[5])
+                    .withSelectable(configs, previous[6] as? Array<*>, previous[7] as? Array<*>)
             }
             offloadTypes = (previous.getOrNull(8) as? IntArray)?.toList()
             reconcile(instance, id)

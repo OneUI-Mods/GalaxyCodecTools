@@ -1,5 +1,39 @@
 package net.ryuya_dev.galaxycodectools
 
+/** オフに戻すときは、このモジュールが実際に書き換えた機器だけを扱う。 */
+internal class Lc3Overrides<D : Any>(previous: Map<D, Int> = emptyMap()) {
+    private val originals = java.util.concurrent.ConcurrentHashMap(previous)
+
+    fun owns(device: D) = originals.containsKey(device)
+    fun snapshot(): Map<D, Int> = originals.toMap()
+    fun hasChanges() = originals.isNotEmpty()
+
+    // 反映処理はメインスレッドで直列化し、フック側からは所有状態だけを参照する。
+    fun sync(enabled: Boolean, supported: Collection<D>, read: (D) -> Int?, write: (D, Boolean) -> Boolean): Boolean {
+        var complete = true
+        if (!enabled) {
+            for ((device, original) in originals.toMap()) {
+                if (write(device, original == HeadsetPolicy.SCO_SETTING_ENABLED)) originals.remove(device)
+                else complete = false
+            }
+            return complete
+        }
+        for (device in supported) {
+            val original = originals[device] ?: read(device)
+            when (original) {
+                // 未設定は真偽値の API で復元できないため、取得時の一時的な補正だけを使う。
+                HeadsetPolicy.SCO_SETTING_ENABLED, HeadsetPolicy.SCO_SETTING_UNSET -> continue
+                HeadsetPolicy.SCO_SETTING_DISABLED -> {
+                    if (write(device, true)) originals[device] = original
+                    else complete = false
+                }
+                else -> complete = false
+            }
+        }
+        return complete
+    }
+}
+
 internal object HeadsetPolicy {
     const val SCO_CODEC_LC3_SWB = 4
     const val SWB_CODEC_LC3 = 0

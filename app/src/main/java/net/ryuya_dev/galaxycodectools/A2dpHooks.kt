@@ -271,6 +271,33 @@ private class CodecRequest(
     val service: Any, val device: BluetoothDevice, val config: Config, val method: Method, val type: Int,
 )
 
+private data class BluetoothConfiguration(val requested: CodecSettings, val companion: Boolean) {
+    val native = if (!companion && requested.unlockAptxAdaptive) requested.copy(unlockAptxAdaptive = false)
+        else requested
+}
+
+// 設定の読み直しとネイティブの初期化完了は独立している。成功した設定だけを記録する。
+internal class NativeConfiguration {
+    private var applied: CodecSettings? = null
+
+    fun apply(next: CodecSettings, configure: (CodecSettings) -> Unit) {
+        if (applied == next) return
+        applied = null
+        configure(next)
+        applied = next
+    }
+}
+
+internal class CodecReportGeneration {
+    @Volatile var current = 0L
+        private set
+
+    @Synchronized fun advance(): Long = ++current
+
+    @Synchronized fun update(generation: Long, action: () -> Boolean): Boolean =
+        generation == current && action()
+}
+
 // 純正実装と同じ番号指定のビルダーを使用し、拡張型だけは元のオブジェクトを引き継ぐ。
 @Suppress("DEPRECATION")
 internal class A2dpHooks(
@@ -288,6 +315,12 @@ internal class A2dpHooks(
     @Volatile private var bindings = emptyMap<A2dpTarget, A2dpBinding>()
     private val disabled = CodecSettings(masterEnabled = false)
     @Volatile private var settings = disabled
+    private val nativeConfiguration = NativeConfiguration()
+    private val synchronizing = ThreadLocal<Boolean>()
+    private var configuration: BluetoothConfiguration? = null
+    @Volatile private var awaitingNative = false
+    private val previousSettings = previous?.getBundle("requestedSettings")?.let(::settingsFrom)
+    private val reports = CodecReportGeneration()
     private val reloadGate = HotReloadGate { context.hookError("a2dp.retire", it) }
     private val retired get() = reloadGate.isRetired
     @Volatile private var serviceRef = WeakReference<Any>(null)
@@ -340,6 +373,7 @@ internal class A2dpHooks(
     private var pendingLeAudioDevice: BluetoothDevice? = null
     private val leAudio = LeAudioHooks(context, loader, handler) { groupId ->
         if (groupId != lastLeAudioGroup) {
+            reports.advance()
             lastLeAudioGroup = groupId
             scheduleProfileRefresh()
         }
@@ -347,9 +381,18 @@ internal class A2dpHooks(
     }
     fun leAudioReloadState() = leAudio.reloadState()
     private val headset = HeadsetHooks(context, loader, handler, previous?.getBundle("headset")) { publish() }
-    fun reloadState() = snapshot().bundle().apply { putBundle("headset", headset.reloadState()) }
-    private var requestedSinkCodecs: SinkCodecs? = null
-    private var restartAt = 0L
+    @Synchronized fun reloadState() = snapshot().bundle().apply {
+        putBundle("headset", headset.reloadState())
+        sink.save(::putBoolean, ::putLong)
+        configuration?.requested?.let { current ->
+            putBundle("requestedSettings", Bundle().apply {
+                current.writeSettings(::putBoolean, ::putString, ::putInt)
+            })
+        }
+    }
+
+    private var sink = previous?.let { SinkSession.restore(it::getBoolean, it::getLong) } ?: SinkSession()
+    private val retrySettings = SyncBackoff(1_000L, 60_000L)
     private val restartSink = Runnable { syncSink() }
     private val reportSink = Runnable { publish() }
     private val observer = object : ContentObserver(handler) {
@@ -364,6 +407,7 @@ internal class A2dpHooks(
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (retired) return
+            reports.advance()
             if (intent.action == LeAudioHooks.ACTIVE_CHANGED) {
                 runCatching {
                     val device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
@@ -377,6 +421,7 @@ internal class A2dpHooks(
                 if (intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1) == BluetoothProfile.STATE_DISCONNECTED) {
                     disconnected(intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java))
                 }
+                scheduleProfileRefresh()
                 return
             }
             if (intent.action == BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED) {
@@ -400,6 +445,7 @@ internal class A2dpHooks(
         // 後から登録する受信処理と監視を解除してから、共有状態を片付ける。
         reloadGate.addRetireAction {
             synchronized(this) {
+                reports.advance()
                 leAudio.retire()
                 headset.retire()
                 serviceRef.clear()
@@ -439,7 +485,7 @@ internal class A2dpHooks(
     // 実行元は BLUETOOTH_CONNECT を持つ Bluetooth プロセス。
     @SuppressLint("MissingPermission")
     private fun adapterStateValue() =
-        context.getSystemService(BluetoothManager::class.java)?.adapter?.state ?: BluetoothAdapter.STATE_OFF
+        requireNotNull(context.getSystemService(BluetoothManager::class.java)?.adapter).state
 
     private fun requestSink(enable: Boolean) {
         val intent = Intent(SINK_ACTION).setPackage("com.android.bluetooth").putExtra(SINK_EXTRA, enable)
@@ -454,11 +500,8 @@ internal class A2dpHooks(
         runCatching {
             val state by lazy(LazyThreadSafetyMode.NONE) { adapterStateValue() }
             val on = adapterState ?: (state == BluetoothAdapter.STATE_ON)
+            if (adapterOn != on) reports.advance()
             adapterOn = on
-            val next = readSettings()
-            val action = InstantProfilePolicy.decide(next, on, requestedSinkCodecs,
-                sinkMode == true, restartAt > SystemClock.uptimeMillis())
-            if (!on || !next.sinkEnabled) restartAt = 0L
             if (!on) {
                 synchronized(retry) {
                     preferenceGeneration++
@@ -475,42 +518,65 @@ internal class A2dpHooks(
                 serviceRef.clear()
                 lhdcAttempts.reset()
                 resetNegotiation("bt_off")
-                requestedSinkCodecs = null
+                sink = SinkSession()
                 sinkMode = false
             }
-            // 送信前に必ずネイティブ設定を同期する。停止後も最新の設定を読み直す。
+            val read = readSettings()
+            val action = sink.decide(read, on, sinkMode == true, SystemClock.uptimeMillis())
+            if (action == SinkAction.RETRY) {
+                // 一時失敗では送信済みの要求と停止後の期限をそのまま保持する。
+                scheduleSettingsRetry()
+                return@runCatching
+            }
+            val next = (read as? SettingsRead.Available)?.settings ?: disabled
+            if (!next.sinkEnabled && action != SinkAction.DISABLE) sink = SinkSession()
             val configured = refresh(next)
+            // 起動に必要な同期が失敗したら、稼働中の受信サービスを先に停止しない。
+            if (!configured && action != SinkAction.DISABLE) {
+                scheduleSettingsRetry()
+                return@runCatching
+            }
             when (action) {
-                SinkAction.ENABLE -> if (configured) {
+                SinkAction.ENABLE -> {
                     requestSink(true)
-                    requestedSinkCodecs = next.sinkCodecs
-                    restartAt = 0L
+                    sink = SinkSession(next.sinkCodecs)
                 }
                 SinkAction.DISABLE, SinkAction.RESTART -> {
                     requestSink(false)
-                    requestedSinkCodecs = null
-                    if (action == SinkAction.RESTART) {
-                        restartAt = SystemClock.uptimeMillis() + 1500L
-                        handler.postAtTime(restartSink, restartAt)
-                    }
-                    refresh()
+                    sink = if (action == SinkAction.RESTART) SinkSession(restartAt = SystemClock.uptimeMillis() + 1500L)
+                        else SinkSession()
                 }
-                // 途中で設定が変わっても、停止からの待ち時間を短縮・延長しない。
-                SinkAction.WAIT -> handler.postAtTime(restartSink, restartAt)
-                SinkAction.NONE -> if (requestedSinkCodecs != null) requestedSinkCodecs = next.sinkCodecs
+                SinkAction.NONE -> if (sink.requested != null) sink = SinkSession(next.sinkCodecs)
+                SinkAction.WAIT, SinkAction.RETRY -> Unit
             }
-            // ホット更新直後は接続済みの機器から新たな通知が来ない場合がある。
+            if (!configured) scheduleSettingsRetry() else {
+                retrySettings.reset()
+                if (sink.restartAt > 0L) handler.postAtTime(restartSink, sink.restartAt)
+            }
             if (on) scheduleProfileRefresh()
         }.onFailure {
+            scheduleSettingsRetry()
             context.hookError("InstantProfile", it)
         }
         publish()
     }
 
-    private fun readSettings() = runCatching {
-        properties = SnapdragonGuard.properties()
-        if (SnapdragonGuard.supported(properties)) context.exchange("read")?.let(::settingsFrom) else null
-    }.getOrNull() ?: disabled
+    private fun scheduleSettingsRetry() {
+        if (retired) return
+        handler.removeCallbacks(restartSink)
+        val now = SystemClock.uptimeMillis()
+        handler.postAtTime(restartSink, sink.retryAt(now, retrySettings.delayMs()))
+    }
+
+    private fun readSettings(): SettingsRead = runCatching {
+        val props = SnapdragonGuard.properties()
+        val read = if (!SnapdragonGuard.supported(props)) SettingsRead.Unsupported else {
+            val data = context.readConfiguration() ?: return SettingsRead.Unavailable
+            SettingsRead.Available(settingsFrom(data))
+        }
+        properties = props
+        read
+    }.getOrDefault(SettingsRead.Unavailable)
 
     private fun rememberService(service: Any?) {
         if (service == null || retired || serviceRef.get() === service) return
@@ -537,15 +603,28 @@ internal class A2dpHooks(
         }.onFailure { context.diagnostic("low_latency_audio", it.diagnosticSummary(), "W") }
     }
 
-    @Synchronized private fun refresh(initial: CodecSettings? = null): Boolean {
+    @Synchronized private fun refresh(requested: CodecSettings): Boolean {
         if (retired) return false
-        val requested = initial ?: readSettings()
-        // LE Audio と通話の設定は A2DP 用ネイティブシンボルの検出結果に依存しない。
-        leAudio.apply(requested)
-        headset.apply(requested)
         val companion = SnapdragonGuard.aptxAdaptiveCompanionActive(properties)
-        val next = requested.copy(unlockAptxAdaptive = requested.unlockAptxAdaptive && companion)
-        runCatching { bridge.configure(next) }.onFailure {
+        val previous = configuration
+        val snapshot = previous?.takeIf { it.requested == requested && it.companion == companion }
+            ?: BluetoothConfiguration(requested, companion)
+        if (snapshot !== previous) {
+            reports.advance()
+            leAudio.apply(requested)
+            configuration = snapshot
+        }
+        // 個別の機器で失敗した LC3 の復元は、同じ設定の再通知でも再試行する。
+        headset.apply(requested)
+        return updateNative(snapshot, changed = snapshot !== previous)
+    }
+
+    private fun updateNative(snapshot: BluetoothConfiguration, changed: Boolean): Boolean {
+        val requested = snapshot.requested
+        val companion = snapshot.companion
+        val next = snapshot.native
+        runCatching { nativeConfiguration.apply(next, bridge::configure) }.onFailure {
+            awaitingNative = true
             applySettings(disabled)
             cancelActivation()
             cancelRetry()
@@ -564,6 +643,12 @@ internal class A2dpHooks(
             unlockOpus = next.unlockOpus && status.contains("create_codec=1"),
             offloadAptxHd = next.offloadAptxHd && status.contains("update_hal=1"),
         )
+        // 初期化が遅れている場合だけ、純正の初期化経路で設定を読み直さず対応状況を確認する。
+        awaitingNative = next.masterEnabled && (!effectiveSettings.masterEnabled ||
+            (next.unlockAptxAdaptive && !effectiveSettings.unlockAptxAdaptive) ||
+            (next.unlockAptxLl && !effectiveSettings.unlockAptxLl))
+        if (!changed && settings == effectiveSettings && lastEffective != null) return true
+        if (settings != effectiveSettings) reports.advance()
         applySettings(effectiveSettings)
         if (!settings.masterEnabled || !settings.unlockAptxAdaptive) cancelRetry()
         pendingActivate.get()?.let {
@@ -616,9 +701,11 @@ internal class A2dpHooks(
         sinkOpusBaseline = sinkOpusBaseline, sinkAacBaseline = sinkAacBaseline,
     )
 
-    fun publish(codecStatus: String? = null, status: String? = null) {
-        if (retired) return
-        val report = snapshot(status ?: nativeStatus())
+    fun publish(codecStatus: String? = null, generation: Long = reports.current) {
+        if (retired || generation != reports.current) return
+        val sequence = SystemClock.elapsedRealtimeNanos()
+        val report = snapshot()
+        if (retired || generation != reports.current) return
         if (codecStatus != null) {
             context.diagnostic("codec_status", codecStatus)
             // ログの 1 行上限を超えるため、同じ瞬間のネイティブ情報を分割して残す。
@@ -629,7 +716,8 @@ internal class A2dpHooks(
                 context.diagnostic("codec_native_event", it)
             }
         }
-        context.exchange("report", report.bundle())
+        val data = report.bundle().apply { putLong(REPORT_SEQUENCE, sequence) }
+        if (!retired && generation == reports.current) context.exchange("report", data)
     }
 
     private fun registerNative(
@@ -663,12 +751,25 @@ internal class A2dpHooks(
         id: String, method: Method, sync: Boolean = false, before: ((Chain) -> Unit)? = null,
         after: (Chain, Any?) -> Any? = { _, result -> result },
     ) = registerAround(id, method) { chain ->
-        if (sync && !retired) runCatching { refresh() }.onFailure { context.hookError("refresh", it) }
-        if (before != null && !retired) runCatching { before(chain) }.onFailure { context.hookError(id, it) }
-        // 純正処理は一度だけ実行する。追加処理が失敗したら元の戻り値を維持する。
-        val original = chain.proceed()
-        if (retired) original else runCatching { after(chain, original) }
-            .onFailure { context.hookError(id, it) }.getOrDefault(original)
+        val outermost = sync && synchronizing.get() != true
+        if (outermost) synchronizing.set(true)
+        try {
+            // init 内の問い合わせを含め、同じ呼び出し中の再入では同期しない。
+            if (outermost && awaitingNative && !retired) runCatching {
+                synchronized(this) {
+                    if (!retired && awaitingNative) configuration?.let { updateNative(it, changed = false) }
+                }
+            }.onFailure { context.hookError("refresh", it) }
+            if (before != null && !retired) runCatching { before(chain) }.onFailure { context.hookError(id, it) }
+            val original = chain.proceed()
+            // init の末尾で取得した型一覧は、その呼び出し元がまとめて報告する。
+            if (retired || (sync && !outermost && id.startsWith("codec.A2dpNativeInterface.getSupportedCodecTypes")))
+                original
+            else runCatching { after(chain, original) }
+                .onFailure { context.hookError(id, it) }.getOrDefault(original)
+        } finally {
+            if (outermost) synchronizing.remove()
+        }
     }
 
     private fun registerAround(id: String, method: Method, intercept: (Chain) -> Any?): Boolean =
@@ -694,6 +795,7 @@ internal class A2dpHooks(
 
     @Synchronized private fun recordSink(running: Boolean) {
         if (retired) return
+        reports.advance()
         sinkMode = running
         context.diagnostic("A2dpSinkNativeInterface", if (running) "init" else "cleanup")
         handler.removeCallbacks(reportSink)
@@ -752,7 +854,14 @@ internal class A2dpHooks(
     ) {
         if (retired) return onFinished()
         reloadGate.track()
-        runCatching { refresh(initial) }.onFailure { context.hookError("refresh", it) }
+        runCatching {
+            val startup = initial ?: when (val read = readSettings()) {
+                is SettingsRead.Available -> read.settings
+                SettingsRead.Unsupported -> disabled
+                SettingsRead.Unavailable -> previousSettings
+            }
+            if (startup != null) refresh(startup)
+        }.onFailure { context.hookError("refresh", it) }
         val direct = A2dpTarget.entries.mapNotNull { target ->
             resolver.lookup(target)?.let { target to it }
         }.toMap()
@@ -983,10 +1092,11 @@ internal class A2dpHooks(
     }
 
     // フックのチェーンやイベント本体を保持せず、診断の問い合わせと報告だけを直列に実行する。
-    private fun reportAsync(action: () -> Unit) {
+    private fun reportAsync(generation: Long, action: () -> Unit) {
         runCatching {
             diagnosticWorker.execute {
-                if (!retired) runCatching(action).onFailure { context.hookError("codec_report", it) }
+                if (!retired && generation == reports.current)
+                    runCatching(action).onFailure { context.hookError("codec_report", it) }
             }
         }.onFailure { hookWarning("codec_report", it) }
     }
@@ -1001,22 +1111,24 @@ internal class A2dpHooks(
     private val refreshProfiles = Runnable {
         val device = pendingLeAudioDevice
         pendingLeAudioDevice = null
-        reportAsync {
+        val generation = reports.current
+        reportAsync(generation) {
             if (!adapterOn) return@reportAsync
             val service = serviceRef.get()
                 ?: loader.profileService("a2dp.A2dpService", "getA2dpService", "getA2dpService")
             val active = activeDevice(service)
             val status = nativeStatus()
-            if (updateProfiles(service, service.profileField("mA2dpServiceHelper"), active.getOrNull() ?: device,
-                    active, adaptiveCounters(status)?.second)) publish(status = status)
+            if (updateProfiles(generation, service, service.profileField("mA2dpServiceHelper"), active.getOrNull() ?: device,
+                    active, adaptiveCounters(status)?.second)) publish(generation = generation)
         }
     }
 
     private fun updateProfiles(
-        service: Any?, helper: Any?, target: BluetoothDevice?, active: Result<BluetoothDevice?>, level: Int?,
+        generation: Long, service: Any?, helper: Any?, target: BluetoothDevice?, active: Result<BluetoothDevice?>, level: Int?,
     ): Boolean {
         val profile = readProfileDiagnostics(loader, service, helper, target, active, level).format()
-        if (retired || !adapterOn || profileDiag.getAndSet(profile) == profile) return false
+        if (!reports.update(generation) { !retired && adapterOn && profileDiag.getAndSet(profile) != profile })
+            return false
         context.diagnostic("profile_state", profile)
         return true
     }
@@ -1102,6 +1214,7 @@ internal class A2dpHooks(
         if (retry.inRetry) return null
         automaticLhdcRequest.get()?.let { if (it === chain.args[1]) return null }
         // 接続状態を問い合わせている間に届いた新しい要求や切断を優先する。
+        val reportGeneration = reports.advance()
         val generation = synchronized(retry) {
             cancelActivation()
             ++preferenceGeneration
@@ -1191,9 +1304,9 @@ internal class A2dpHooks(
         val detail = describe(effectiveConfig).preference(
             config.codecSpecific1, config.codecSpecific2, config.codecSpecific3, config.codecSpecific4)
         if (lastPreference.getAndSet(detail) != detail) context.diagnostic("codec_preference", detail)
-        reportAsync {
-            if (updateProfiles(service, service.profileField("mA2dpServiceHelper"), device, active, counters?.second))
-                publish(status = native)
+        reportAsync(reportGeneration) {
+            if (updateProfiles(reportGeneration, service, service.profileField("mA2dpServiceHelper"), device, active,
+                    counters?.second)) publish(generation = reportGeneration)
         }
         if (!activate || retired || pendingActivate.get() !== request) {
             lastActivation.set(null)
@@ -1250,6 +1363,7 @@ internal class A2dpHooks(
             val service = helper.profileField("mService")
             rememberService(service)
             if (!settings.masterEnabled) return@registerAround chain.proceed()
+            val generation = reports.advance()
             val event = chain.args[0]
             // 純正処理が mCurCodecId に保存する前に補正し、元の ID はこの呼び出しだけで保持する。
             val raw = runCatching {
@@ -1265,7 +1379,7 @@ internal class A2dpHooks(
             }.onFailure { context.hookError(id, it) }.getOrNull()
             val result = chain.proceed()
             // updateBtDevToAudio がオフロード状態を更新した後に一度だけ報告する。
-            if (!retired && settings.masterEnabled && raw != null) runCatching {
+            if (!retired && settings.masterEnabled && raw != null && generation == reports.current) runCatching {
                 val codecStatus = status.get(event) as? BluetoothCodecStatus ?: return@runCatching
                 val native = nativeStatus()
                 val counters = adaptiveCounters(native)
@@ -1273,11 +1387,13 @@ internal class A2dpHooks(
                 val device = event.profileField("device") as? BluetoothDevice ?: active.getOrNull()
                 val current = codecStatus.codecConfig?.let(::describe)
                 if (settings.unlockAptxAdaptive) retryIfRejected(device, current?.index, counters)
-                val change = codecStatusChanges.changed(current,
-                    codecStatus.codecsSelectableCapabilities.orEmpty().map(::describe), raw, value.getInt(event), native)
-                reportAsync {
-                    val profilesChanged = updateProfiles(service, helper, device, active, counters?.second)
-                    if (change != null || profilesChanged) publish(change, native)
+                val selectable = codecStatus.codecsSelectableCapabilities.orEmpty().map(::describe)
+                val normalized = value.getInt(event)
+                reportAsync(generation) {
+                    val profilesChanged = updateProfiles(generation, service, helper, device, active, counters?.second)
+                    if (retired || generation != reports.current) return@reportAsync
+                    val change = codecStatusChanges.changed(current, selectable, raw, normalized, native)
+                    if (change != null || profilesChanged) publish(change, generation)
                 }
                 if (service != null && device != null) codecStatus.codecConfig?.let {
                     applyLhdcLatency(service, device, it, false)

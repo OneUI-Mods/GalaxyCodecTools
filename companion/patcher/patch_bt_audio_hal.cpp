@@ -514,9 +514,9 @@ void patchFile(const char *input, const char *output, bool aptxOnly = false) {
 }
 
 #ifndef PATCHER_TEST
-int main(int argc, char **argv) {
+int run_patch_bt_audio_hal(int argc, char **argv) {
   if (argc != 3) {
-    std::fprintf(stderr, "使い方：patch_bt_audio_hal <入力.so> <出力.so> または patch_bt_audio_hal (--verify-only | --is-patched) <入力.so>\n");
+    std::fprintf(stderr, "使い方：codec_patcher audio-hal <入力.so> <出力.so> または codec_patcher audio-hal (--verify-only | --is-patched) <入力.so>\n");
     return 2;
   }
   try {

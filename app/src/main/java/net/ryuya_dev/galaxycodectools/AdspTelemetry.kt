@@ -117,7 +117,8 @@ internal object AdspTelemetryParser {
     private fun AdspTelemetrySnapshot.forFamily(family: String): AdspTelemetrySnapshot {
         if (encoderFamily == family) return this
         // 再生中に方式が変わったら旧方式のレベルやパケット情報を引き継がない。
-        return copy(encoderFamily = family, encoderLevel = null, encoderStateName = "",
+        return copy(encoderFamily = family, btLevel = btLevel.takeIf { encoderFamily.isEmpty() },
+            encoderLevel = null, encoderStateName = "",
             rfLevelCap = null, bitrateKbps = null, packetSizeBytes = null, payloadSizeBytes = null)
     }
 

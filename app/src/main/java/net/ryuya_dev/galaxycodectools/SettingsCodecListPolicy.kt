@@ -22,7 +22,7 @@ internal object SettingsCodecListPolicy {
     private const val CODEC_ID_APTX_HD = 604035071L
     const val CODEC_ID_APTX_LL = 0x02000AFFL
     const val CODEC_ID_APTX_ADAPTIVE = 0xAD00D7FFL
-    private const val CODEC_ID_SONY_LDAC = 2852204031L
+    const val CODEC_ID_SONY_LDAC = 2852204031L
     private const val CODEC_ID_LDAC = -1442763265L
     private const val CODEC_ID_LHDCV5 = 327307049727L
     private const val CODEC_ID_OPUS = 16834815L
@@ -38,8 +38,11 @@ internal object SettingsCodecListPolicy {
 
     fun legacyOption(index: Int) = legacy[index]
 
+    // LDAC の既知の表現だけを同一視し、ベンダー独自の上位ビットは残す。
+    fun comparisonId(id: Long) = if (id == CODEC_ID_LDAC) CODEC_ID_SONY_LDAC else id
+
     fun codecIndex(id: Long, name: String): Int {
-        if (id == CODEC_ID_LDAC) return 4
+        if (comparisonId(id) == CODEC_ID_SONY_LDAC) return 4
         val normalized = name.uppercase().replace(" ", "")
         if (normalized == "APTX-ADAPTIVE" || normalized == "APTXADAPTIVE") return 5
         if (normalized == "APTX-LL" || normalized == "APTXLL" || normalized == "APTXLOWLATENCY") return 10
@@ -51,14 +54,14 @@ internal object SettingsCodecListPolicy {
         }
     }
 
-    private fun rank(option: CodecOption) = when (option.codecId) {
+    private fun rank(option: CodecOption) = when (comparisonId(option.codecId)) {
         CODEC_ID_SBC -> 0
         CODEC_ID_AAC -> 1
         CODEC_ID_APTX -> 2
         CODEC_ID_APTX_LL -> 3
         CODEC_ID_APTX_HD -> 4
         CODEC_ID_APTX_ADAPTIVE -> 5
-        CODEC_ID_SONY_LDAC, CODEC_ID_LDAC -> 6
+        CODEC_ID_SONY_LDAC -> 6
         CODEC_ID_LHDCV5 -> 7
         CODEC_ID_OPUS -> 8
         else -> {
@@ -76,12 +79,14 @@ internal object SettingsCodecListPolicy {
         unsupportedSuffix: String,
     ): CodecDialogPlan {
         // 端末側の一覧を基準にし、受信側の能力は選択可否にだけ反映する。
-        val options = localCodecs.distinctBy { it.first }.map { (id, name) ->
+        val selectable = selectableCodecIds.mapTo(mutableSetOf(), ::comparisonId)
+        val activeId = activeCodec?.first?.let(::comparisonId)
+        val options = localCodecs.distinctBy { comparisonId(it.first) }.map { (id, name) ->
             CodecOption(
                 codecId = id,
                 name = name,
-                selectable = deviceConnected && id in selectableCodecIds && (hdAudioEnabled || id == CODEC_ID_SBC),
-                active = deviceConnected && id == activeCodec?.first,
+                selectable = deviceConnected && comparisonId(id) in selectable && (hdAudioEnabled || id == CODEC_ID_SBC),
+                active = deviceConnected && comparisonId(id) == activeId,
             )
         }.sortedWith(compareBy(::rank, CodecOption::codecId))
         val active = options.firstOrNull { it.active }

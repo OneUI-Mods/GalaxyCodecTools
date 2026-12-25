@@ -133,7 +133,8 @@ internal object CompanionModuleInstaller {
         return $$"""
             for base in /data/adb/modules_update /data/adb/modules; do
                 MODDIR="$base/$$module"
-                [ -x "$MODDIR/bin/patch_bt_nvm" ] && [ -f "$MODDIR/qhs.sh" ] || continue
+                [ -f "$MODDIR/qhs.sh" ] || continue
+                [ -x "$MODDIR/bin/codec_patcher" ] || [ -x "$MODDIR/bin/patch_bt_nvm" ] || continue
                 . "$MODDIR/qhs.sh" || exit 1
                 qhs_enable '$$expected'
                 exit $?

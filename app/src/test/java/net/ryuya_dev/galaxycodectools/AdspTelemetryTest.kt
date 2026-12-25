@@ -221,4 +221,17 @@ class AdspTelemetryTest {
         assertEquals(8, text.lineSequence().count { it.startsWith("sample=") })
         assertFalse(address in text)
     }
+
+    @Test fun switchingEncoderFamiliesClearsBluetoothLevelUntilNewMeasurement() {
+        val rate = "aptXEncode_SetBitRate() set to desired value 340 kbps"
+        val state = "STATE_ENCLEVEL_2"
+        val quality = "quality level received is 3"
+        val level = "br_level=4"
+        assertNull(parse(quality, rate).btLevel)
+        assertNull(parse(level, state).btLevel)
+        assertEquals(3, parse(quality, state).btLevel)
+        assertEquals(4, parse(level, rate).btLevel)
+        assertEquals(4, parse(quality, rate, level).btLevel)
+        assertEquals(3, parse(level, state, quality).btLevel)
+    }
 }

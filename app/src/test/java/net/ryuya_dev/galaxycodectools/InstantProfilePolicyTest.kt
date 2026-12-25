@@ -104,4 +104,51 @@ class InstantProfilePolicyTest {
         assertTrue(hooksReady(required - "codec.A2dpNativeInterface.init" + "codec.A2dpNativeInterface.init.overload1"))
         for (id in required) assertFalse(id, hooksReady(all - id))
     }
+
+    @Test fun temporaryFailureDoesNotStopOrForgetRequestedSink() {
+        val active = SinkSession(on.sinkCodecs)
+        fun action(read: SettingsRead) = active.decide(read, true, true, 10)
+        repeat(3) { assertEquals(SinkAction.RETRY, action(SettingsRead.Unavailable)) }
+        assertEquals(SinkAction.NONE, action(SettingsRead.Available(on)))
+        assertEquals(SinkAction.RESTART, action(SettingsRead.Available(sbc)))
+        assertEquals(SinkAction.DISABLE, action(SettingsRead.Available(off)))
+        assertEquals(SinkAction.DISABLE, action(SettingsRead.Unsupported))
+        assertEquals(SinkAction.DISABLE, action(SettingsRead.Available(on.copy(masterEnabled = false))))
+        assertEquals(SinkAction.NONE, SinkSession().decide(SettingsRead.Unsupported, true, true, 10))
+    }
+
+    @Test fun reloadPreservesOwnershipCodecFlagsAndAbsoluteDeadline() {
+        fun restore(session: SinkSession): SinkSession {
+            val values = mutableMapOf<String, Any>()
+            session.save(values::set, values::set)
+            return SinkSession.restore({ values[it] as? Boolean ?: false }, { values[it] as? Long ?: 0L })
+        }
+        assertEquals(SinkSession(), restore(SinkSession()))
+        for (settings in variants) {
+            val active = SinkSession(settings.sinkCodecs)
+            val restored = restore(active)
+            assertEquals(active, restored)
+            assertEquals(SinkAction.NONE, restored.decide(SettingsRead.Available(settings), true, true, 200))
+            assertEquals(SinkAction.DISABLE, restored.decide(SettingsRead.Available(off), true, true, 200))
+        }
+        val waiting = restore(SinkSession(restartAt = 1500L))
+        assertEquals(1500L, waiting.retryAt(1400L, 1_000L))
+        assertEquals(1600L, waiting.retryAt(1500L, 100L))
+        assertEquals(1200L, waiting.retryAt(200L, 1_000L))
+        assertEquals(SinkAction.RETRY, waiting.decide(SettingsRead.Unavailable, true, false, 1400))
+        assertEquals(SinkAction.WAIT, waiting.decide(SettingsRead.Available(on), true, false, 1499))
+        assertEquals(SinkAction.ENABLE, waiting.decide(SettingsRead.Available(sbc), true, false, 1500))
+        assertEquals(SinkAction.NONE, waiting.decide(SettingsRead.Available(off), true, false, 1600))
+    }
+
+    @Test fun nativeConfigurationSkipsDuplicatesAndRetriesFailedCalls() {
+        val native = NativeConfiguration()
+        val calls = mutableListOf<CodecSettings>()
+        repeat(4) { native.apply(on.copy()) { calls.add(it) } }
+        assertTrue(runCatching { native.apply(off) { error("設定失敗") } }.isFailure)
+        native.apply(off) { calls.add(it) }
+        native.apply(off) { calls.add(it) }
+        native.apply(on) { calls.add(it) }
+        assertEquals(listOf(on, off, on), calls)
+    }
 }

@@ -11,7 +11,7 @@ vendor_build_id() {
 
 stock=/vendor/lib64/libbluetooth_audio_session_aidl.so
 target="$MODPATH/system$stock"
-patcher="$MODPATH/bin/patch_bt_audio_hal"
+patcher="$MODPATH/bin/codec_patcher"
 customize_hal() (
     hal_error() {
         ui_print "$1"
@@ -20,11 +20,11 @@ customize_hal() (
     [ -f "$stock" ] || hal_error "! Bluetooth Audio AIDL HAL が見つかりません。"
     mkdir -p "${target%/*}" || hal_error "! モジュールのディレクトリを作成できません。"
     chmod 0755 "$patcher" || hal_error "! パッチャーを準備できません。"
-    err=$("$patcher" "$stock" "$target" 2>&1) || {
+    err=$("$patcher" audio-hal "$stock" "$target" 2>&1) || {
         [ -n "$err" ] && ui_print "! $err"
         hal_error "! 非対応の Bluetooth Audio AIDL HAL です。純正 HAL は変更していません。"
     }
-    if "$patcher" --is-patched "$stock" >/dev/null 2>&1; then
+    if "$patcher" audio-hal --is-patched "$stock" >/dev/null 2>&1; then
         # 上書き時はマウント中の HAL と異なるハッシュだけを旧版から引き継ぐ。
         prev_sha=/data/adb/modules/galaxy_codec_tools_aptx_adaptive/stock.sha256
         mounted_sha=$(sha256sum "$stock") || hal_error "! マウント中の HAL のハッシュを計算できません。"

@@ -133,10 +133,11 @@ bool ensureCodec(const AacConfig &config) {
 }
 
 bool drain() {
+  int64_t timeoutUs = 2000;
   // 異常なデコーダーが形式変更を返し続けても、受信スレッドを占有しない。
   for (unsigned count = 0; count < 32; ++count) {
     AMediaCodecBufferInfo info{};
-    const auto index = AMediaCodec_dequeueOutputBuffer(decoder, &info, 2000);
+    const auto index = AMediaCodec_dequeueOutputBuffer(decoder, &info, timeoutUs);
     if (index == AMEDIACODEC_INFO_TRY_AGAIN_LATER)
       return true;
     if (index == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED ||
@@ -153,6 +154,9 @@ bool drain() {
       if (valid) {
         try {
           callback(buffer + offset, info.size);
+          // 入力と出力は一対一とは限らない。引き渡した PCM ごとに数え、残りは待たずに確認する。
+          decodedFrames.fetch_add(1, std::memory_order_relaxed);
+          timeoutUs = 0;
         } catch (...) {
           valid = false;
         }
@@ -204,7 +208,6 @@ bool decode(BtHdr *packet) {
         ++diag.requeuedAfterDrain;
       }
       if (!drain()) return drainFailed();
-      decodedFrames.fetch_add(1, std::memory_order_relaxed);
       return true;
     }
   }

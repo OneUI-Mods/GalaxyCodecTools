@@ -153,4 +153,26 @@ class ConfigStoreTest {
         assertTrue(read().fastSampleRateSwitch)
         assertFalse(read().lowLatencyMode)
     }
+
+    @Test fun lateCodecDiagnosticsCannotReplaceNewConnectionOrSettings() {
+        val reports = CodecReportGeneration()
+        val disconnected = reports.current
+        val connected = reports.advance()
+        val settingsChanged = reports.advance()
+        var stored = ""
+        for (generation in listOf(settingsChanged, connected, disconnected)) {
+            val accepted = reports.update(generation) {
+                stored = generation.toString()
+                true
+            }
+            assertEquals(generation == settingsChanged, accepted)
+        }
+        assertEquals(settingsChanged.toString(), stored)
+        val order = ReportOrder()
+        assertTrue(order.accept(12, 300))
+        assertFalse(order.accept(12, 100))
+        assertFalse(order.accept(12, 300))
+        assertTrue(order.accept(12, 400))
+        assertTrue(order.accept(13, 10))
+    }
 }

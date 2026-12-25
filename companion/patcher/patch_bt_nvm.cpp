@@ -118,9 +118,9 @@ void patchFile(const char *input, const char *output) {
 }
 
 #ifndef PATCHER_TEST
-int main(int argc, char **argv) {
+int run_patch_bt_nvm(int argc, char **argv) {
   if (argc != 3) {
-    std::fprintf(stderr, "使い方：patch_bt_nvm <入力> <出力> または patch_bt_nvm (--verify-only | --is-patched | --check-compatible) <入力>\n");
+    std::fprintf(stderr, "使い方：codec_patcher bt-nvm <入力> <出力> または codec_patcher bt-nvm (--verify-only | --is-patched | --check-compatible) <入力>\n");
     return 2;
   }
   try {

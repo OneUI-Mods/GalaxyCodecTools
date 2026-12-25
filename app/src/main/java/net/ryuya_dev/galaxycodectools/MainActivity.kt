@@ -71,9 +71,29 @@ class MainActivity : AppCompatActivity() {
     private val modulePending get() = pendingStage?.modulePending == true
     private val store by lazy { ConfigStore(this) }
     private val logs by lazy { DiagnosticLogStore(applicationContext) }
-    private var refreshLog: () -> Unit = {}
-    private val logObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var started = false
+    private var observingLog = false
+    private var logPreview: LogPreviewRefresh? = null
+    private val logObserver = object : ContentObserver(mainHandler) {
         override fun onChange(selfChange: Boolean) = refreshLog()
+    }
+
+    private fun refreshLog() {
+        if (started) logPreview?.request()
+    }
+
+    private fun observeLog() {
+        if (!started || observingLog || logPreview == null) return
+        contentResolver.registerContentObserver(ConfigProvider.LOGS, false, logObserver)
+        observingLog = true
+        refreshLog()
+    }
+
+    private fun stopLogPreview() {
+        if (observingLog) contentResolver.unregisterContentObserver(logObserver)
+        observingLog = false
+        logPreview?.cancel()
     }
     private val exportReport = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         if (uri != null) diagnosticTask(R.string.diagnostic_save_failed, {
@@ -160,8 +180,8 @@ class MainActivity : AppCompatActivity() {
         super.onStart()
         checkCompanionUpdate(automatic = true)
         store.reports.registerOnSharedPreferenceChangeListener(listener)
-        contentResolver.registerContentObserver(ConfigProvider.LOGS, false, logObserver)
-        refreshLog()
+        started = true
+        observeLog()
         if (navigation.selectedItemId == R.id.nav_diagnostics) {
             runCatching { contentResolver.notifyChange(ConfigProvider.REFRESH, null, 0) }
         }
@@ -172,7 +192,8 @@ class MainActivity : AppCompatActivity() {
         customEdits.flush()
         scroll.removeCallbacks(reminder)
         store.reports.unregisterOnSharedPreferenceChangeListener(listener)
-        contentResolver.unregisterContentObserver(logObserver)
+        started = false
+        stopLogPreview()
         super.onStop()
     }
 
@@ -186,7 +207,8 @@ class MainActivity : AppCompatActivity() {
     private fun show(tab: Int) {
         customEdits.flush()
         WindowCompat.getInsetsController(window, scroll).hide(Type.ime())
-        refreshLog = {}
+        stopLogPreview()
+        logPreview = null
         content.removeAllViews()
         val heading = when (tab) {
             R.id.nav_catalog -> R.string.catalog
@@ -394,7 +416,7 @@ class MainActivity : AppCompatActivity() {
                 crashGuard -> module.pill(R.string.status_protected, Tone.ERROR)
                 !supported -> module.pill(R.string.status_stopped, Tone.ERROR)
                 !master.isChecked || state == "disabled" -> module.pill(R.string.status_stopped, Tone.NEUTRAL)
-                !known || state == "waiting_api" || state == "waiting_library" ->
+                !known || state == "waiting_api" || state == "waiting_library" || state == "config_unavailable" ->
                     module.pill(R.string.status_waiting, Tone.NEUTRAL)
                 report.hookReady && state == "installed" -> module.pill(R.string.running, Tone.SECONDARY)
                 else -> module.pill(R.string.status_partial, Tone.ERROR)
@@ -952,16 +974,23 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val preview = panel.reportText()
-        refreshLog = {
-            diagnosticTask(R.string.diagnostic_read_failed, { logs.readLines() }) { lines ->
-                val recent = lines.takeLast(60)
-                count.text = if (lines.isEmpty()) getString(R.string.diagnostic_empty)
-                    else getString(R.string.diagnostic_count, lines.size, recent.size)
+        logPreview = LogPreviewRefresh(
+            schedule = { mainHandler.postDelayed(it, 120L) },
+            cancelScheduled = mainHandler::removeCallbacks,
+            execute = { diagnosticWorker.execute(it) },
+            cancelQueued = { diagnosticWorker.remove(it) },
+            dispatch = { mainHandler.post(it) },
+            read = { logs.preview() },
+        ) { result ->
+            if (isFinishing || isDestroyed) return@LogPreviewRefresh
+            result.onSuccess { (total, recent) ->
+                count.text = if (total == 0) getString(R.string.diagnostic_empty)
+                    else getString(R.string.diagnostic_count, total, recent.size)
                 preview.text = recent.joinToString("\n")
                 preview.isVisible = recent.isNotEmpty()
-            }
+            }.onFailure { message(R.string.diagnostic_read_failed) }
         }
-        refreshLog()
+        observeLog()
     }
 
     private fun requestQhs(enabled: Boolean) {

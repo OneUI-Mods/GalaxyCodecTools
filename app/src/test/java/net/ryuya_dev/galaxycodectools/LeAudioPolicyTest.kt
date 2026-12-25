@@ -153,8 +153,20 @@ class LeAudioPolicyTest {
         assertPreferred(HIGH_QUALITY, lc3.copy(bitsPerSample = BITS_PER_SAMPLE_24), lc3.copy(octetsPerFrame = 200))
         val range = lc3.copy(frameDuration = FRAME_7500, octetsPerFrame = 0, minOctetsPerFrame = 80, maxOctetsPerFrame = 155)
         assertPreferred(HIGH_QUALITY, range, lc3)
-        assertPreferred(HIGH_QUALITY, range.copy(octetsPerFrame = 100), lc3)
+        assertPreferred(HIGH_QUALITY, lc3, range.copy(octetsPerFrame = 100))
         assertPreferred(HIGH_QUALITY, lc3, lc3.copy(frameDuration = FRAME_7500))
+    }
+
+    @Test fun qualityComparesExpandedOctetsBeforeStoppingAtCurrent() {
+        val fixed = lc3.copy(octetsPerFrame = 100, maxOctetsPerFrame = 200)
+        val unspecified = lc3.copy(octetsPerFrame = 0)
+        for (values in listOf(listOf(fixed, unspecified, lc3), listOf(unspecified, lc3, fixed))) {
+            fun targets(current: LeAudioCodecSpec?) = selectPreferredOutputs(values, current, HIGH_QUALITY, false)
+                .map { it.octetsPerFrame }
+            assertEquals(listOf(155, 120, 100), targets(null))
+            assertEquals(listOf(155), targets(lc3))
+            assertEquals(emptyList<Int>(), targets(lc3.copy(octetsPerFrame = 155)))
+        }
     }
 
     @Test fun latencyPrioritizesShortFramesThen48kThenMoreOctets() {

@@ -22,32 +22,35 @@ for script in customize post-fs-data service apm qhs uninstall; do
         -e "s|^stock=/vendor/.*|stock=$root/stock|" \
         -e 's|system\$stock|system/target|' "module/$script.sh" > "$MODPATH/$script.sh"
 done
-cat > "$MODPATH/bin/patch_bt_audio_hal" <<'PATCH'
+cat > "$MODPATH/bin/codec_patcher" <<'PATCH'
 #!/bin/sh
-if [ "$1" = --verify-only ]; then
-    grep -q '^patched:' "$2"
-elif [ "$1" = --is-patched ]; then
-    grep -Eq '^(old|patched):' "$2"
-else
-    grep -Eq '^(stock|old|patched):' "$1" || exit 1
-    sed -E 's/^(stock|old):/patched:/' "$1" > "$2"
-fi
-PATCH
-cat > "$MODPATH/bin/patch_audio_policy" <<'PATCH'
-#!/bin/sh
-case "$1" in
-    --check-compatible) grep -Eq '^(apm|fast|partial):' "$2" ;;
-    --is-patched) grep -Eq '^(fast|partial):' "$2" ;;
-    --verify-only) grep -q '^fast:' "$2" ;;
-    *) grep -Eq '^(apm|fast|partial):' "$1" && sed -E 's/^(apm|partial):/fast:/' "$1" > "$2" ;;
-esac
-PATCH
-cat > "$MODPATH/bin/patch_bt_nvm" <<'PATCH'
-#!/bin/sh
-case "$1" in
-    --check-compatible) grep -Eq '^(nvm|qhs):' "$2" ;;
-    --is-patched|--verify-only) grep -q '^qhs:' "$2" ;;
-    *) [ ! -e "$root/patch_error" ] && sed 's/^nvm:/qhs:/' "$1" > "$2" ;;
+[ "$#" = 3 ] || exit 2
+command=$1
+shift
+case "$command" in
+    audio-hal)
+        if [ "$1" = --verify-only ]; then
+            grep -q '^patched:' "$2"
+        elif [ "$1" = --is-patched ]; then
+            grep -Eq '^(old|patched):' "$2"
+        else
+            grep -Eq '^(stock|old|patched):' "$1" || exit 1
+            sed -E 's/^(stock|old):/patched:/' "$1" > "$2"
+        fi ;;
+    audio-policy)
+        case "$1" in
+            --check-compatible) grep -Eq '^(apm|fast|partial):' "$2" ;;
+            --is-patched) grep -Eq '^(fast|partial):' "$2" ;;
+            --verify-only) grep -q '^fast:' "$2" ;;
+            *) grep -Eq '^(apm|fast|partial):' "$1" && sed -E 's/^(apm|partial):/fast:/' "$1" > "$2" ;;
+        esac ;;
+    bt-nvm)
+        case "$1" in
+            --check-compatible) grep -Eq '^(nvm|qhs):' "$2" ;;
+            --is-patched|--verify-only) grep -q '^qhs:' "$2" ;;
+            *) [ ! -e "$root/patch_error" ] && sed 's/^nvm:/qhs:/' "$1" > "$2" ;;
+        esac ;;
+    *) exit 2 ;;
 esac
 PATCH
 cat > "$root/bin/getprop" <<'PROP'
@@ -141,11 +144,15 @@ case "$1" in
         if [ "$3" = "$GALAXY_CODEC_APM_STOCK" ]; then cmp -s "$root/init_apm" "$4"
         elif [ "$3" = "${nvm:-}" ]; then cmp -s "$root/init_nvm" "$4"
         else cmp -s "$root/init_stock" "$4"; fi ;;
-    */patch_audio_policy)
-        if [ "$2" = "$GALAXY_CODEC_APM_STOCK" ]; then "$1" "$root/init_apm" "$3"
-        else "$1" "$2" "$root/init_apm"; fi ;;
-    */patch_bt_nvm) "$1" --verify-only "$root/init_nvm" ;;
-    */patch_bt_audio_hal) "$1" --verify-only "$root/init_stock" ;;
+    */codec_patcher)
+        case "$2" in
+            audio-policy)
+                if [ "$3" = "$GALAXY_CODEC_APM_STOCK" ]; then "$1" "$2" "$root/init_apm" "$4"
+                else "$1" "$2" "$3" "$root/init_apm"; fi ;;
+            bt-nvm) "$1" "$2" "$3" "$root/init_nvm" ;;
+            audio-hal) "$1" "$2" "$3" "$root/init_stock" ;;
+            *) exit 1 ;;
+        esac ;;
     *) exit 1 ;;
 esac
 NS

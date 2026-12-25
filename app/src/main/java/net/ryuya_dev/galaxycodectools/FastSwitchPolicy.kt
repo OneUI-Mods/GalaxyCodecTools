@@ -1,5 +1,18 @@
 package net.ryuya_dev.galaxycodectools
 
+// マスターと個別設定を同時に切り替えた際に、新旧の組み合わせで有効化しない。
+internal data class SystemAudioSettings(
+    val masterEnabled: Boolean = false,
+    val fastSampleRateSwitch: Boolean = true,
+    val keepHighQualityInVoip: Boolean = false,
+    val disableBluetoothMic: Boolean = false,
+) {
+    val fastSwitchEnabled get() = masterEnabled && fastSampleRateSwitch
+    val voipEnabled get() = masterEnabled && keepHighQualityInVoip
+    val micDisabled get() = masterEnabled && disableBluetoothMic
+    val routingEnabled get() = voipEnabled || micDisabled
+}
+
 /** A2DP の設定変更時に不要なミュートを抑え、再構成とミュート解除の待ち時間を短縮する。 */
 internal object FastSwitchPolicy {
     const val FAST_RECONFIG_DELAY_MS = 20

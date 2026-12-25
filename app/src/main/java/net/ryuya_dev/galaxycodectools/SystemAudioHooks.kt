@@ -336,22 +336,9 @@ internal fun formatSystemAudioState(
     (if (btMicOff || micPresets != "-") ";btMicOff=$btMicOff;micPresets=$micPresets" else "")
 
 internal class SystemAudioHooks(private val module: HookEntry, val loader: ClassLoader) {
-    // マスターと個別設定を同時に切り替えた際に、新旧の組み合わせで有効化しない。
-    private data class Settings(
-        val masterEnabled: Boolean = true,
-        val fastSampleRateSwitch: Boolean = true,
-        val keepHighQualityInVoip: Boolean = false,
-        val disableBluetoothMic: Boolean = false,
-    ) {
-        val fastSwitchEnabled get() = masterEnabled && fastSampleRateSwitch
-        val voipEnabled get() = masterEnabled && keepHighQualityInVoip
-        val micDisabled get() = masterEnabled && disableBluetoothMic
-        val routingEnabled get() = voipEnabled || micDisabled
-    }
-
     private val reloadGate = HotReloadGate { hookWarning("system.retire", it) }
     private val retired get() = reloadGate.isRetired
-    @Volatile private var settings = Settings()
+    @Volatile private var settings = SystemAudioSettings()
     @Volatile private var lastBroker = WeakReference<Any>(null)
     private var micPolicy: ((Any, Boolean, Boolean) -> BuiltinMicScope)? = null
     @Volatile private var micPreference: BuiltinMicPreference? = null
@@ -365,7 +352,7 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
     private val configChangeGuard = ConfigChangeGuard()
     private val pendingUnmuteDeadline = ThreadLocal<Long>()
     private val sync = SystemAudioSync(::reportState) { master, fast, keep, disableMic ->
-        settings = Settings(master, fast, keep, disableMic)
+        settings = SystemAudioSettings(master, fast, keep, disableMic)
         refreshMicPreference()
     }
 
@@ -405,8 +392,8 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
     fun install(previous: Bundle? = null, previousBroker: Any? = null) {
         reloadGate.track()
         // 再取得までの間も無効化された設定を尊重する。
-        settings = Settings(
-            previous?.getBoolean("masterEnabled", true) ?: true,
+        settings = SystemAudioSettings(
+            previous?.getBoolean("masterEnabled") == true,
             previous?.getBoolean("fastSampleRateSwitch", true) ?: true,
             previous?.getBoolean(KEEP_HIGH_QUALITY_IN_VOIP_KEY, false) ?: false,
             previous?.getBoolean(DISABLE_BLUETOOTH_MIC_KEY, false) ?: false,
@@ -555,8 +542,15 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
     }
 
     private fun register(id: String, method: Method, intercept: (Chain) -> Any?): Boolean = runCatching {
+        val brokerMethod = method.declaringClass.name == BROKER
         module.hook(method).setId(id).intercept { chain ->
-            reloadGate.invoke(chain) { intercept(chain) }
+            reloadGate.invoke(chain) {
+                if (settings.masterEnabled) intercept(chain) else {
+                    // 未同期時も後から録音経路を更新できるよう、純正の管理オブジェクトだけを覚える。
+                    if (brokerMethod) rememberBroker(chain.thisObject)
+                    chain.proceed()
+                }
+            }
         }
         ids.add(id)
     }.onFailure { hookWarning(id, it) }.isSuccess

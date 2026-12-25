@@ -245,4 +245,37 @@ class HeadsetPolicyTest {
         assertTrue(Machine.Connected::class.java.getDeclaredMethod("processMessage") in callers)
         assertTrue(headsetCallers(null, null).isEmpty())
     }
+
+    @Test fun lc3RestoresOnlySuccessfulChangesAndPreservesOriginalsAcrossReload() {
+        val overrides = Lc3Overrides<String>()
+        val stock = mutableMapOf("enabled" to 1, "disabled" to 0, "unset" to -2, "other" to 2)
+        val writes = mutableListOf<Pair<String, Boolean>>()
+        fun write(device: String, enabled: Boolean): Boolean {
+            writes.add(device to enabled)
+            stock[device] = if (enabled) 1 else 0
+            return true
+        }
+        assertTrue(overrides.sync(true, listOf("enabled", "disabled", "unset"), stock::get, ::write))
+        assertEquals(listOf("disabled" to true), writes)
+        assertFalse(overrides.sync(true, listOf("missing", "other"), stock::get, ::write))
+        assertTrue(overrides.sync(true, listOf("disabled"), { error("上書き後に再取得") }, ::write))
+        assertEquals(mapOf("disabled" to 0), overrides.snapshot())
+        val next = Lc3Overrides(overrides.snapshot())
+        assertTrue(next.sync(false, emptyList(), stock::get, ::write))
+        assertEquals("disabled" to false, writes.last())
+        assertEquals(3, writes.size)
+        assertFalse(next.hasChanges())
+        assertEquals(mapOf("enabled" to 1, "disabled" to 0, "unset" to -2, "other" to 2), stock)
+    }
+
+    @Test fun lc3PartialFailureRetainsOnlyOutstandingDevicesForRetry() {
+        val overrides = Lc3Overrides<Int>()
+        val devices = listOf(1, 2, 3)
+        assertFalse(overrides.sync(true, devices, { 0 }) { device, _ -> device != 2 })
+        assertEquals(mapOf(1 to 0, 3 to 0), overrides.snapshot())
+        assertFalse(overrides.sync(false, devices, { null }) { device, _ -> device != 3 })
+        assertEquals(mapOf(3 to 0), overrides.snapshot())
+        assertTrue(overrides.sync(false, emptyList(), { null }) { device, enabled -> device == 3 && !enabled })
+        assertFalse(overrides.hasChanges())
+    }
 }

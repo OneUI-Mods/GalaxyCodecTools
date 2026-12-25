@@ -1,5 +1,6 @@
 package net.ryuya_dev.galaxycodectools
 
+import java.util.concurrent.FutureTask
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -76,5 +77,62 @@ class FastSwitchPolicyTest {
         assertEquals(201 to true, send(enabled = false))
         for (delay in listOf(-1, 0, 1, 19, 20)) assertEquals(delay to true, send(delay = delay))
         for (delay in listOf(21, 201, 700)) assertEquals(20 to true, send(delay = delay))
+    }
+
+    @Test fun coldStartAndMasterOffLeaveStockAudioUntouched() {
+        val cold = SystemAudioSettings()
+        val disabled = cold.copy(keepHighQualityInVoip = true, disableBluetoothMic = true)
+        for (settings in listOf(cold, disabled)) {
+            assertFalse(settings.masterEnabled)
+            assertFalse(settings.routingEnabled)
+            assertFalse(policy.suppressConfigChangeMute(settings.fastSwitchEnabled, 11, 11))
+            assertEquals(100 to false, policy.shortenConfigChangeReturn(settings.fastSwitchEnabled, 2, 100, true))
+        }
+        val loaded = disabled.copy(masterEnabled = true)
+        assertTrue(loaded.fastSwitchEnabled)
+        assertTrue(loaded.routingEnabled)
+    }
+
+    @Test fun repeatedSyncFailuresBackOffUntilSuccessOrRetirement() {
+        val queue = ArrayDeque<Pair<Long, FutureTask<Unit>>>()
+        var retired = false
+        var available = false
+        var attempts = 0
+        var starts = 0
+        val loop = SystemSettingsRefresh(
+            retired = { retired },
+            exchange = { attempts++; available },
+            schedule = { delay, action -> FutureTask<Unit> { action() }.also { queue.addLast(delay to it) } },
+            onReady = { starts++ },
+        )
+        loop.refresh()
+        for (seconds in listOf(30L, 60L, 120L, 240L, 300L, 300L)) {
+            assertEquals(1, queue.size)
+            val (delay, task) = queue.removeFirst()
+            assertEquals(seconds * 1000, delay)
+            task.run()
+            task.get()
+            assertEquals(0, starts)
+        }
+        available = true
+        queue.removeFirst().second.run()
+        assertEquals(8, attempts)
+        assertTrue(queue.isEmpty())
+        assertEquals(1, starts)
+
+        available = false
+        loop.refresh()
+        assertEquals(30_000L, queue.first().first)
+        available = true
+        loop.refresh()
+        assertTrue(queue.removeFirst().second.isCancelled)
+        assertEquals(1, starts)
+        available = false
+        loop.refresh()
+        retired = true
+        val previous = attempts
+        queue.removeFirst().second.run()
+        assertEquals(previous, attempts)
+        assertTrue(queue.isEmpty())
     }
 }

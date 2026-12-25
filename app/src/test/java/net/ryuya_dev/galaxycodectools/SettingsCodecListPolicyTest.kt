@@ -48,6 +48,18 @@ class SettingsCodecListPolicyTest {
         assertEquals(9, SettingsCodecListPolicy.codecIndex(4345329151L, "SSC UHQ"))
     }
 
+    @Test fun dialogTypesAreReadyBeforeFirstUpdateAfterReload() {
+        val all = setOf("masterEnabled", "unlockAptxAdaptive", "adaptiveReady", "unlockAptxLl", "aptxLlReady")
+        for (disabled in all + "none") {
+            val enabled = all - disabled
+            val current = DialogCodecTypes.read(enabled::contains)
+            assertEquals(disabled !in setOf("masterEnabled", "unlockAptxAdaptive", "adaptiveReady"), current.adaptive)
+            assertEquals(disabled !in setOf("masterEnabled", "unlockAptxLl", "aptxLlReady"), current.aptxLl)
+            assertEquals(current, DialogCodecTypes.restore(current.save()))
+        }
+        assertEquals(DialogCodecTypes(), DialogCodecTypes.restore(null))
+    }
+
     @Test fun standardOrder() {
         val plan = plan()
         assertEquals(standard.map { it.second }, plan.entries)
@@ -111,5 +123,22 @@ class SettingsCodecListPolicyTest {
         assertEquals("2902513663", plan.activeValue)
         assertEquals(true, plan.enabled[4])
         assertEquals(false, plan(standard + adaptive).enabled[4])
+    }
+
+    @Test fun ldacMatchesBothRepresentationsAndReturnsFirstLocalIdIntact() {
+        val signed = -1442763265L
+        val unsigned = 2852204031L
+        val lhdc = 327307049727L
+        val distinct = unsigned + (1L shl 32)
+        for ((local, remote) in listOf(signed to unsigned, unsigned to signed)) {
+            val result = plan(listOf(local to "LDAC", remote to "別名", lhdc to "LHDC", distinct to "別形式"),
+                setOf(remote, lhdc), remote to "LDAC")
+            assertEquals(listOf(local, lhdc, distinct).map { it.toString() }, result.entryValues)
+            assertEquals(listOf(true, true, false), result.enabled)
+            assertEquals(local.toString(), result.activeValue)
+            assertEquals("LDAC", result.summary)
+        }
+        assertEquals(-1L, SettingsCodecListPolicy.comparisonId(-1L))
+        assertEquals(lhdc, SettingsCodecListPolicy.comparisonId(lhdc))
     }
 }

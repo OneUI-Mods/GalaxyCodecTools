@@ -251,9 +251,12 @@ class LicensesActivity : AppCompatActivity() {
         LicenseEntry("com.google.android.material:material", "Material Components", "Apache-2.0", "1.14.0") {
             readAsset("apache.txt")
         },
-        LicenseEntry("org.luckypray:dexkit", "DexKit", "Apache-2.0", "2.3.0") { readAsset("apache.txt") },
-        LicenseEntry("org.jetbrains.kotlin:kotlin-stdlib", "Kotlin", "Apache-2.0", "2.4.21") {
+        LicenseEntry("org.luckypray:dexkit", "DexKit", "Apache-2.0", "2.3.1") { readAsset("apache.txt") },
+        LicenseEntry("org.jetbrains.kotlin:kotlin-stdlib", "Kotlin", "Apache-2.0", "2.5.0") {
             readAsset("kotlin.txt")
+        },
+        LicenseEntry("dev.ryuya.xposedkit:xposed-runtime-kit", "xposed-runtime-kit", "MIT", "0.2.2") {
+            readAsset("xposed-runtime-kit.txt")
         },
         LicenseEntry("io.github.libxposed:api", "libxposed API", "Apache-2.0", "102.0.0",
             getString(R.string.compile_only)) { readAsset("apache.txt") },

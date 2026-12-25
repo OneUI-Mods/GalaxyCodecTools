@@ -32,6 +32,35 @@ internal object DiagnosticText {
         .map(::line).filter { it.isNotBlank() }.take(LIMIT).toList().asReversed()
 }
 
+internal data class LogPreview(val total: Int, val lines: List<String>)
+
+// 表示用には直近の行だけを残し、世代交代時に旧ファイルの行を除く。
+private class RecentLog {
+    private val lines = ArrayDeque<String>(60)
+    private var previous = 0
+    private var active = 0
+
+    fun rotate() {
+        while (lines.size > active) lines.removeFirst()
+        previous = active
+        active = 0
+    }
+
+    fun add(raw: String) {
+        val line = DiagnosticText.line(raw)
+        if (line.isBlank()) return
+        if (lines.size == 60) lines.removeFirst()
+        lines.addLast(line)
+        active++
+    }
+
+    fun preview(summary: String?): LogPreview {
+        val total = previous + active + if (summary == null) 0 else 1
+        val recent = if (summary == null) lines.toList() else lines.takeLast(59) + summary
+        return LogPreview(minOf(total, DiagnosticText.LIMIT), recent)
+    }
+}
+
 // 同じプロセスのプロバイダーと画面が別インスタンスでも書き込みを直列化する。
 internal class DiagnosticLogStore(
     private val file: File,
@@ -57,6 +86,7 @@ internal class DiagnosticLogStore(
     }
 
     private class State {
+        var recent: RecentLog? = null
         var bytes = -1L
         var lines = 0
         var last: Event? = null
@@ -98,6 +128,7 @@ internal class DiagnosticLogStore(
             try {
                 legacyTemp.outputStream().buffered().use { out -> tail.forEach { out.write(it) } }
                 move(legacyTemp, file)
+                state.recent = null
             } finally {
                 legacyTemp.delete()
             }
@@ -118,14 +149,23 @@ internal class DiagnosticLogStore(
         initialize()
         val bytes = encode(line)
         if (state.lines >= maxActiveLines || state.bytes + bytes.size > maxActiveBytes) {
-            if (file.exists()) move(file, previous)
+            if (file.exists()) {
+                move(file, previous)
+                state.recent?.rotate()
+            }
             state.lines = 0
             state.bytes = 0
         }
         val before = state.bytes
         // 追記に失敗した場合は、次回だけ実ファイルから再集計する。
         state.bytes = -1
-        file.appendBytes(bytes)
+        try {
+            file.appendBytes(bytes)
+            state.recent?.add(String(bytes, 0, bytes.size - 1, Charsets.UTF_8))
+        } catch (error: Throwable) {
+            state.recent = null
+            throw error
+        }
         state.bytes = before + bytes.size
         state.lines++
     }
@@ -148,6 +188,16 @@ internal class DiagnosticLogStore(
         true
     }
 
+    fun preview(): LogPreview = synchronized(state) {
+        val recent = state.recent ?: RecentLog().also {
+            if (previous.exists()) previous.forEachLine(action = it::add)
+            it.rotate()
+            if (file.exists()) file.forEachLine(action = it::add)
+            state.recent = it
+        }
+        recent.preview(if (state.suppressedCount > 0) state.summary() else null)
+    }
+
     fun readLines(): List<String> = synchronized(state) {
         DiagnosticText.trim(buildList {
             if (previous.exists()) addAll(previous.readLines())
@@ -157,6 +207,7 @@ internal class DiagnosticLogStore(
     }
 
     fun clear() = synchronized(state) {
+        state.recent = null
         state.bytes = -1
         state.lines = 0
         state.last = null
@@ -165,12 +216,65 @@ internal class DiagnosticLogStore(
         for (path in listOf(file, previous, legacyTemp)) Files.deleteIfExists(path.toPath())
     }
 
-    fun size() = readLines().size
+    fun size() = preview().total
 
     private companion object {
         val ALLOWED_LEVELS = setOf("I", "W", "E")
         val ALLOWED_SOURCES = setOf("APP", "BT", "SETTINGS", "SYSTEM")
         val states = mutableMapOf<String, State>()
+    }
+}
+
+// メインスレッドで通知をまとめる。読み取り中に届いた変更は完了後に一度だけ反映する。
+internal class LogPreviewRefresh(
+    private val schedule: (Runnable) -> Unit,
+    private val cancelScheduled: (Runnable) -> Unit,
+    private val execute: (Runnable) -> Unit,
+    private val cancelQueued: (Runnable) -> Unit,
+    private val dispatch: (Runnable) -> Unit,
+    private val read: () -> LogPreview,
+    private val display: (Result<LogPreview>) -> Unit,
+) {
+    private var scheduled = false
+    private var dirty = false
+    @Volatile private var current: Runnable? = null
+
+    private inner class Read : Runnable {
+        override fun run() {
+            if (current !== this) return
+            val result = runCatching(read)
+            dispatch {
+                if (current !== this) return@dispatch
+                current = null
+                display(result)
+                if (dirty) request()
+            }
+        }
+    }
+
+    private val start = Runnable {
+        scheduled = false
+        dirty = false
+        val work = Read()
+        current = work
+        execute(work)
+    }
+
+    fun request() {
+        if (current != null) dirty = true
+        else if (!scheduled) {
+            scheduled = true
+            schedule(start)
+        }
+    }
+
+    fun cancel() {
+        if (scheduled) cancelScheduled(start)
+        scheduled = false
+        dirty = false
+        val work = current
+        current = null
+        if (work != null) cancelQueued(work)
     }
 }
 

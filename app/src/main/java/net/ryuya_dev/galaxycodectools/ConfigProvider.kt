@@ -100,7 +100,7 @@ class ConfigProvider : ContentProvider() {
                 if (SystemClock.elapsedRealtime() < deadline) Bundle.EMPTY else null
             }
             "read" -> store.read().apply {
-                if (uid == Process.SYSTEM_UID) {
+                if (uid == Process.SYSTEM_UID && callingPackage == "com.android.settings") {
                     val report = store.snapshot()
                     val status = report.status
                     putBoolean("aptxLlReady", status["aptx_ll_ready"] == "1" &&
@@ -113,7 +113,8 @@ class ConfigProvider : ContentProvider() {
             "report" -> {
                 // 外部からの Bluetooth 報告では他プロセスの状態を変更させない。
                 val report = Snapshot.from(extras ?: return null)
-                store.report(if (uid == Process.myUid()) report else report.copy(settingsState = "", systemState = ""))
+                store.report(if (uid == Process.myUid()) report else report.copy(settingsState = "", systemState = ""),
+                    extras.getLong(REPORT_SEQUENCE))
                 Bundle.EMPTY
             }
             else -> null

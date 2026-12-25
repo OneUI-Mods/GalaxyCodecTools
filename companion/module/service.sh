@@ -4,7 +4,8 @@ PATH="/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:$PATH"
 MODDIR=${0%/*}
 stock=/vendor/lib64/libbluetooth_audio_session_aidl.so
 target="$MODDIR/system$stock"
-patcher="$MODDIR/bin/patch_bt_audio_hal"
+patcher="$MODDIR/bin/codec_patcher"
+patch_command=audio-hal
 log=/data/adb/galaxy_codec_tools_aptx_ad.log
 if [ -f "$log" ] && [ "$(wc -c < "$log" | tr -d '[:space:]')" -ge 65536 ]; then
     mv -f "$log" "$log.prev"
@@ -53,7 +54,7 @@ run_in_init_ns() {
 
 verify_mount() {
     run_in_init_ns cmp -s "$stock" "$target" &&
-        run_in_init_ns "$patcher" --verify-only "$stock" >/dev/null 2>&1
+        run_in_init_ns "$patcher" "$patch_command" --verify-only "$stock" >/dev/null 2>&1
 }
 
 # maps は候補の列挙にだけ使い、実際に読み込まれたファイルをリンク越しに検証する。
@@ -79,12 +80,12 @@ check_mapping() {
         if [ "$result" = 1 ]; then
             # 同名の別ライブラリや、照合中にアクセスできなくなった APM は再起動の根拠にしない。
             if [ "$process_name" = audioserver ]; then
-                "$patcher" --check-compatible "$entry" >/dev/null 2>&1 || continue
+                "$patcher" "$patch_command" --check-compatible "$entry" >/dev/null 2>&1 || continue
             fi
             mapping=unpatched
             return
         fi
-        "$patcher" --verify-only "$entry" >/dev/null 2>&1 || continue
+        "$patcher" "$patch_command" --verify-only "$entry" >/dev/null 2>&1 || continue
         mapping=verified
     done
 }
@@ -156,7 +157,7 @@ verify_processes() {
 
 verify_hal() (
     # 置換元を確認してから、サービスを起動する init と同じ名前空間で照合する。
-    [ -f "$target" ] && "$patcher" --verify-only "$target" >/dev/null 2>&1 ||
+    [ -f "$target" ] && "$patcher" "$patch_command" --verify-only "$target" >/dev/null 2>&1 ||
         fail_hal patch_failed "パッチ済み HAL が存在しないか不正です"
     if ! verify_mount; then
         if ! cmp -s "$stock" "$target" && { [ -d /data/adb/ksu ] || [ -d /data/adb/ap ]; } &&

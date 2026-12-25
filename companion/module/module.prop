@@ -1,6 +1,6 @@
 id=galaxy_codec_tools_aptx_adaptive
 name=Galaxy Codec Tools - aptX Adaptive HAL Companion
-version=v0.3.24
-versionCode=33
+version=v0.3.31
+versionCode=34
 author=ryuya-dev
 description=Enables aptX Adaptive (R2.1 / R2.2) and LDAC offload quality modes in the Bluetooth Audio HAL, plus faster kHz switching via an AudioPolicyManager (APM) patch. Optional QHS NVM overlay for aptX Lossless.

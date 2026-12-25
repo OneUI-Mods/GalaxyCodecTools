@@ -122,7 +122,7 @@ internal object LeAudioPolicy {
             else -> 0
         }
     }.thenBy { it.sampleRate }.thenBy { it.bitsPerSample }
-        .thenBy { maxOf(it.octetsPerFrame, it.maxOctetsPerFrame) }
+        .thenBy { it.octetsPerFrame }
         .thenBy { it.frameDuration == FRAME_10000 }
 
     private val latency = compareBy<LeAudioCodecSpec> {
@@ -132,7 +132,7 @@ internal object LeAudioPolicy {
             else -> 0
         }
     }.thenBy { it.sampleRate == SAMPLE_RATE_48000 }
-        .thenBy { maxOf(it.octetsPerFrame, it.maxOctetsPerFrame) }
+        .thenBy { it.octetsPerFrame }
 
     // 能力が複数ビットで通知された場合は、同じ候補の範囲内で要求値を一つに絞る。
     private fun LeAudioCodecSpec.resolve(mode: LeAudioMode, preferredFrame: Int = 0): LeAudioCodecSpec {
@@ -188,15 +188,14 @@ internal object LeAudioPolicy {
             // 能力のビット列を単一のレートに解決した後で、低遅延時の下限を適用する。
             mode != LeAudioMode.LOW_LATENCY || current == null || current.sampleRate <= 0 ||
                 it.sampleRate >= current.sampleRate
+        }.flatMap { spec ->
+            // 固定値と未指定の候補を混在させても、実際に要求するバイト数で比較する。
+            spec.frameOctets(mode).map { spec.copy(priority = CODEC_PRIORITY_HIGHEST, octetsPerFrame = it) }
         }.sortedWith(order.reversed())
         return buildList {
-            for (spec in ordered) {
-                for (octets in spec.frameOctets(mode)) {
-                    val target = spec.copy(priority = CODEC_PRIORITY_HIGHEST, octetsPerFrame = octets)
-                    // 現在の構成に達したら、それ自身もそれより低い候補も送らない。
-                    if (target.matchesCurrent(current)) return@buildList
-                    if (none { target.matchesCurrent(it) }) add(target)
-                }
+            for (target in ordered) {
+                if (target.matchesCurrent(current)) break
+                if (none { target.matchesCurrent(it) }) add(target)
             }
         }
     }

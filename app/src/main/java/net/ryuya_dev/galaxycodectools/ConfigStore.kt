@@ -5,6 +5,21 @@ import android.os.Bundle
 import android.os.Process
 import androidx.lifecycle.MutableLiveData
 
+internal const val REPORT_SEQUENCE = "reportSequence"
+
+// 同じ Bluetooth プロセスから並行して届いた報告は生成時の順番で受け付ける。
+internal class ReportOrder {
+    private var pid = 0
+    private var latest = 0L
+
+    fun accept(process: Int, sequence: Long): Boolean {
+        if (process == pid && sequence > 0 && sequence <= latest) return false
+        if (process != pid || sequence > 0) latest = sequence
+        pid = process
+        return true
+    }
+}
+
 internal const val RESET_EPOCH = "guard_reset_epoch"
 
 // 再生診断はネイティブ状態の末尾にまとめ、通常の保存とログ追記から除外する。
@@ -181,21 +196,28 @@ internal class ConfigStore(context: Context) {
     private val prefs = storage.getSharedPreferences("codec_settings", Context.MODE_PRIVATE)
     val reports = storage.getSharedPreferences("codec_diagnostics", Context.MODE_PRIVATE)
 
-    fun read() = Bundle().apply {
-        val values = prefs.all
-        val s = settingsFrom(bundleOfValues(values))
-        s.writeSettings(::putBoolean, ::putString, ::putInt)
-        putLong(RESET_EPOCH, values[RESET_EPOCH] as? Long ?: 0L)
+    // 設定アプリ用の追記が他の呼び出し元に混ざらないよう、基本設定は複製して返す。
+    fun read() = synchronized(prefs) {
+        val data = cachedSettings ?: Bundle().apply {
+            val values = prefs.all
+            settingsFrom(bundleOfValues(values)).writeSettings(::putBoolean, ::putString, ::putInt)
+            putLong(RESET_EPOCH, values[RESET_EPOCH] as? Long ?: 0L)
+        }.also { cachedSettings = it }
+        Bundle(data)
     }
 
-    fun save(s: CodecSettings) {
+    fun save(s: CodecSettings) = synchronized(prefs) {
         val editor = prefs.edit()
         s.writeSettings(editor::putBoolean, editor::putString, editor::putInt)
         editor.apply()
+        cachedSettings = null
     }
 
     fun reset() = synchronized(reports) {
-        prefs.edit().putLong(RESET_EPOCH, prefs.getLong(RESET_EPOCH, 0L) + 1).apply()
+        synchronized(prefs) {
+            prefs.edit().putLong(RESET_EPOCH, prefs.getLong(RESET_EPOCH, 0L) + 1).apply()
+            cachedSettings = null
+        }
         if (reports.getString("settingsState", "") == "crash_guard") {
             reports.edit().remove("settingsState").apply()
         }
@@ -206,6 +228,8 @@ internal class ConfigStore(context: Context) {
 
     // プロバイダーと画面は同一プロセス。直近の再生診断はメモリからだけ画面と手動出力に渡す。
     companion object {
+        private var cachedSettings: Bundle? = null
+        private val reportOrder = ReportOrder()
         private var liveReport: Snapshot? = null
         val playbackUpdates = MutableLiveData<Unit>()
     }
@@ -226,7 +250,8 @@ internal class ConfigStore(context: Context) {
         if (reports.getString("systemState", "") != state) reports.edit().putString("systemState", state).apply()
     }
 
-    fun report(report: Snapshot) = synchronized(reports) {
+    fun report(report: Snapshot, sequence: Long = 0L) = synchronized(reports) {
+        if (!reportOrder.accept(report.pid, sequence)) return@synchronized
         val previous = storedSnapshot()
         // Bluetooth 側から省略される設定アプリの状態は保存済みの値を維持する。
         val current = report.copy(

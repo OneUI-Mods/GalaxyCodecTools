@@ -13,7 +13,7 @@ vendor_build_id() {
 
 stock=/vendor/lib64/libbluetooth_audio_session_aidl.so
 target="$MODDIR/system$stock"
-patcher="$MODDIR/bin/patch_bt_audio_hal"
+patcher="$MODDIR/bin/codec_patcher"
 log=/data/adb/galaxy_codec_tools_aptx_ad.log
 if [ -f "$log" ] && [ "$(wc -c < "$log" | tr -d '[:space:]')" -ge 65536 ]; then
     mv -f "$log" "$log.prev"
@@ -35,7 +35,7 @@ prepare_hal() (
 
     [ -f "$stock" ] || fallback
     vendor_fp=$(vendor_build_id)
-    if "$patcher" --is-patched "$stock" >/dev/null 2>&1; then
+    if "$patcher" audio-hal --is-patched "$stock" >/dev/null 2>&1; then
         # マウント済みの HAL を純正として記録せず、旧版が誤記録したハッシュだけを消す。
         if [ -f "$MODDIR/stock.sha256" ]; then
             mounted_sha=$(sha256sum "$stock") || fallback
@@ -59,15 +59,15 @@ prepare_hal() (
             fi
         fi
         echo "HAL の先行マウントを検出したため純正ハッシュを維持します"
-        if ! "$patcher" --verify-only "$target" >/dev/null 2>&1; then
-            "$patcher" "$stock" "$target" || fallback
+        if ! "$patcher" audio-hal --verify-only "$target" >/dev/null 2>&1; then
+            "$patcher" audio-hal "$stock" "$target" || fallback
         fi
     else
         # マウント前に純正 HAL の更新と置換ファイルの破損を検出する。
         sha256sum "$stock" > "$MODDIR/stock.sha256.tmp" || fallback
         if ! cmp -s "$MODDIR/stock.sha256.tmp" "$MODDIR/stock.sha256" ||
-           ! "$patcher" --verify-only "$target" >/dev/null 2>&1; then
-            "$patcher" "$stock" "$target" || fallback
+           ! "$patcher" audio-hal --verify-only "$target" >/dev/null 2>&1; then
+            "$patcher" audio-hal "$stock" "$target" || fallback
         fi
         mv -f "$MODDIR/stock.sha256.tmp" "$MODDIR/stock.sha256" || fallback
         if [ -n "$vendor_fp" ]; then

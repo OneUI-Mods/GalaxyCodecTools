@@ -168,4 +168,58 @@ class DiagnosticLogStoreTest {
         repeat(4) { store.append("I", "APP", "index", "$it") }
         assertEquals(listOf("1", "2", "3"), store.readLines().map { it.substringAfterLast(" | ") })
     }
+
+    @Test fun previewTracksSharedWritesRotationsSuppressionAndClear() {
+        val file = folder.newFile("preview.log")
+        file.writeText("初期状態\n")
+        val reader = DiagnosticLogStore(file, maxActiveLines = 35)
+        val writer = DiagnosticLogStore(file, maxActiveLines = 35)
+        fun verify() {
+            val full = reader.readLines()
+            assertEquals(LogPreview(full.size, full.takeLast(60)), reader.preview())
+        }
+        verify()
+        repeat(150) {
+            writer.append("I", "BT", "update", it.toString())
+            verify()
+        }
+        assertFalse(writer.append("I", "BT", "update", "149"))
+        assertTrue(reader.preview().lines.last().endsWith("(suppressed=1)"))
+        writer.append("I", "BT", "update", "150")
+        verify()
+        writer.clear()
+        assertEquals(LogPreview(0, emptyList()), reader.preview())
+    }
+
+    @Test fun refreshCoalescesBurstsAndCancelsQueuedOrStaleResults() {
+        val timers = ArrayDeque<Runnable>()
+        val work = ArrayDeque<Runnable>()
+        val results = ArrayDeque<Runnable>()
+        var displays = 0
+        val refresh = LogPreviewRefresh(timers::addLast, timers::remove, work::addLast, work::remove,
+            results::addLast, { LogPreview(0, emptyList()) }, { displays++ })
+        repeat(100) { refresh.request() }
+        assertEquals(1, timers.size)
+        timers.removeFirst().run()
+        repeat(100) { refresh.request() }
+        assertEquals(1, work.size)
+        work.removeFirst().run()
+        results.removeFirst().run()
+        assertEquals(1, displays)
+        assertEquals(1, timers.size)
+        refresh.cancel()
+        assertTrue(timers.isEmpty())
+        refresh.request()
+        timers.removeFirst().run()
+        refresh.cancel()
+        assertTrue(work.isEmpty())
+        refresh.request()
+        timers.removeFirst().run()
+        work.removeFirst().run()
+        refresh.cancel()
+        refresh.request()
+        results.removeFirst().run()
+        assertEquals(1, displays)
+        assertEquals(1, timers.size)
+    }
 }

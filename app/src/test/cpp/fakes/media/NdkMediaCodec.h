@@ -15,13 +15,16 @@ struct AMediaCodecBufferInfo {
   uint32_t flags;
 };
 struct AMediaCodec {
-  bool started{}, changed{}, queued{};
+  bool started{}, changed{};
+  int queued{};
   std::array<uint8_t, 6> input{};
   std::array<uint8_t, 6> output{0, 0, 1, 2, 3, 4};
 };
 namespace fake {
 inline AMediaFormat format;
 inline int busyInputs{}, retries{}, drains{};
+inline int outputCount{1}, outputSize{4}, lastTimeout{};
+inline uint32_t outputFlags{};
 inline int starts{}, stops{}, flushes{}, releases{}, callbacks{};
 inline bool unavailable{}, invalidOutput{}, shortInput{}, failStart{};
 }
@@ -73,11 +76,11 @@ inline int AMediaCodec_queueInputBuffer(AMediaCodec *codec, size_t index, int of
                                         uint64_t, int flags) {
   constexpr std::array<uint8_t, 6> frame{0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c};
   assert(index == 1 && offset == 0 && length == frame.size() && codec->input == frame && !flags);
-  codec->queued = true;
+  codec->queued = fake::outputCount;
   return AMEDIA_OK;
 }
 inline int AMediaCodec_dequeueOutputBuffer(AMediaCodec *codec, AMediaCodecBufferInfo *info, int timeout) {
-  assert(timeout == 2000);
+  fake::lastTimeout = timeout;
   ++fake::drains;
   if (codec->changed) {
     codec->changed = false;
@@ -85,7 +88,7 @@ inline int AMediaCodec_dequeueOutputBuffer(AMediaCodec *codec, AMediaCodecBuffer
   }
   if (!codec->queued)
     return AMEDIACODEC_INFO_TRY_AGAIN_LATER;
-  *info = {2, fake::invalidOutput ? 5 : 4, 0, 0};
+  *info = {2, fake::invalidOutput ? 5 : fake::outputSize, 0, fake::outputFlags};
   return 3;
 }
 inline uint8_t *AMediaCodec_getOutputBuffer(AMediaCodec *codec, size_t index, size_t *capacity) {
@@ -95,7 +98,7 @@ inline uint8_t *AMediaCodec_getOutputBuffer(AMediaCodec *codec, size_t index, si
 }
 inline int AMediaCodec_releaseOutputBuffer(AMediaCodec *codec, size_t index, bool render) {
   assert(index == 3 && !render && codec->queued);
-  codec->queued = false;
+  --codec->queued;
   ++fake::releases;
   return AMEDIA_OK;
 }

@@ -7,11 +7,50 @@ import android.os.Binder
 import android.os.Bundle
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.Future
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+
+/** 失敗回数にかかわらず、成功するまで上限の間隔で再試行する。 */
+internal class SyncBackoff(private val firstMs: Long, private val limitMs: Long) {
+    private var next = firstMs
+
+    fun delayMs(): Long = next.also { next = minOf(next * 2, limitMs) }
+    fun reset() { next = firstMs }
+}
+
+/** 起動時と設定変更時の取得を同じキューに載せ、成功後は古い予約を取り消す。 */
+internal class SystemSettingsRefresh(
+    private val retired: () -> Boolean,
+    private val exchange: () -> Boolean,
+    private val schedule: (Long, () -> Unit) -> Future<*>?,
+    private val onReady: () -> Unit,
+) {
+    private val backoff = SyncBackoff(30_000L, 300_000L)
+    private var retry: Future<*>? = null
+    private var ready = false
+
+    fun refresh() {
+        retry?.cancel(false)
+        retry = null
+        if (retired()) return
+        if (!exchange()) {
+            if (!retired()) retry = schedule(backoff.delayMs()) {
+                retry = null
+                refresh()
+            }
+            return
+        }
+        backoff.reset()
+        if (ready || retired()) return
+        onReady()
+        ready = true
+    }
+}
 
 /** システム起動中の設定取得と正常起動の確定を音声処理から分離する。 */
 internal class SystemAudioSync(
@@ -20,6 +59,10 @@ internal class SystemAudioSync(
 ) {
     @Volatile private var retired = false
     private var blocked = false
+    private val settingsRefresh = SystemSettingsRefresh(
+        retired = { retired }, exchange = { sync(readSettings = true) },
+        schedule = ::schedule, onReady = ::startReporting,
+    )
     private val reportRequested = AtomicLong()
     private val refreshQueued = AtomicBoolean()
     private val scheduler = Executors.newSingleThreadScheduledExecutor { task ->
@@ -40,27 +83,27 @@ internal class SystemAudioSync(
     fun start(blocked: Boolean) {
         this.blocked = blocked
         // AMS が利用可能になるまで、ヒットがあってもプロバイダーには触れない。
-        schedule(25_000L) { initialSync(retry = true) }
+        schedule(25_000L, settingsRefresh::refresh)
         if (!blocked) schedule(SystemServerCrashGuard.HEALTHY_DELAY_MS) {
             SystemServerCrashGuard.markHealthy()
         }
     }
 
-    private fun schedule(delayMs: Long, action: () -> Unit) {
+    private fun schedule(delayMs: Long, action: () -> Unit) = try {
         scheduler.schedule({
             if (!retired) runCatching(action).onFailure { hookWarning("system_task", it) }
         }, delayMs, TimeUnit.MILLISECONDS)
+    } catch (error: RejectedExecutionException) {
+        if (!retired) throw error
+        null
     }
 
-    private fun initialSync(retry: Boolean) {
-        if (!sync(readSettings = true)) {
-            if (retry && !retired) schedule(30_000L) { initialSync(retry = false) }
-            return
-        }
+    private fun startReporting() {
         if (blocked || retired) return
-        // 送信と構成変更をまとめて報告する。変化がない間は IPC を発生させない。
         scheduler.scheduleWithFixedDelay({
-            if (!retired && reportRequested.getAndSet(0L) != 0L) sync(readSettings = false)
+            if (!retired && reportRequested.getAndSet(0L) != 0L && !sync(readSettings = false)) {
+                reportRequested.set(1L)
+            }
         }, 5L, 5L, TimeUnit.SECONDS)
     }
 
@@ -74,7 +117,7 @@ internal class SystemAudioSync(
         // 設定変更通知は報告の間隔を待たずに反映する。
         if (refreshQueued.compareAndSet(false, true)) schedule(0L) {
             refreshQueued.set(false)
-            sync(readSettings = true)
+            settingsRefresh.refresh()
         }
     }
 
@@ -103,14 +146,19 @@ internal class SystemAudioSync(
         client.use {
             if (retired || Thread.currentThread().isInterrupted) return false
             if (readSettings) {
-                // 初回の接続成功時に監視を開始し、読み取り中の設定変更も取りこぼさない。
-                if (observed.get() == null) runCatching {
+                fun read() = it.call("read", null, null)?.takeIf { data -> data.containsKey("masterEnabled") }
+                var data = read() ?: return false
+                if (retired || Thread.currentThread().isInterrupted) return false
+                if (observed.get() == null) {
                     resolver.registerContentObserver(ConfigProvider.REFRESH, false, observer)
                     observed.set(resolver)
-                    if (retired) unregister()
-                }.onFailure { error -> hookWarning("system_observer", error) }
-                if (retired || Thread.currentThread().isInterrupted) return false
-                val data = it.call("read", null, null) ?: return false
+                    if (retired) {
+                        unregister()
+                        return false
+                    }
+                    // 初回の読み取りと監視開始の間の変更も拾う。
+                    data = read() ?: return false
+                }
                 if (retired || Thread.currentThread().isInterrupted) return false
                 val reset = SystemServerCrashGuard.syncResetEpoch(resetEpoch = data.getLong(RESET_EPOCH))
                 if (blocked && reset) {
@@ -119,7 +167,7 @@ internal class SystemAudioSync(
                     return true
                 }
                 if (!blocked) applySettings(
-                    data.getBoolean("masterEnabled", true), data.getBoolean("fastSampleRateSwitch", true),
+                    data.getBoolean("masterEnabled"), data.getBoolean("fastSampleRateSwitch", true),
                     data.getBoolean(KEEP_HIGH_QUALITY_IN_VOIP_KEY, false),
                     data.getBoolean(DISABLE_BLUETOOTH_MIC_KEY, false))
             }

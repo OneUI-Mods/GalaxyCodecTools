@@ -20,12 +20,30 @@ import java.lang.reflect.Modifier
 import java.util.WeakHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 
+internal data class DialogCodecTypes(val adaptive: Boolean = false, val aptxLl: Boolean = false) {
+    fun save() = booleanArrayOf(adaptive, aptxLl)
+
+    companion object {
+        fun restore(values: BooleanArray?) =
+            DialogCodecTypes(values?.getOrNull(0) == true, values?.getOrNull(1) == true)
+
+        fun read(enabled: (String) -> Boolean): DialogCodecTypes {
+            if (!enabled("masterEnabled")) return DialogCodecTypes()
+            return DialogCodecTypes(
+                enabled("unlockAptxAdaptive") && enabled("adaptiveReady"),
+                enabled("unlockAptxLl") && enabled("aptxLlReady"),
+            )
+        }
+    }
+}
+
 internal class SettingsCodecDialogHooks(
     private val module: HookEntry,
     val context: Context,
     val loader: ClassLoader,
     val epoch: Long,
     val flags: WeakHashMap<Any, BooleanArray>,
+    initial: DialogCodecTypes,
 ) {
     val ids = CopyOnWriteArraySet<String>()
     private val hookedMethods = CopyOnWriteArraySet<Method>()
@@ -33,8 +51,9 @@ internal class SettingsCodecDialogHooks(
     private val autoDeoptimizer = InlineDeoptimizer(context, loader, DexFeatureCache.SETTINGS_DEOPT)
     private val reloadGate = HotReloadGate { context.hookError("settings.retire", it) }
     private val retired get() = reloadGate.isRetired
-    @Volatile private var adaptiveTypeEnabled = false
-    @Volatile private var aptxLlTypeEnabled = false
+    @Volatile var types = initial
+        private set
+
     private val cache = DexFeatureCache(context, DexFeatureCache.SETTINGS) {
         if (!retired) context.reportSettings("startup_error")
     }
@@ -101,7 +120,7 @@ internal class SettingsCodecDialogHooks(
             val resolver = A2dpSymbols(loader)
             val installed = CodecApi35.installAdaptiveFactories(module, resolver, "codec.Settings", ids,
                 { id, error -> context.hookError(id, error) }, hookedMethods = hookedMethods, reloadGate = reloadGate,
-                aptxLlEnabled = { !retired && aptxLlTypeEnabled }) { !retired && adaptiveTypeEnabled }
+                aptxLlEnabled = { !retired && types.aptxLl }) { !retired && types.adaptive }
             if (installed) resolver.codecTypeCallers().forEach { caller ->
                 deoptimize("deopt.Settings.Builder.setCodecType", caller)
             }
@@ -138,14 +157,11 @@ internal class SettingsCodecDialogHooks(
     private fun updateState(controller: Any, pref: Any) {
         // 純正表示に戻った場合や取得失敗時に、直前の選択可否を流用しない。
         synchronized(flags) { flags.remove(pref) }
-        adaptiveTypeEnabled = false
-        aptxLlTypeEnabled = false
-        val settings = context.exchange("read") ?: return skip("updateState", "no_settings")
+        val settings = context.readConfiguration()
+        val (adaptive, aptxLl) = (settings?.let { DialogCodecTypes.read(it::getBoolean) } ?: DialogCodecTypes())
+            .also { types = it }
+        if (settings == null) return skip("updateState", "no_settings")
         if (!settings.getBoolean("masterEnabled")) return resumed("updateState")
-        val adaptive = settings.getBoolean("unlockAptxAdaptive") && settings.getBoolean("adaptiveReady")
-        val aptxLl = settings.getBoolean("unlockAptxLl") && settings.getBoolean("aptxLlReady")
-        adaptiveTypeEnabled = adaptive
-        aptxLlTypeEnabled = aptxLl
         val a2dp = symbols.a2dp.get(controller) as? BluetoothA2dp ?: return skip("updateState", "no_a2dp")
         val status = symbols.status.invoke(controller) as BluetoothCodecStatus?
         val local = status?.codecsLocalCapabilities.orEmpty().mapNotNull { CodecCompat.option(it, adaptive, aptxLl) }

@@ -117,7 +117,8 @@ internal object CodecApi35 {
 
     fun extendedIndex(config: BluetoothCodecConfig, lhdcv5Supported: Boolean) =
         config.extendedCodecType?.let { type ->
-            when (type.codecId) {
+            when (SettingsCodecListPolicy.comparisonId(type.codecId)) {
+                SettingsCodecListPolicy.CODEC_ID_SONY_LDAC -> 4
                 LHDC_ID -> if (lhdcv5Supported) 7 else null
                 SettingsCodecListPolicy.CODEC_ID_APTX_ADAPTIVE -> 5
                 SettingsCodecListPolicy.CODEC_ID_APTX_LL -> 10

@@ -7,7 +7,7 @@ qhs_pending=/data/adb/galaxy_codec_tools_qhs_boot_pending
 qhs_current=/data/adb/modules/galaxy_codec_tools_aptx_adaptive
 qhs_update=/data/adb/modules_update/galaxy_codec_tools_aptx_adaptive
 qhs_dir=${GALAXY_CODEC_QHS_FW_DIR:-/vendor/firmware}
-qhs_patcher="$MODDIR/bin/patch_bt_nvm"
+qhs_patcher="$MODDIR/bin/codec_patcher"
 qhs_overlay="$MODDIR/system/vendor/firmware"
 qhs_name=
 qhs_bind=0
@@ -79,12 +79,12 @@ qhs_source() {
     qhs_stock="$qhs_dir/$qhs_name"
     qhs_target="$qhs_overlay/$qhs_name"
     [ -f "$qhs_stock" ] && [ ! -L "$qhs_stock" ] &&
-        "$qhs_patcher" --check-compatible "$qhs_stock"
+        "$qhs_patcher" bt-nvm --check-compatible "$qhs_stock"
 }
 
 qhs_stage() {
     qhs_safe_tree "$MODDIR" && qhs_build_id || return 1
-    if "$qhs_patcher" --is-patched "$qhs_stock" >/dev/null 2>&1; then
+    if "$qhs_patcher" bt-nvm --is-patched "$qhs_stock" >/dev/null 2>&1; then
         # 先行マウントで純正が隠れた場合、更新前のビルドと純正ハッシュを引き継ぐ。
         previous=$MODDIR
         if [ ! -f "$previous/qhs_stock.build" ] && [ -f "$qhs_current/qhs_stock.build" ]; then
@@ -114,10 +114,10 @@ qhs_stage() {
     mkdir -p "$qhs_overlay" && [ ! -d "$qhs_target" ] && [ ! -L "$qhs_target" ] || return 1
     # 置換ファイルはモジュール内だけに生成し、必要な権限とラベルを設定してから公開する。
     prepared="$MODDIR/qhs_prepared"
-    "$qhs_patcher" "$qhs_stock" "$prepared" &&
+    "$qhs_patcher" bt-nvm "$qhs_stock" "$prepared" &&
         chmod 0644 "$prepared" &&
         chcon u:object_r:vendor_firmware_file:s0 "$prepared" &&
-        "$qhs_patcher" --verify-only "$prepared" &&
+        "$qhs_patcher" bt-nvm --verify-only "$prepared" &&
         mv -f "$prepared" "$qhs_target" && qhs_remember "$qhs_name"
 }
 
@@ -220,11 +220,11 @@ qhs_check_live() {
 
 qhs_verify_mount() {
     run_in_init_ns cmp -s "$qhs_stock" "$qhs_target" &&
-        run_in_init_ns "$qhs_patcher" --verify-only "$qhs_stock"
+        run_in_init_ns "$qhs_patcher" bt-nvm --verify-only "$qhs_stock"
 }
 
 qhs_mount() {
-    [ -f "$qhs_target" ] && "$qhs_patcher" --verify-only "$qhs_target" || qhs_fail patch_failed
+    [ -f "$qhs_target" ] && "$qhs_patcher" bt-nvm --verify-only "$qhs_target" || qhs_fail patch_failed
     # 同じ名前空間であると確認できた場合を除き、必ず init 側で照合する。
     if [ "$use_ns" != 1 ]; then
         self_ns=$(readlink /proc/self/ns/mnt) || qhs_fail mount_failed

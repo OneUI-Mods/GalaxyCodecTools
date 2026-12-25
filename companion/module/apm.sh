@@ -4,7 +4,8 @@ library=libaudiopolicymanagerdefault.so
 process_name=audioserver
 stock=${GALAXY_CODEC_APM_STOCK:-/system/lib64/libaudiopolicymanagerdefault.so}
 target="$MODDIR/system/lib64/$library"
-patcher="$MODDIR/bin/patch_audio_policy"
+patcher="$MODDIR/bin/codec_patcher"
+patch_command=audio-policy
 apm_previous=/data/adb/modules/galaxy_codec_tools_aptx_adaptive
 apm_hash="$MODDIR/apm_stock.sha256"
 apm_build="$MODDIR/apm_stock.build"
@@ -52,12 +53,12 @@ apm_uncover() {
     else
         apm_same_ns || return 1
     fi
-    if apm_source "$patcher" --is-patched "$stock" >/dev/null 2>&1; then
+    if apm_source "$patcher" "$patch_command" --is-patched "$stock" >/dev/null 2>&1; then
         apm_file_mount && apm_source cmp -s "$stock" "$target" &&
             { apm_source umount "$stock" || apm_source umount -l "$stock"; } || return 1
     fi
-    apm_source "$patcher" --check-compatible "$stock" &&
-        ! apm_source "$patcher" --is-patched "$stock" >/dev/null 2>&1
+    apm_source "$patcher" "$patch_command" --check-compatible "$stock" &&
+        ! apm_source "$patcher" "$patch_command" --is-patched "$stock" >/dev/null 2>&1
 }
 
 apm_stage() {
@@ -71,7 +72,7 @@ apm_stage() {
     fi
     saved_build=$(cat "$previous/apm_stock.build" 2>/dev/null) || saved_build=
     mounted=0
-    if "$patcher" --is-patched "$stock" >/dev/null 2>&1; then
+    if "$patcher" "$patch_command" --is-patched "$stock" >/dev/null 2>&1; then
         mounted=1
     fi
     # 自シェルに純正が見えても、init だけが旧版をマウントしている場合がある。
@@ -94,19 +95,19 @@ apm_stage() {
         else
             rm -f "$apm_hash" "$apm_hash.tmp" || return 1
         fi
-        if cmp -s "$stock" "$target" && "$patcher" --verify-only "$target" >/dev/null 2>&1; then
+        if cmp -s "$stock" "$target" && "$patcher" "$patch_command" --verify-only "$target" >/dev/null 2>&1; then
             regenerate=0
         fi
     else
         apm_source sha256sum "$stock" > "$apm_hash.tmp" || return 1
         if [ "$saved_build" = "$fingerprint" ] && cmp -s "$apm_hash.tmp" "$apm_hash" &&
-           "$patcher" --verify-only "$target" >/dev/null 2>&1; then
+           "$patcher" "$patch_command" --verify-only "$target" >/dev/null 2>&1; then
             regenerate=0
         fi
     fi
     prepared=$target
     if [ "$regenerate" = 1 ]; then
-        apm_source "$patcher" "$stock" "$apm_prepared" || return 1
+        apm_source "$patcher" "$patch_command" "$stock" "$apm_prepared" || return 1
         prepared=$apm_prepared
     fi
     if [ "$1" = customize ]; then
@@ -154,7 +155,7 @@ apm_service() {
     fingerprint=$(getprop ro.build.fingerprint | tr -d '\r\n')
     apm_safe_tree && [ -f "$target" ] && [ ! -L "$target" ] && [ -n "$fingerprint" ] &&
         [ -f "$apm_build" ] && [ "$fingerprint" = "$(cat "$apm_build")" ] &&
-        "$patcher" --verify-only "$target" >/dev/null 2>&1 ||
+        "$patcher" "$patch_command" --verify-only "$target" >/dev/null 2>&1 ||
         apm_fail patch_failed
     [ "$use_ns" = 1 ] || apm_same_ns || apm_fail mount_failed
     if ! verify_mount; then

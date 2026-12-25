@@ -100,6 +100,15 @@ internal class HeadsetHooks(
     @Volatile private var activeSwb = previous?.getString("activeSwb")
     @Volatile private var lc3SupportedCount = previous?.getInt("lc3SupportedCount") ?: 0
     @Volatile private var appliedLc3 = previous?.getBoolean("appliedLc3") == true
+    private val lc3Overrides = Lc3Overrides<BluetoothDevice>(buildMap {
+        val devices = previous?.getParcelableArrayList("lc3Devices", BluetoothDevice::class.java)
+        val originals = previous?.getIntArray("lc3Originals")
+        if (devices != null && originals != null && originals.size == devices.size) {
+            devices.forEachIndexed { index, device -> put(device, originals[index]) }
+        }
+    })
+    @Volatile private var lc3Pending = previous?.getBoolean("lc3Pending") == true
+    @Volatile private var hasSettings = false
     @Volatile private var appliedAptx = previous?.getBoolean("appliedAptx") == true
     private val voipScoBlocked = AtomicLong(previous?.getLong("voipScoBlocked") ?: 0L)
     private val voiceBlocked = AtomicLong(previous?.getLong("voiceBlocked") ?: 0L)
@@ -112,7 +121,11 @@ internal class HeadsetHooks(
             current.disableBluetoothMicActive, voiceBlocked.get())
     }
 
-    fun reloadState() = Bundle().apply {
+    @Synchronized fun reloadState() = Bundle().apply {
+        val changes = lc3Overrides.snapshot()
+        putParcelableArrayList("lc3Devices", ArrayList(changes.keys))
+        putIntArray("lc3Originals", changes.values.toIntArray())
+        putBoolean("lc3Pending", lc3Pending)
         putString("activeSwb", activeSwb)
         putInt("lc3SupportedCount", lc3SupportedCount)
         putBoolean("appliedLc3", appliedLc3)
@@ -144,7 +157,9 @@ internal class HeadsetHooks(
 
     fun apply(newSettings: CodecSettings) {
         val old = settings
+        val first = !hasSettings
         settings = newSettings
+        hasSettings = true
         val micDisabled = !old.disableBluetoothMicActive && newSettings.disableBluetoothMicActive
         if (micDisabled || (!old.keepHighQualityInVoipActive && newSettings.keepHighQualityInVoipActive)) {
             post("stopSco") {
@@ -159,7 +174,7 @@ internal class HeadsetHooks(
                 if (micDisabled) stopVoiceRecognitionIfNeeded(service) { !retired && settings.disableBluetoothMicActive }
             }
         }
-        if (installed && (old.hfpLc3SwbActive != newSettings.hfpLc3SwbActive ||
+        if (installed && (first || lc3Pending || old.hfpLc3SwbActive != newSettings.hfpLc3SwbActive ||
                 old.hfpAptxVoiceActive != newSettings.hfpAptxVoiceActive)) {
             val aptxTurnedOff = old.hfpAptxVoiceActive && !newSettings.hfpAptxVoiceActive
             post("apply") { sync(reapply = false, aptxTurnedOff = aptxTurnedOff) }
@@ -173,42 +188,48 @@ internal class HeadsetHooks(
         lc3SupportedCount = 0
     }
 
-    private fun supportsLc3(service: Any, device: BluetoothDevice): Boolean = runCatching {
-        service.javaClass.profileMethod("isCodecSupported", BluetoothDevice::class.java, Integer.TYPE)
-            .invoke(service, device, HeadsetPolicy.SCO_CODEC_LC3_SWB) == true
-    }.getOrDefault(false)
+    private fun lc3Value(service: Any, device: BluetoothDevice, method: String): Any? = runCatching {
+        service.javaClass.profileMethod(method, BluetoothDevice::class.java, Integer.TYPE)
+            .invoke(service, device, HeadsetPolicy.SCO_CODEC_LC3_SWB)
+    }.onFailure { context.hookError("hfp.$method", it) }.getOrNull()
 
-    private fun setLc3(service: Any, device: BluetoothDevice, enable: Boolean) {
+    private fun setLc3(service: Any, device: BluetoothDevice, enable: Boolean): Boolean {
+        if (retired) return false
         val setter = runCatching {
             service.javaClass.profileMethod("setScoCodecEnabled", BluetoothDevice::class.java,
                 java.lang.Boolean.TYPE, Integer.TYPE)
         }.getOrNull()
         if (setter != null) {
-            setter.invoke(service, device, enable, HeadsetPolicy.SCO_CODEC_LC3_SWB)
-            return
+            return setter.invoke(service, device, enable, HeadsetPolicy.SCO_CODEC_LC3_SWB) != false
         }
         val machine = service.profileCall("getStateMachine", device)
-            ?: (service.profileField("mStateMachines") as? Map<*, *>)?.get(device) ?: return
-        machine.javaClass.profileMethod("setSwbCodecEnabled", java.lang.Boolean.TYPE).invoke(machine, enable)
+            ?: (service.profileField("mStateMachines") as? Map<*, *>)?.get(device) ?: return false
+        return machine.javaClass.profileMethod("setSwbCodecEnabled", java.lang.Boolean.TYPE).invoke(machine, enable) != false
     }
 
-    private fun sync(reapply: Boolean, aptxTurnedOff: Boolean = false) {
+    @Synchronized private fun sync(reapply: Boolean, aptxTurnedOff: Boolean = false) {
+        if (retired || !hasSettings) return
         val service = loader.profileService("hfp.HeadsetService", "getHeadsetService", "getHeadsetService")
         if (service == null) {
             activeSwb = null
             lc3SupportedCount = 0
             return
         }
-        val connected = (service.profileCall("getConnectedDevices") as? Collection<*>)
-            .orEmpty().filterIsInstance<BluetoothDevice>().toSet()
-        val supported = connected.filter { supportsLc3(service, it) }
+        val devices = service.profileCall("getConnectedDevices") as? Collection<*>
+        val connected = devices.orEmpty().filterIsInstance<BluetoothDevice>().toSet()
+        var resolved = devices != null
+        val supported = connected.filter {
+            val available = lc3Value(service, it, "isCodecSupported") as? Boolean
+            if (available == null) resolved = false
+            available == true
+        }
         lc3SupportedCount = supported.size
         if (connected.isEmpty()) activeSwb = null
         val current = settings
         val lc3 = current.hfpLc3SwbActive
         val aptx = current.hfpAptxVoiceActive
         // 初回に両設定がオフなら純正値を維持する。ホット更新前の有効化も解除対象に含める。
-        val updateLc3 = lc3 != appliedLc3 || (reapply && lc3)
+        val updateLc3 = lc3Pending || lc3 != appliedLc3 || (reapply && lc3) || (!lc3 && lc3Overrides.hasChanges())
         val updateAptx = aptx != appliedAptx || (reapply && aptx) || (aptxTurnedOff && !aptx)
         if (retired || (!updateLc3 && !updateAptx)) return
         ownCall.set(true)
@@ -229,11 +250,15 @@ internal class HeadsetHooks(
                 appliedAptx = aptx
             }
             if (updateLc3) {
-                for (device in supported) {
-                    if (retired) return
-                    guarded("lc3") { setLc3(service, device, lc3) }
-                }
-                appliedLc3 = lc3
+                // ownCall の間は取得・設定フックを通過させ、補正前の純正値を読み取る。
+                val complete = lc3Overrides.sync(lc3, supported,
+                    read = { lc3Value(service, it, "getScoCodecEnabled") as? Int },
+                    write = { device, enabled ->
+                        runCatching { setLc3(service, device, enabled) }
+                            .onFailure { context.hookError("hfp.lc3", it) }.getOrDefault(false)
+                    })
+                lc3Pending = !complete || (lc3 && !resolved)
+                if (!lc3Pending) appliedLc3 = lc3
             }
         } finally {
             ownCall.remove()
@@ -287,9 +312,12 @@ internal class HeadsetHooks(
         optional(service, "setScoCodecEnabled", null, device, bool, int) { chain ->
             val codec = chain.args.getOrNull(2) as? Int
             val enable = chain.args.getOrNull(1) as? Boolean
-            if (!bypass() && codec != null && enable != null &&
-                HeadsetPolicy.shouldBlockScoCodecDisable(settings.hfpLc3SwbActive, codec, enable)) chain.enableAt(1)
-            else chain.proceed()
+            val target = chain.args.firstOrNull() as? BluetoothDevice
+            if (bypass() || target == null || codec == null || enable == null ||
+                !HeadsetPolicy.shouldBlockScoCodecDisable(settings.hfpLc3SwbActive, codec, enable))
+                return@optional chain.proceed()
+            if (lc3Overrides.owns(target)) chain.enableAt(1)
+            else chain.proceed().also { devicesChanged(connected = true) }
         }
         optional(service, "isAptXSwbEnabled", bool) { chain ->
             if (!retired && settings.hfpAptxVoiceActive) true else chain.proceed()
@@ -302,8 +330,10 @@ internal class HeadsetHooks(
             else chain.proceed()
         }
         optional(machine, "setSwbCodecEnabled", null, bool) { chain ->
-            if (!bypass() && settings.hfpLc3SwbActive && chain.args.firstOrNull() == false) chain.enableAt(0)
-            else chain.proceed()
+            if (bypass() || !settings.hfpLc3SwbActive || chain.args.firstOrNull() != false)
+                return@optional chain.proceed()
+            val target = chain.thisObject.profileField("mDevice") as? BluetoothDevice
+            if (target != null && lc3Overrides.owns(target)) chain.enableAt(0) else chain.proceed()
         }
         optional(machine, "processSWBEvent", null, int, int) { chain ->
             val result = chain.proceed()
