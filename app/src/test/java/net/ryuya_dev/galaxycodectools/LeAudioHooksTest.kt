@@ -313,15 +313,17 @@ class LeAudioHooksTest {
     private val second = native.getDeclaredMethod("init", arrayType, java.lang.Boolean.TYPE)
     private val extended = native.getDeclaredMethod("init", Integer.TYPE, arrayType, arrayType, Any::class.java)
 
-    private class FallbackSession {
+    private class FallbackSession(
+        private val mode: LeAudioMode = LeAudioMode.HIGH_QUALITY, var streaming: Boolean = true,
+    ) {
         private val capability = LeAudioCodecSpec(LeAudioPolicy.CODEC_LC3, sampleRate = LeAudioPolicy.SAMPLE_RATE_48000,
-            channelCount = LeAudioPolicy.CHANNEL_COUNT_1, frameDuration = LeAudioPolicy.FRAME_10000)
+            bitsPerSample = LeAudioPolicy.BITS_PER_SAMPLE_16, channelCount = LeAudioPolicy.CHANNEL_COUNT_1,
+            frameDuration = if (mode == LeAudioMode.LOW_LATENCY) LeAudioPolicy.FRAME_7500 else LeAudioPolicy.FRAME_10000)
         var current: LeAudioCodecSpec? = null
         val sent = mutableListOf<LeAudioCodecSpec>()
         val timers = mutableListOf<Runnable>()
         var clears = 0
-        private fun candidates() = LeAudioPolicy.selectPreferredOutputs(
-            listOf(capability), current, LeAudioMode.HIGH_QUALITY, false)
+        fun candidates() = LeAudioPolicy.selectPreferredOutputs(listOf(capability), current, mode, false)
 
         val queue = LeAudioPreferenceQueue(candidates(), { timer, delay ->
             assertEquals(1_500L, delay)
@@ -331,10 +333,92 @@ class LeAudioHooksTest {
 
         fun reconcile() {
             queue.confirm(current)
-            queue.advance(candidates(), { sent.add(it) }, { clears++ }, ::reconcile)
+            queue.advance(candidates(), streaming, { sent.add(it) }, { clears++ }, ::reconcile)
+        }
+
+        fun startStreaming() {
+            streaming = true
+            queue.onStreamingStarted(current, ::reconcile)
         }
 
         fun expire() = timers.removeAt(0).run()
+    }
+
+    private fun idleLowLatencySession() = FallbackSession(LeAudioMode.LOW_LATENCY, streaming = false).apply {
+        current = candidates().first().copy(frameDuration = LeAudioPolicy.FRAME_10000, octetsPerFrame = 120)
+        reconcile()
+    }
+
+    @Test fun idlePreferenceSurvivesRepeatedSelectableCallbacksWithoutStartingAnyTimer() = with(idleLowLatencySession()) {
+        assertTrue(queue.waitingForStream)
+        assertFalse(queue.hasNext(candidates()))
+        assertFalse(queue.finishIfExhausted(emptyList()))
+        repeat(3) { reconcile() }
+        queue.advance(emptyList(), false, { error("待機中の再送") }, { clears++ }, ::reconcile)
+        assertEquals(90, sent.single().octetsPerFrame)
+        assertEquals(LeAudioPolicy.FRAME_7500, sent.single().frameDuration)
+        assertEquals(0, clears)
+        assertTrue(timers.isEmpty())
+    }
+
+    @Test fun matchingCodecWhileIdleFinishesTheQueueBeforeStreaming() = with(idleLowLatencySession()) {
+        queue.confirm(sent.single().copy(priority = 0))
+        assertFalse(queue.waitingForStream)
+        startStreaming()
+        reconcile()
+        assertFalse(queue.hasNext(candidates()))
+        assertTrue(timers.isEmpty())
+        assertEquals(1, sent.size)
+        assertEquals(0, clears)
+    }
+
+    @Test fun streamStartWithStoredPreferenceAlreadyAppliedNeedsNoTimer() = with(idleLowLatencySession()) {
+        current = sent.single().copy(priority = 0)
+        startStreaming()
+        assertFalse(queue.waitingForStream)
+        current = null
+        startStreaming()
+        reconcile()
+        assertTrue(timers.isEmpty())
+        assertEquals(1, sent.size)
+        assertEquals(0, clears)
+    }
+
+    @Test fun confirmationAfterStreamStartCancelsTheDeferredTimeout() = with(idleLowLatencySession()) {
+        current = null
+        startStreaming()
+        val timer = timers.single()
+        assertFalse(queue.waitingForStream)
+        current = sent.single().copy(priority = 0)
+        queue.confirm(current)
+        assertTrue(timers.isEmpty())
+        timer.run()
+        current = null
+        reconcile()
+        assertEquals(1, sent.size)
+        assertEquals(0, clears)
+    }
+
+    @Test fun onlyUnconfirmedStreamingTimeoutsDowngradeThenClearLowLatency() = with(idleLowLatencySession()) {
+        current = current?.copy(octetsPerFrame = 100)
+        reconcile()
+        assertTrue(timers.isEmpty())
+        startStreaming()
+        for (size in listOf(90, 75)) {
+            val timer = timers.single()
+            startStreaming()
+            reconcile()
+            assertSame(timer, timers.single())
+            assertEquals(size, sent.last().octetsPerFrame)
+            assertEquals(0, clears)
+            expire()
+            timer.run()
+        }
+        startStreaming()
+        reconcile()
+        assertEquals(listOf(90, 75), sent.map { it.octetsPerFrame })
+        assertEquals(1, clears)
+        assertTrue(timers.isEmpty())
     }
 
     @Test fun checkingCandidatesBeforeMuteNeverConsumesOrReordersThem() {
@@ -349,7 +433,7 @@ class LeAudioHooksTest {
             assertTrue(queue.hasNext(listOf(second)))
             assertTrue(queue.hasNext(candidates))
         }
-        queue.advance(candidates, { sent.add(it) }, { error("候補あり") }, {})
+        queue.advance(candidates, true, { sent.add(it) }, { error("候補あり") }, {})
         assertEquals(listOf(first), sent)
         assertFalse(queue.hasNext(candidates))
         assertFalse(queue.finishIfExhausted(emptyList()))
@@ -357,7 +441,7 @@ class LeAudioHooksTest {
         assertFalse(queue.hasNext(listOf(first)))
         assertTrue(queue.hasNext(listOf(second.copy(priority = LeAudioPolicy.CODEC_PRIORITY_HIGHEST))))
         assertFalse(queue.finishIfExhausted(candidates))
-        queue.advance(candidates, { sent.add(it) }, { error("候補あり") }, {})
+        queue.advance(candidates, true, { sent.add(it) }, { error("候補あり") }, {})
         assertEquals(candidates, sent)
         queue.confirm(second)
         assertTrue(timers.isEmpty())
@@ -372,7 +456,7 @@ class LeAudioHooksTest {
         for (remaining in listOf(emptyList<LeAudioCodecSpec>(), listOf(candidate))) {
             val timers = mutableListOf<Runnable>()
             val queue = LeAudioPreferenceQueue(candidates, { timer, _ -> timers.add(timer) }, { timers.remove(it) })
-            queue.advance(candidates, { assertEquals(candidate, it) }, { error("反映待ち") }, {})
+            queue.advance(candidates, true, { assertEquals(candidate, it) }, { error("反映待ち") }, {})
             assertFalse(queue.finishIfExhausted(remaining))
             timers.removeAt(0).run()
             assertFalse(queue.hasNext(remaining))
@@ -452,7 +536,7 @@ class LeAudioHooksTest {
         val sent = mutableListOf<LeAudioCodecSpec>()
         var clears = 0
         repeat(2) {
-            queue.advance(candidates, { sent.add(it) }, { clears++ }, { error("予約失敗後の再試行") })
+            queue.advance(candidates, true, { sent.add(it) }, { clears++ }, { error("予約失敗後の再試行") })
         }
         assertEquals(candidates, sent)
         assertEquals(1, clears)

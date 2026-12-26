@@ -47,9 +47,10 @@ internal object DiagnosticReportBuilder {
             else if (10 !in CodecEvidence.from(snapshot).supported)
                 add("aptx_ll_bt_toggle_required")
         }
-        val process = snapshot.properties.lineSequence()
-            .firstOrNull { it.startsWith("${SnapdragonGuard.COMPANION_PROC}=") }
-            ?.substringAfter('=')?.trim()?.ifBlank { null } ?: status["aptx_ad_hal_proc"]?.trim()
+        val properties = SnapdragonGuard.reportProperties(snapshot.properties)
+        if (properties[SnapdragonGuard.BT_SNOOP_LOG_MODE] == "full") add("bt_snoop_log_full")
+        val process = properties[SnapdragonGuard.COMPANION_PROC]?.trim()?.ifBlank { null }
+            ?: status["aptx_ad_hal_proc"]?.trim()
         if (process == "unpatched_in_proc") add("hal_process_unpatched")
         if (status["aptx_ad_ull_fb"] == "1" && status["aptx_ad_ll_fb"] != "1")
             add("adaptive_ull_fallback_to_ll")

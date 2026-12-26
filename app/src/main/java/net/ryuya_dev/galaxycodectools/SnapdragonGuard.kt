@@ -44,6 +44,7 @@ internal object SnapdragonGuard {
     const val QHS_NVM_STATE = "debug.galaxycodectools.qhs_nvm_state"
     const val QHS_NVM_FILE = "debug.galaxycodectools.qhs_nvm_file"
     const val BT_NV_VER = "vendor.bluetooth_nv_ver"
+    const val BT_SNOOP_LOG_MODE = "persist.bluetooth.btsnooplogmode"
     const val QHS_MIN_COMPANION_VERSION_CODE = 30
 
     private val nvmName = Regex("[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -116,7 +117,7 @@ internal object SnapdragonGuard {
     }
 
     private val keys = liveKeys + listOf(
-        BT_NV_VER,
+        BT_NV_VER, BT_SNOOP_LOG_MODE,
         "persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support", APTX_R22,
         "ro.soc.manufacturer", "ro.soc.model", "ro.board.platform",
         "persist.vendor.qcom.bluetooth.soc", "vendor.bluetooth_fw_ver",

@@ -41,6 +41,17 @@ class DiagnosticReportBuilderTest {
         assertTrue("[Multipoint & LE Audio]\nleActive=true;" in text)
     }
 
+    @Test fun bluetoothSnoopWarningRequiresFullLoggingInTheSnapshot() {
+        fun hints(properties: String) = DiagnosticReportBuilder.diagnosisHints(
+            CodecSettings(), Snapshot(pid = 1, properties = properties))
+        val key = "persist.bluetooth.btsnooplogmode"
+        assertEquals(listOf("bt_snoop_log_full"), hints("other=1\n$key=full\nlast=2"))
+        for (mode in listOf("filtered", "disabled", "full_extra", "")) {
+            assertEquals(listOf("ok"), hints("$key=$mode"))
+        }
+        assertEquals(listOf("ok"), hints("other.$key=full"))
+    }
+
     @Test fun aptxLlDiagnosticsSeparateNativeFailureFromPendingBluetoothRestart() {
         val enabled = CodecSettings(unlockAptxLl = true)
         assertEquals(true, DiagnosticReportBuilder.settingsFields(enabled)["unlockAptxLl"])

@@ -306,16 +306,30 @@ internal class LeAudioPreferenceQueue(
     private var position = 0
     private var target: LeAudioCodecSpec? = null
     private var pending: Runnable? = null
-    @Volatile private var finished = false
+    private var finished = false
+    // 再生開始までタイマーの予約を保留し、予約に失敗した場合の処理だけを引き継ぐ。
+    private var deferredExhausted: (() -> Unit)? = null
+    @get:Synchronized val waitingForStream get() = deferredExhausted != null
+    private val canAdvance get() = !finished && !waitingForStream && pending == null
 
     @Synchronized fun cancel() {
         finished = true
+        deferredExhausted = null
         pending?.let(removeCallbacks)
         pending = null
     }
 
-    fun confirm(current: LeAudioCodecSpec?) {
+    @Synchronized fun confirm(current: LeAudioCodecSpec?) {
         if (target?.matchesCurrent(current) == true) cancel()
+    }
+
+    fun onStreamingStarted(current: LeAudioCodecSpec?, retry: () -> Unit) {
+        val exhausted = synchronized(this) {
+            if (finished) return
+            confirm(current)
+            deferredExhausted ?: return
+        }
+        startTimer(exhausted, retry)
     }
 
     private fun nextIndex(candidates: List<LeAudioCodecSpec>) = (position until ordered.size).firstOrNull { index ->
@@ -323,31 +337,44 @@ internal class LeAudioPreferenceQueue(
     }
 
     // ミュート前の確認では、候補の消費も反映待ちの解除も行わない。
-    fun hasNext(candidates: List<LeAudioCodecSpec>) = !finished && pending == null && nextIndex(candidates) != null
+    @Synchronized fun hasNext(candidates: List<LeAudioCodecSpec>) = canAdvance && nextIndex(candidates) != null
 
     @Synchronized fun finishIfExhausted(candidates: List<LeAudioCodecSpec>): Boolean {
-        if (finished || pending != null || nextIndex(candidates) != null) return false
+        if (!canAdvance || nextIndex(candidates) != null) return false
         cancel()
         return target != null
     }
 
     // 反映待ちの間に選択可能な構成が再通知されても、待ち時間を変えずに次の候補を保留する。
     fun advance(
-        candidates: List<LeAudioCodecSpec>, send: (LeAudioCodecSpec) -> Unit,
+        candidates: List<LeAudioCodecSpec>, streaming: Boolean, send: (LeAudioCodecSpec) -> Unit,
         exhausted: () -> Unit, retry: () -> Unit,
     ) {
-        if (finished || pending != null) return
-        val index = nextIndex(candidates)
-        if (index == null) {
-            if (finishIfExhausted(candidates)) exhausted()
+        val next = synchronized(this) {
+            if (!canAdvance) return
+            val index = nextIndex(candidates)
+            if (index == null) {
+                if (!finishIfExhausted(candidates)) return
+                null
+            } else {
+                position = index + 1
+                target = ordered[index]
+                if (!streaming) deferredExhausted = exhausted
+                target
+            }
+        }
+        if (next == null) {
+            exhausted()
             return
         }
-        position = index + 1
-        val next = ordered[index]
-        target = next
         send(next)
+        if (streaming) startTimer(exhausted, retry)
+    }
+
+    private fun startTimer(exhausted: () -> Unit, retry: () -> Unit) {
         val scheduled = synchronized(this) {
-            if (finished) return
+            if (finished || pending != null) return
+            deferredExhausted = null
             val timer = object : Runnable {
                 override fun run() {
                     synchronized(this@LeAudioPreferenceQueue) {
@@ -557,6 +584,9 @@ internal class LeAudioHooks(
             inputs = inputs, outputs = outputs,
             selectableInputs = configs.list(inputs), selectableOutputs = configs.list(outputs),
         )
+
+        fun preferredOutputs(settings: CodecSettings) = LeAudioPolicy.selectPreferredOutputs(
+            selectableOutputs, currentOutput, settings.leAudioMode, settings.leAudioUnlockOpus)
     }
 
     private val configs by lazy { LeAudioConfigs(loader) }
@@ -772,10 +802,7 @@ internal class LeAudioHooks(
             if (current.usePreference) queue?.confirm(group.currentOutput)
         }
 
-        val candidates = if (requestPreference) {
-            LeAudioPolicy.selectPreferredOutputs(group.selectableOutputs, group.currentOutput,
-                current.leAudioMode, current.leAudioUnlockOpus)
-        } else emptyList()
+        val candidates = if (requestPreference) group.preferredOutputs(current) else emptyList()
         val needsPref = requestPreference && (queue?.hasNext(candidates) ?: candidates.isNotEmpty())
         val needed get() = needsGame || needsClear || needsPref
 
@@ -812,6 +839,11 @@ internal class LeAudioHooks(
         }
         val plan = SwitchPlan(group, current, request)
         if (current !== settings || retired) return
+        // 再生状態の通知がない機種でも、現在構成の通知時に CIS 接続を確認できれば反映待ちを始める。
+        val queue = fallback
+        if (current.usePreference && queue?.waitingForStream == true && isGroupStreaming(service, group.id)) {
+            queue.onStreamingStarted(group.currentOutput) { retryPreference(instance, group.id, current, queue) }
+        }
         if (!plan.needed) {
             // 遅延実行が設定通知を追い越して最新設定を送信済みなら、再生再開まで待つ。
             if (fromApply && lastSwitchSettings !== current) switchMute.release("idle")
@@ -849,6 +881,24 @@ internal class LeAudioHooks(
         }
     }
 
+    private fun onStreamingStarted(instance: Any, groupId: Int) {
+        val group = selected ?: return
+        val current = settings
+        if (group.id != groupId || !current.usePreference) return
+        val queue = fallback
+        if (queue != null) {
+            queue.onStreamingStarted(group.currentOutput) { retryPreference(instance, groupId, current, queue) }
+        } else if (group.preferredOutputs(current).isNotEmpty()) {
+            reconcile(instance, groupId, request = true)
+        }
+    }
+
+    private fun retryPreference(instance: Any, groupId: Int, current: CodecSettings, queue: LeAudioPreferenceQueue) {
+        if (retired || fallback !== queue || settings !== current) return
+        guarded("fallback") { reconcile(instance, groupId, retry = queue) }
+        guarded("report", ::report)
+    }
+
     private fun advancePreference(
         instance: Any, service: Any?, group: Group, current: CodecSettings, candidates: List<LeAudioCodecSpec>,
     ) {
@@ -857,7 +907,7 @@ internal class LeAudioHooks(
             fallback ?: LeAudioPreferenceQueue(candidates, handler::postDelayed, handler::removeCallbacks)
                 .also { fallback = it }
         }
-        queue.advance(candidates, send = { output ->
+        queue.advance(candidates, streaming = isGroupStreaming(service, group.id), send = { output ->
             val input = LeAudioPolicy.selectMatchingInput(group.selectableInputs, group.currentInput, output)
             guarded("preference") {
                 if (setCodecPreference(instance, service, group.id, input, output, current)) {
@@ -869,10 +919,7 @@ internal class LeAudioHooks(
         }, exhausted = {
             clearExhaustedPreference(instance, service, group, current)
         }, retry = {
-            if (!retired && fallback === queue && settings === current) {
-                guarded("fallback") { reconcile(instance, group.id, retry = queue) }
-                guarded("report", ::report)
-            }
+            retryPreference(instance, group.id, current, queue)
         })
     }
 
@@ -1295,7 +1342,7 @@ internal class LeAudioHooks(
         }
         callback("onAudioGroupCurrentCodecConf", selectable = false)
         callback("onAudioGroupSelectableCodecConf", selectable = true)
-        // 通知がない機種ではサービスの CIS 接続状態と解除タイマーだけを使う。
+        // 通知がない機種ではサービスの CIS 接続状態で再生開始を判定する。
         hook(NATIVE, "onGroupStreamStatus", {
             runCatching { method(NATIVE, "onGroupStreamStatus", Integer.TYPE, Integer.TYPE) }.getOrNull()
         }, required = false) { chain ->
@@ -1313,6 +1360,7 @@ internal class LeAudioHooks(
                     remember(instance)
                     if (streaming) streamingGroups.add(groupId) else streamingGroups.remove(groupId)
                     switchMute.onGroupStreamStatus(groupId, streaming)
+                    if (streaming) onStreamingStarted(instance, groupId)
                 }
             }
             result

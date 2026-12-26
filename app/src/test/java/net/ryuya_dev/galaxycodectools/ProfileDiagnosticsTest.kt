@@ -14,12 +14,20 @@ class ProfileDiagnosticsTest {
         )
         val reasons = listOf("le_audio_active", "same_device_le_connected", "dual_play_active",
             "keep_dual_playing", "multi_sound_on", "audio_sharing_on", "spatial_legacy_hal",
-            "offload_disabled", "multipoint_peer", "multipoint_a2dp_links", "compat_level=2")
+            "multipoint_peer", "multipoint_a2dp_links", "compat_level=2")
         assertEquals(reasons, state.blockReasons())
         val text = state.format()
         assertTrue(text.endsWith("blockReasons=${reasons.joinToString(",")};"))
         assertTrue(text.contains("leAudioEnabled=true;dualModeAudio=true;leConnected=1;leActive=true;"))
         assertTrue(text.length < 1024)
+    }
+
+    @Test fun disabledOffloadIsExpectedOnlyWhenA2dpIsKnownToBeInactive() {
+        val state = ProfileDiagnostics(a2dpActive = false, offloadMode = false)
+        assertTrue(state.blockReasons().isEmpty())
+        assertEquals(listOf("le_audio_active"), state.copy(leActive = true).blockReasons())
+        assertEquals(listOf("offload_disabled"), state.copy(a2dpActive = true).blockReasons())
+        assertEquals(listOf("offload_disabled"), state.copy(a2dpActive = null).blockReasons())
     }
 
     @Test fun unavailableAndConcurrentProfilesDoNotImplyBlocking() {

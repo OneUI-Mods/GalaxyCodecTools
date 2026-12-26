@@ -27,7 +27,7 @@ internal data class ProfileDiagnostics(
         if (multiSound == true) add("multi_sound_on")
         if (audioSharing == true) add("audio_sharing_on")
         if (spatialLegacyHal == true) add("spatial_legacy_hal")
-        if (offloadMode == false) add("offload_disabled")
+        if (offloadMode == false && a2dpActive != false) add("offload_disabled")
         if ((multipointCount ?: 0) >= 2) add("multipoint_peer")
         if ((a2dpConnected ?: 0) >= 2) add("multipoint_a2dp_links")
         if ((compatLevel ?: 0) > 0) add("compat_level=$compatLevel")
