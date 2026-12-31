@@ -83,7 +83,7 @@ struct Targets {
   uint32_t sourceSepStockLimit{}, sourceSepCapacity{};
   // 登録ログのある版では、既存の上限か安全に拡張できることの確認を必須とする。
   bool sourceSepRequired{}, sourceSepReady{}, sourceLoopConflict{};
-  unsigned sourceLoopLimit() const { return sinkSbcIndex >= 12 ? 12u : 11u; }
+  unsigned sourceLoopLimit() const { return hasLhdcv5Gate ? 11u : (sinkSbcIndex >= 12 ? 12u : 11u); }
   bool hasSourceLoopPatch() const {
     return sinkSbcIndex > 10 && inlineSourceLoopPatch && inlineSourceLoopOriginal && inlineSourceLoopReplacement &&
         !sourceLoopConflict && (!sourceSepRequired || sourceSepReady) &&

@@ -357,8 +357,31 @@ class SystemCallAudioTest {
         assertNull(tracker.target(token))
         assertNull(stop(request))
         tracker.update(token, target)
-        tracker.clear()
+        tracker.update(token, null)
         assertNull(stop(request))
+    }
+
+    @Test fun redirectedStopsSurviveRoutingDisableMasterDisableAndHotReload() {
+        val routes = CallAudioRoutes(loader)
+        val token = Token()
+        val target = Attributes(8, "a2dp", "headphones")
+        val request = CommunicationDeviceInfo(token, Attribution(), Attributes(7, "sco", ""), false,
+            -1, "stopBluetoothSco", true)
+        for (master in listOf(true, false)) for (reload in listOf(true, false)) {
+            val previous = RedirectedScoTracker()
+            previous.update(token, target)
+            val settings = SystemAudioSettings(masterEnabled = master)
+            assertFalse(settings.routingEnabled)
+            assertTrue(settings.shouldIntercept(SCO_STOP_ID))
+            assertEquals(master, settings.shouldIntercept("system.BtHelper.startBluetoothSco"))
+            val tracker = if (reload) RedirectedScoTracker(previous.reloadState()) else previous
+            val stop = requireNotNull(routes.scoStopRequest(request.javaClass, tracker))
+            assertNull(stop(request.copy(mOn = true)))
+            assertNull(stop(request.copy(mCb = Token())))
+            assertEquals(request.copy(mDevice = target), stop(request))
+            assertNull(previous.target(token))
+            assertNull(stop(request))
+        }
     }
 
     @Test fun legacyStopTracksTheLastRedirectUntilAnExplicitRouteOrRelease() {

@@ -290,7 +290,7 @@ class CodecPolicyTest {
             assertFalse(policy.unlock(s, 7))
             for (raw in listOf(-1, 0, 123, 8001)) assertEquals(raw, policy.priority(s, 7, raw))
             assertNull(policy.isOffloadAllowedForCodecIndex(s, 7))
-            for (id in listOf(0, policy.SSC_UHQ, policy.CODEC_UNKNOWN, policy.CODEC_AAC)) {
+            for (id in listOf(0, 128)) {
                 assertEquals(id, policy.normalizeBigDataCodecId(7, id, lhdcv5Supported = false))
                 for (stock in listOf(true, false))
                     assertEquals(stock, policy.isOffloadSupportedCodec(s, id, stock, 7))
@@ -299,6 +299,26 @@ class CodecPolicyTest {
         assertEquals(8, all.sscIndex)
         assertTrue(policy.unlock(all, 7))
         assertEquals(false, policy.isOffloadAllowedForCodecIndex(all, 7))
+    }
+
+    @Test fun staleSscStatusDoesNotBlockOffloadForTheNewCodec() {
+        val s = all.copy(lhdcv5Supported = false, unlockAptxAdaptive = true)
+        for (id in listOf(2048, 64, 2, 32))
+            assertTrue(policy.isOffloadSupportedCodec(s, id, false, activeIndex = 7))
+        assertFalse(policy.isOffloadSupportedCodec(s.copy(offloadLdac = false), 64, false, activeIndex = 7))
+    }
+
+    @Test fun uhqUsesItsOwnDatabaseKeysAndSoftwarePathOnBothLayouts() {
+        val legacy = all.copy(lhdcv5Supported = false)
+        assertEquals(listOf(8), uhqCodecDbKeys(legacy))
+        assertEquals(listOf(9, 8), uhqCodecDbKeys(all))
+        for (s in listOf(legacy, all)) {
+            val uhq = s.sscIndex + 1
+            assertNull(policy.isOffloadAllowedForCodecIndex(s, s.sscIndex))
+            assertEquals(false, policy.isOffloadAllowedForCodecIndex(s, uhq))
+            assertFalse(policy.isOffloadSupportedCodec(s, 256, true, uhq))
+            assertFalse(policy.resolveOffloadAdvanceMode(s, uhq, true))
+        }
     }
 
     @Test fun variableSlotsPreserveUnknownAndReservedCodecs() {

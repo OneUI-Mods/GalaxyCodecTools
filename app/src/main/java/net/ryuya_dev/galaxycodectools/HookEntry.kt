@@ -238,13 +238,16 @@ class HookEntry : XposedModule() {
         }.onFailure { hookWarning("system_start", it) }
     }
 
-    private fun startSystem(loader: ClassLoader, previous: Bundle? = null, previousBroker: Any? = null) {
+    private fun startSystem(
+        loader: ClassLoader, previous: Bundle? = null, previousBroker: Any? = null,
+        redirectedSco: RedirectedScoTracker = RedirectedScoTracker(),
+    ) {
         systemLoader = loader
         // 同一バージョンのホット更新は同じ起動の続きとして扱う。
         val continuing = previous?.getInt("version") == BuildConfig.VERSION_CODE &&
             previous.getBoolean("installed")
         val allowed = continuing || SystemServerCrashGuard.beginAttempt()
-        val hooks = SystemAudioHooks(this, loader)
+        val hooks = SystemAudioHooks(this, loader, redirectedSco)
         systemHooks = hooks
         if (!allowed) {
             runCatching { Log.w(TAG, "SYSTEM_GUARD_BLOCKED") }
@@ -416,7 +419,8 @@ class HookEntry : XposedModule() {
                 return true
             }
             if (!host.tryRetire {
-                    param.setSavedInstanceState(arrayOf(loader, host.reloadState(), host.currentBroker()))
+                    param.setSavedInstanceState(arrayOf(
+                        loader, host.reloadState(), host.currentBroker(), host.redirectedScoState()))
                 }) return false
             systemHooks = null
             systemLoader = null
@@ -474,7 +478,10 @@ class HookEntry : XposedModule() {
             val saved = param.savedInstanceState as Array<*>
             if (saved.firstOrNull() is ClassLoader || param.isSystemServer) {
                 onModuleLoaded(param)
-                startSystem(saved[0] as ClassLoader, saved.getOrNull(1) as? Bundle, saved.getOrNull(2))
+                @Suppress("UNCHECKED_CAST")
+                val clients = saved.getOrNull(3) as? WeakHashMap<Any, Any> ?: WeakHashMap()
+                startSystem(saved[0] as ClassLoader, saved.getOrNull(1) as? Bundle, saved.getOrNull(2),
+                    RedirectedScoTracker(clients))
                 cleanup(null, systemHooks?.ids ?: emptySet())
                 if (systemHooks?.ids?.isNotEmpty() == true) logReady()
                 return

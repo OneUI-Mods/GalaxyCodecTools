@@ -272,8 +272,8 @@ internal object CodecPolicy {
         settings: CodecSettings, codecIndex: Int, lhdcv5Supported: Boolean = settings.lhdcv5Supported,
     ): Boolean? {
         if (codecIndex == 10 || (codecIndex == 11 && unlock(settings, 11, lhdcv5Supported))) return false
-        if (!lhdcv5Supported && codecIndex in 7..9) return null
         if (!settings.masterEnabled) return null
+        if (!lhdcv5Supported && codecIndex in 7..9) return if (codecIndex == 8) false else null
         return when (codecIndex) {
             // XQ がオフなら標準 SBC の経路選択を維持する。
             0 -> if (settings.sbcXqSoftwareOnly) false else null
@@ -300,7 +300,6 @@ internal object CodecPolicy {
         s: CodecSettings, id: Int, original: Boolean, activeIndex: Int? = null,
         lhdcv5Supported: Boolean = s.lhdcv5Supported,
     ): Boolean {
-        if (!lhdcv5Supported && activeIndex == 7) return original
         if (!s.masterEnabled) return original
         if (id == CODEC_UNKNOWN) return false
         // 未登録のコーデックにも SBC の ID が渡されるため、この場合だけ実際の設定を優先する。

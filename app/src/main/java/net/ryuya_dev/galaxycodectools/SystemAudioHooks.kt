@@ -33,6 +33,10 @@ private const val CONFIG_ID = "system.AudioDeviceInventory.onBluetoothDeviceConf
 private const val AVAILABLE_ID = "system.AudioDeviceInventory.makeA2dpDeviceAvailable"
 private const val BT_CODEC_ID = "system.BtHelper.getCodec"
 private const val MUTE_ID = "system.AudioDeviceBroker.messageMutesMusic"
+internal const val SCO_STOP_ID = "system.AudioDeviceBroker.onSetCommunicationDeviceForClient"
+
+// 設定を切った後も、差し替え済みのクライアントの停止だけは元の出力に対応させる。
+internal fun SystemAudioSettings.shouldIntercept(id: String) = masterEnabled || id == SCO_STOP_ID
 
 /** クラス探索とフィールドのアクセス許可はフック登録時に完了させる。 */
 internal class SystemAudioSymbols(private val loader: ClassLoader) {
@@ -340,23 +344,23 @@ internal class BtHelperOffloadCodec(loader: ClassLoader) {
 }
 
 /** 純正のクライアントと同じトークンで、最後に差し替えた出力だけを記録する。 */
-internal class RedirectedScoTracker {
-    private val lock = Any()
-    private val redirectedScoClients = WeakHashMap<Any, Any>()
+internal class RedirectedScoTracker(
+    private val redirectedScoClients: WeakHashMap<Any, Any> = WeakHashMap(),
+) {
+    // モジュール固有の型を旧クラスローダーに残さず、純正のトークンと出力だけを共有する。
+    fun reloadState() = redirectedScoClients
 
     fun update(token: Any?, target: Any?) {
         if (token == null) return
-        synchronized(lock) {
+        synchronized(redirectedScoClients) {
             if (target == null) redirectedScoClients.remove(token) else redirectedScoClients[token] = target
         }
     }
 
-    fun target(token: Any): Any? = synchronized(lock) { redirectedScoClients[token] }
+    fun target(token: Any): Any? = synchronized(redirectedScoClients) { redirectedScoClients[token] }
 
     // 停止の受理と同時に取り出し、純正処理が失敗しても次の経路に持ち越さない。
-    fun take(token: Any): Any? = synchronized(lock) { redirectedScoClients.remove(token) }
-
-    fun clear() = synchronized(lock) { redirectedScoClients.clear() }
+    fun take(token: Any): Any? = synchronized(redirectedScoClients) { redirectedScoClients.remove(token) }
 }
 
 /** 必要なメンバーを登録時に解決し、機種差で使えない経路だけを除外する。 */
@@ -774,7 +778,9 @@ internal fun formatSystemAudioState(
     (if (a2dpRecover > 0) ";a2dpRecover=$a2dpRecover" else "") +
     (if (btCodecOffloadHits > 0) ";btCodecOffload=$btCodecOffloadHits" else "")
 
-internal class SystemAudioHooks(private val module: HookEntry, val loader: ClassLoader) {
+internal class SystemAudioHooks(
+    private val module: HookEntry, val loader: ClassLoader, private val redirectedSco: RedirectedScoTracker,
+) {
     private val reloadGate = HotReloadGate { hookWarning("system.retire", it) }
     private val retired get() = reloadGate.isRetired
     @Volatile private var settings = SystemAudioSettings()
@@ -789,20 +795,17 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
     private val voipScoBlockedHits = AtomicLong()
     private val voipA2dpRoutedHits = AtomicLong()
     private val voipMicForcedHits = AtomicLong()
-    private val redirectedSco = RedirectedScoTracker()
     val ids = CopyOnWriteArraySet<String>()
     private val configChangeGuard = ConfigChangeGuard()
     private val a2dpRecoveryGuard = A2dpRecoveryGuard()
     private val pendingUnmuteDeadline = ThreadLocal<Long>()
     private val sync = SystemAudioSync(::reportState) { master, fast, keep, disableMic ->
         settings = SystemAudioSettings(master, fast, keep, disableMic)
-        if (!settings.routingEnabled) redirectedSco.clear()
         refreshMicPreference()
     }
 
     init {
         reloadGate.addRetireAction {
-            redirectedSco.clear()
             runCatching<Unit> { micPreference?.update { BuiltinMicScope.NONE } }.getOrDefault(Unit)
             lastBroker.clear()
             runCatching { sync.retire() }.getOrDefault(Unit)
@@ -831,8 +834,9 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
         putBoolean(DISABLE_BLUETOOTH_MIC_KEY, current.disableBluetoothMic)
     }
 
-    // ホット更新では純正の機器管理オブジェクトだけを渡し、旧世代の録音経路は引き継がない。
+    // 録音経路は作り直し、出力の停止に必要な情報だけを引き継ぐ。
     fun currentBroker(): Any? = lastBroker.get()
+    fun redirectedScoState() = redirectedSco.reloadState()
 
     fun install(previous: Bundle? = null, previousBroker: Any? = null) {
         reloadGate.track()
@@ -921,7 +925,8 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
                 val redirect = routes.scoClientRouteRedirector()
                 register("system.AudioDeviceBroker.setCommunicationRouteForClient", method) { chain ->
                     val args = chain.args
-                    if (retired || !settings.routingEnabled) {
+                    if (retired) return@register chain.proceed()
+                    if (!settings.routingEnabled) {
                         redirectedSco.update(args.firstOrNull(), null)
                         return@register chain.proceed()
                     }
@@ -939,11 +944,8 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
         symbols.onSetCommunicationDeviceForClient()?.let { method ->
             runCatching {
                 val stop = routes.scoStopRequest(method.parameterTypes.single(), redirectedSco) ?: return@runCatching
-                register("system.AudioDeviceBroker.onSetCommunicationDeviceForClient", method) { chain ->
-                    if (retired || !settings.routingEnabled) {
-                        redirectedSco.clear()
-                        return@register chain.proceed()
-                    }
+                register(SCO_STOP_ID, method) { chain ->
+                    if (retired) return@register chain.proceed()
                     val cloned = runCatching { chain.args.firstOrNull()?.let(stop) }
                         .onFailure { hookWarning("system.voipStop", it) }.getOrNull()
                     if (cloned == null) chain.proceed() else chain.proceed(arrayOf(cloned))
@@ -1059,7 +1061,7 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
         val brokerMethod = method.declaringClass.name == BROKER
         module.hook(method).setId(id).intercept { chain ->
             reloadGate.invoke(chain) {
-                if (settings.masterEnabled) intercept(chain) else {
+                if (settings.shouldIntercept(id)) intercept(chain) else {
                     // 未同期時も後から録音経路を更新できるよう、純正の管理オブジェクトだけを覚える。
                     if (brokerMethod) rememberBroker(chain.thisObject)
                     chain.proceed()

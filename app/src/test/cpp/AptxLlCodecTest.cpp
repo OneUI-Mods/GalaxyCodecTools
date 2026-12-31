@@ -51,9 +51,15 @@ void checkOta() {
   assert(!aptxLlCodecTypeEquals(legacy.data(), selected.data()));
   assert(!aptxLlCodecEquals(legacy.data(), selected.data()) && !aptxLlCodecEquals(nullptr, source.data()));
   assert(aptxLlCodecEquals(selected.data(), selected.data()));
+  peer[9] = selected[9];
+  assert(!isAptxLlCapabilityInfo(peer.data()) && !isAptxLlCapabilityInfo(selected.data()));
+  assert(aptxLlCodecTypeEquals(peer.data(), selected.data()) && !aptxLlCodecEquals(peer.data(), selected.data()));
+  peer[10] = selected[10];
+  assert(aptxLlCodecTypeEquals(selected.data(), peer.data()) && !aptxLlCodecEquals(selected.data(), peer.data()));
   assert(aptxLlSampleRate(legacy.data()) == 44100 && aptxLlSampleRate(selected.data()) == 48000);
   assert(aptxLlChannelCount(selected.data()) == 2 && aptxLlChannelCount(nullptr) == -1);
   peer[9] = 0x11;
+  assert(!aptxLlCodecTypeEquals(peer.data(), selected.data()));
   assert(aptxLlChannelCount(peer.data()) == 1);
   peer[9] = 0x43;
   assert(aptxLlChannelCount(peer.data()) == -1 && aptxLlSampleRate(peer.data()) == -1);

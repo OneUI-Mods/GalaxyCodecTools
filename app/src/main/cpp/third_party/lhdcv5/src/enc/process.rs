@@ -1158,24 +1158,31 @@ pub fn lhdc_enc_top(
         lhdc_enc_lossy_freq_process(fdata_all_buffer, channel);
         lhdc_enc_lossy_nbyte_estimation(&mut *fdata_all_buffer, channel as usize);
         let mut bo;
+        let mut attempts = 0;
 
         loop {
+            attempts += 1;
             bo = BitOutputter::new(*data_l_out);
 
             let mut density_size_enc =
                 lhdc_enc_lossy_nbyte_out(fdata_all_buffer, &mut ctx.enc_arith_s, &mut bo, channel)
                     .unwrap_or(-2);
-            if density_size_enc > 0_i32 {
+            if density_size_enc > 0 || attempts >= 64 {
                 break;
             }
             let fdata_buffer: &mut fdata_buffer_struct =
                 &mut fdata_all_buffer.fdata_enc_buffer.level;
+            let previous_valid = fdata_buffer.valid;
             density_size_enc = fdata_buffer.fdata_q_true_len - fdata_buffer.fdata_q_esti_len;
             let offset = fdata_all_buffer.pixel_num - fdata_buffer.valid;
             let mut data = &fdata_buffer.fdata_q_quant[offset as usize..];
             let mut read_data_byte: &mut [i32] = &mut fdata_buffer.fdata_q_quant_rem;
             let mut bit_len = 0_i32;
             loop {
+                // 係数は対で削り、再見積もりに必要な最低 4 個を残す。
+                if fdata_buffer.valid <= 4 || data.len() < 2 || read_data_byte.len() < 2 {
+                    break;
+                }
                 if data[0] != 0 && data[1] != 0 {
                     fdata_buffer.fdata_q_len -= 2;
                     density_size_enc -= 2;
@@ -1196,10 +1203,13 @@ pub fn lhdc_enc_top(
                     break;
                 }
             }
+            if previous_valid == fdata_buffer.valid {
+                break;
+            }
             lhdc_enc_nbyte_esti(fdata_all_buffer);
         }
 
-        **data_l_out_size = bo.clear().expect("Error unhandled in original code") as i32;
+        **data_l_out_size = bo.clear().unwrap_or(0) as i32;
         channel += 1;
     }
     fdata_all_buffer.frame_count += 1;
@@ -1340,6 +1350,48 @@ pub fn lhdc_enc_encode(
 #[cfg(test)]
 mod frequency_tests {
     use super::*;
+
+    #[test]
+    fn impossible_bit_budget_stops_at_four_coefficients() {
+        let mut ctx = Context::new(2, 192_000, 50, 0).unwrap();
+        lhdc_enc_init(2, 16, 48_000, 50, 48_000, &mut ctx).unwrap();
+        // 無音の最小構成でも収まらない予算にし、削減不能の分岐を両チャンネルで通す。
+        ctx.ebuffer.target_range = 1;
+        ctx.ebuffer.target_range_bottom = 0;
+        let (mut left, mut right) = (0, 0);
+        lhdc_enc_top(&[0; 480], &mut left, &mut right, &mut ctx);
+        assert_eq!(ctx.ebuffer.fdata_enc_buffer.level.valid, 4);
+        assert!(left > 0 && right > 0);
+    }
+
+    #[test]
+    fn encodes_narrow_band_silence_and_sparse_frames_at_low_bitrates() {
+        for bitrate in [48_000, 64_000, 96_000] {
+            let mut ctx = Context::new(2, 192_000, 50, 0).unwrap();
+            lhdc_enc_init(2, 16, 48_000, 50, bitrate, &mut ctx).unwrap();
+            let mut output = [0; 128];
+            for frame in 0..32 {
+                let mut pcm = [0; 480];
+                // 単一周波数から無音へ移り、孤立した大振幅の後にも無音を挟む。
+                match frame % 4 {
+                    0 => {
+                        for (i, sample) in pcm.iter_mut().enumerate() {
+                            let phase = std::f64::consts::TAU * i as f64 / 48.0;
+                            *sample = (phase.sin() * 32_767.0) as i32;
+                        }
+                    }
+                    2 => {
+                        pcm[frame] = 32_767;
+                        pcm[479 - frame] = -32_768;
+                    }
+                    _ => {}
+                }
+                let mut size = 0;
+                lhdc_enc_encode(&mut pcm, &mut output, &mut size, &mut ctx);
+                assert_eq!(size, 2 + 2 * (bitrate / 3200));
+            }
+        }
+    }
 
     #[test]
     fn noise_floor_saturates_even_when_individual_bands_fit() {

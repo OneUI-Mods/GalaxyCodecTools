@@ -274,6 +274,13 @@ internal fun syncNativeOffloadMode(helper: Any?, fallback: Any?, method: Method?
 internal fun syncNativeSoftwareMode(helper: Any?, fallback: Any?, method: Method?): Boolean? =
     syncNativeOffloadMode(helper, fallback, method, 0)
 
+// UHQ の保存キーは旧世代の 8 が残っている場合もある。
+internal fun uhqCodecDbKeys(settings: CodecSettings): List<Int> = listOf(settings.sscIndex + 1, 8).distinct()
+
+private fun canCorrectCodecId(s: CodecSettings, type: Int, service: Any?): Boolean =
+    (type != 5 || s.unlockAptxAdaptive) && (type != 10 || s.unlockAptxLl) &&
+        (type != 11 || CodecPolicy.unlock(s, 11)) && service.profileCall("isDualPlayEnabled") != true
+
 internal fun Any?.correctCodecState(s: CodecSettings, type: Int, stateMachine: Boolean) {
     if (this == null || !s.masterEnabled) return
     fun correctInt(name: String, resolve: (Int) -> Int) {
@@ -288,7 +295,8 @@ internal fun Any?.correctCodecState(s: CodecSettings, type: Int, stateMachine: B
     // 状態機械が切り替え前の経路を保存しても、次のアクティブ化に持ち越さない。
     if (stateMachine && CodecPolicy.isOffloadAllowedForCodecIndex(s, type) == false)
         correctInt("mOffloadMode") { 0 }
-    correctInt("mCurCodecId") { CodecPolicy.normalizeBigDataCodecId(type, it, s.lhdcv5Supported) }
+    if (canCorrectCodecId(s, type, profileField("mService")))
+        correctInt("mCurCodecId") { CodecPolicy.normalizeBigDataCodecId(type, it, s.lhdcv5Supported) }
 }
 
 // RemoteDevices など、クラスやメソッドがパッケージ内に限定されている実装にも対応する。
@@ -488,7 +496,7 @@ internal data class BluetoothConfiguration private constructor(
 
     // 診断用の要求値は保持し、アプリの起動を待たずに端末の対応範囲で適用する。
     val native = requested.copy(
-        unlockAptxAdaptive = requested.unlockAptxAdaptive && adaptiveCompanion,
+        unlockAptxAdaptive = requested.unlockAptxAdaptive && adaptiveCompanion && offloadCapabilities.allowsAdaptive,
         ultraLowLatencyMode = requested.ultraLowLatencyMode && qualcommBluetooth,
         offloadAptxHd = requested.offloadAptxHd && offloadCapabilities.supportsCodec("aptxhd"),
         offloadAac = requested.offloadAac && offloadCapabilities.supportsCodec("aac"),
@@ -995,13 +1003,13 @@ internal class A2dpHooks(
             else audioTarget(command.targetKey, service, includeLeAudio = false)?.device
         if (device == null) return "no_device"
         if (service.profileCall("isDualPlayEnabled") == true) return "dual_play"
-        val sscIndex = settings.sscIndex
-        val checkIndex = when (command.codecIndex) {
-            4 -> 4
-            sscIndex + 1 -> sscIndex
-            else -> null
+        val s = settings
+        val disabled = when (command.codecIndex) {
+            4 -> disabledByUser(service, device, 4)
+            s.sscIndex + 1 -> uhqCodecDbKeys(s).any { disabledByUser(service, device, it) }
+            else -> false
         }
-        if (checkIndex != null && disabledByUser(service, device, checkIndex)) return "disabled"
+        if (disabled) return "disabled"
         val method = preferenceMethod ?: return "failed"
         val status = liveCodecStatus(service, device) ?: return "failed"
         val matching = status.codecsSelectableCapabilities.orEmpty().filter { index(it) == command.codecIndex }
@@ -1366,9 +1374,19 @@ internal class A2dpHooks(
     }.getOrDefault(false)
 
     private fun installOffloadSync() {
+        val nativeMode = resolver.nativeSetOffloadMode()
+        // 純正の updateBtDevToAudio から切り替わった場合も、成功したモードだけを記録する。
+        val trackingNativeMode = nativeMode?.let { method ->
+            val id = "codec.A2dpNativeInterface.setOffloadMode"
+            val installed = register(id, method) { chain, result ->
+                if (result != false) (chain.args.getOrNull(0) as? Int)?.let { lastSyncedNativeMode.set(it) }
+                result
+            }
+            if (installed) deoptimizeCallers("deopt.$id", resolver.setReconfigA2dpCallers())
+            installed
+        } == true
         resolver.notifyHalSwitchInAdvance()?.let { method ->
             val id = "codec.A2dpServiceHelper.notifyHalSwitchInAdvance"
-            val nativeMode = resolver.nativeSetOffloadMode()
             val installed = registerAround(id, method) { chain ->
                 val s = settings
                 if (retired || !s.masterEnabled) return@registerAround chain.proceed()
@@ -1397,7 +1415,7 @@ internal class A2dpHooks(
                     val synced = targetNativeMode?.let { mode ->
                         runCatching { syncNativeOffloadMode(helper, nativeInterfaceRef.get(), nativeMode, mode) }
                             .onFailure { context.hookError("codec.A2dpNativeInterface.setOffloadMode", it) }.getOrNull()
-                            .also { if (it == true) lastSyncedNativeMode.set(mode) }
+                            .also { if (!trackingNativeMode && it == true) lastSyncedNativeMode.set(mode) }
                     }
                     if (effective != requested || synced == false || targetNativeMode == 1)
                         context.diagnostic("hal_switch_advance",
@@ -1726,7 +1744,7 @@ internal class A2dpHooks(
             val activeIndex = activeCodecIndex(chain.thisObject!!)
             val peer = chain.args[1] as Int
             val checkPeer = result == false && (s.offloadAac || s.offloadLdac || s.unlockAptxAdaptive)
-            val uhq = checkPeer && peer and CodecPolicy.SSC_UHQ != 0 && enabled(chain, s.sscIndex)
+            val uhq = checkPeer && peer and CodecPolicy.SSC_UHQ != 0 && uhqCodecDbKeys(s).any { enabled(chain, it) }
             val ldac = checkPeer && peer and CodecPolicy.CODEC_LDAC != 0 && enabled(chain, 4)
             CodecPolicy.isOffloadSupportedNextCodec(s, result as Boolean, peer, ldac, uhq, activeIndex)
         }
@@ -1735,7 +1753,7 @@ internal class A2dpHooks(
             val s = settings
             if (!s.masterEnabled) return@hook result
             val activeIndex = activeCodecIndex(chain.thisObject!!)
-            CodecPolicy.checkHqCodecState(s, result as Boolean, enabled(chain, s.sscIndex), activeIndex)
+            CodecPolicy.checkHqCodecState(s, result as Boolean, uhqCodecDbKeys(s).any { enabled(chain, it) }, activeIndex)
         }
     }
 
@@ -1878,6 +1896,7 @@ internal class A2dpHooks(
         selectableSampleRates: Int, s: CodecSettings,
     ) {
         if (retired || !s.masterEnabled || automaticLhdcRequest.get() != null || settings != s) return
+        if (service.profileCall("isDualPlayEnabled") == true) return
         if (!(s.lhdcv5Supported || s.unlockLhdcv5Beta) ||
             CodecCompat.index(current, s.lhdcv5Supported) != s.lhdcv5Index) {
             lhdcAttempts.reset(device)
@@ -1991,7 +2010,7 @@ internal class A2dpHooks(
                 status != null, capabilities.any { it.isMandatoryCodec },
                 !invalidLegacy && status?.isCodecConfigSelectable(effectiveConfig) == true,
                 ldacDisabled = type == 4 && disabledByUser(service, device, 4),
-                uhqDisabled = type == s.sscIndex + 1 && disabledByUser(service, device, s.sscIndex),
+                uhqDisabled = type == s.sscIndex + 1 && uhqCodecDbKeys(s).any { disabledByUser(service, device, it) },
                 invalidLegacyCodecType = invalidLegacy)
             if (reason == null && device != null) synchronized(retry) {
                 // 照会中に切断や次の選択があった場合は、古い要求で保護を復活させない。
@@ -2078,9 +2097,9 @@ internal class A2dpHooks(
                 val original = value.getInt(event)
                 val config = (status.get(event) as? BluetoothCodecStatus)?.codecConfig
                 val type = config?.let(::index)
-                if (type != null && (type != 5 || settings.unlockAptxAdaptive) &&
-                    (type != 10 || settings.unlockAptxLl) && (type != 11 || CodecPolicy.unlock(settings, 11))) {
-                    val normalized = CodecPolicy.normalizeBigDataCodecId(type, original, settings.lhdcv5Supported)
+                val s = settings
+                if (type != null && canCorrectCodecId(s, type, service)) {
+                    val normalized = CodecPolicy.normalizeBigDataCodecId(type, original, s.lhdcv5Supported)
                     if (original != normalized) value.setInt(event, normalized)
                 }
                 original

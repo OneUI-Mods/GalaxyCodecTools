@@ -127,7 +127,7 @@ class A2dpSymbolsTest {
         private fun setOffloadMode(value: Int) { mode = value }
     }
 
-    private class Helper(val mA2dpNativeInterface: NativeInterface? = null) {
+    private class Helper(val mA2dpNativeInterface: NativeInterface? = null, val mService: Any? = null) {
         var mCurCodecId = 0
     }
 
@@ -182,9 +182,26 @@ class A2dpSymbolsTest {
         assertEquals(0, other.mode)
     }
 
-    private class CachedState {
+    private class CachedState(val mService: Any? = null) {
         var mCurCodecId = 0
         var mOffloadMode = 1
+    }
+
+    @Test fun preservesStockIdsForLc3DisabledExtensionsAndDualPlay() {
+        val stock = CodecSettings(lhdcv5Supported = false, unlockAptxAdaptive = false,
+            unlockAptxLl = false, unlockLhdcv5Beta = false)
+        val unlocked = stock.copy(unlockAptxAdaptive = true, unlockAptxLl = true, unlockLhdcv5Beta = true)
+        val service = object { fun isDualPlayEnabled() = true }
+        for (type in listOf(5, 10, 11)) {
+            for ((settings, broker) in listOf(stock to null, unlocked to service)) {
+                val helper = Helper(mService = broker)
+                val cache = CachedState(broker)
+                helper.correctCodecState(settings, type, stateMachine = false)
+                cache.correctCodecState(settings, type, stateMachine = true)
+                assertEquals(0, helper.mCurCodecId)
+                assertEquals(0, cache.mCurCodecId)
+            }
+        }
     }
 
     @Test fun restoresIdsAndDiscardsOnlyDisallowedCachedOffload() {

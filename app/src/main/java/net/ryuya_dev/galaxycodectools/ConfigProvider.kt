@@ -135,9 +135,10 @@ class ConfigProvider : ContentProvider() {
                     putBoolean("lhdcv5SwReady", CodecPolicy.lhdcv5SoftwareReady(report.nativeStatus))
                     putBoolean("aptxLlReady", status["aptx_ll_ready"] == "1" &&
                         status["state"] in setOf("installed", "partial"))
+                    val props = report.deviceProperties()
                     putBoolean("adaptiveReady", status["aptx_ad_ready"] == "1" &&
                         status["state"] in setOf("installed", "partial") &&
-                        SnapdragonGuard.aptxAdaptiveCompanionActive(report.deviceProperties()))
+                        SnapdragonGuard.canSetAptxAdaptive(true, props, report.offloadCapabilities(props)))
                 }
             }
             "report" -> {

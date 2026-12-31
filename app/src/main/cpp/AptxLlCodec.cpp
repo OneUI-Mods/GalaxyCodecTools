@@ -194,7 +194,8 @@ const AptxLlInfo &aptxLlSourceCaps() {
 
 bool aptxLlCodecTypeEquals(const uint8_t *a, const uint8_t *b) {
   if (!isAptxLlCodecInfo(a) || !isAptxLlCodecInfo(b)) return false;
-  return isAptxLlCapabilityInfo(a) || isAptxLlCapabilityInfo(b) || aptxLlCodecEquals(a, b);
+  // 単一能力の SEP はレートとチャンネルで照合し、双方向フラグとバッファ調整値は除く。
+  return isAptxLlCapabilityInfo(a) || isAptxLlCapabilityInfo(b) || a[9] == b[9];
 }
 
 bool aptxLlCodecEquals(const uint8_t *a, const uint8_t *b) {

@@ -320,7 +320,12 @@ void sendFrames(uint64_t nowUs) {
     lock.unlock();
     const auto count = read(pcm.data(), size);
     lock.lock();
-    if (generation != session || !count || count > size) return;
+    if (generation != session || count > size) return;
+    if (!count) {
+      // PCM が途切れた時間を再開直後の送信量に加算しない。
+      e.credit = 0;
+      return;
+    }
     if (count < size) std::memset(pcm.data() + count, 0, size - count);
     e.credit -= block;
     e.pendingBytes += count;
@@ -364,8 +369,10 @@ bool isLhdcv5CapabilityInfo(const uint8_t *info) {
       (std::popcount(unsigned(info[9] & caps[9])) > 1 || std::popcount(unsigned(info[10] & 7)) > 1);
 }
 bool lhdcv5CodecTypeEquals(const uint8_t *a, const uint8_t *b) {
+  // ステレオ固定のため、単一能力ではレートと対応ビット深度だけを照合する。
   return isLhdcv5CodecInfo(a) && isLhdcv5CodecInfo(b) &&
-      (isLhdcv5CapabilityInfo(a) || isLhdcv5CapabilityInfo(b) || lhdcv5CodecEquals(a, b));
+      (isLhdcv5CapabilityInfo(a) || isLhdcv5CapabilityInfo(b) ||
+       ((a[9] & caps[9]) == (b[9] & caps[9]) && (a[10] & b[10] & 6)));
 }
 bool lhdcv5CodecEquals(const uint8_t *a, const uint8_t *b) {
   return isLhdcv5CodecInfo(a) && isLhdcv5CodecInfo(b) && !std::memcmp(a + 9, b + 9, wireSize - 9);

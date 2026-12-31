@@ -445,6 +445,11 @@ internal class LeAudioPreferenceState {
     }
 }
 
+internal fun suppressLeAudioGameDisable(
+    gameMode: Boolean, manualGameMode: Boolean?, manualGroupId: Int?, selectedGroupId: Int?,
+): Boolean = gameMode || (manualGameMode == true &&
+    (manualGroupId == null || selectedGroupId == null || manualGroupId == selectedGroupId))
+
 internal fun leAudioGameMethod(owner: Class<*>): Method? = try {
     owner.getDeclaredMethod("setInGame", java.lang.Boolean.TYPE)
 } catch (_: NoSuchMethodException) {
@@ -1720,7 +1725,8 @@ internal class LeAudioHooks(
         }) { chain ->
             if (retired || ownGameCall.get() == true) return@hook chain.proceed()
             val enable = chain.args[0] == true
-            val suppress = !enable && settings.gameMode
+            val suppress = !enable && suppressLeAudioGameDisable(
+                settings.gameMode, manualGameMode, manualGroupId, selected?.id)
             val result = if (suppress) null else chain.proceed()
             chain.thisObject?.let { instance ->
                 post("game") {

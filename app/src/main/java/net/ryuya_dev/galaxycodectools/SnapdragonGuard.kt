@@ -10,6 +10,9 @@ internal enum class QhsNvmState {
 internal enum class A2dpOffloadState { SUPPORTED, DISABLED, UNSUPPORTED, UNKNOWN }
 
 internal data class A2dpOffloadCapabilities(val state: A2dpOffloadState, val codecs: Set<String>) {
+    // Adaptive は追加モジュールが提供するため、純正の一覧にはなくてもオフロード自体は必要。
+    val allowsAdaptive get() = state != A2dpOffloadState.DISABLED && state != A2dpOffloadState.UNSUPPORTED
+
     fun supportsCodec(token: String) = state == A2dpOffloadState.SUPPORTED && token.lowercase() in codecs
 
     fun isPermanentlyUnsupported(token: String) = state == A2dpOffloadState.UNSUPPORTED ||
@@ -134,8 +137,10 @@ internal object SnapdragonGuard {
     fun isCompanionOutdated(props: Map<String, String>, bundledVersionCode: Int, pendingReboot: Boolean) =
         companionActive(props) && !pendingReboot && companionVersionCode(props) < bundledVersionCode
 
-    fun canSetAptxAdaptive(enabled: Boolean, props: Map<String, String>) =
-        !enabled || aptxAdaptiveCompanionActive(props)
+    fun canSetAptxAdaptive(
+        enabled: Boolean, props: Map<String, String>,
+        capabilities: A2dpOffloadCapabilities = a2dpOffloadCapabilities(props, propsReported = false),
+    ) = !enabled || (aptxAdaptiveCompanionActive(props) && capabilities.allowsAdaptive)
 
     fun aptxLosslessR22Active(props: Map<String, String> = properties()) =
         aptxAdaptiveCompanionActive(props) && props[APTX_R22] == "true"

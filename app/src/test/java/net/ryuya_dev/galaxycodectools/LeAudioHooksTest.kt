@@ -15,6 +15,16 @@ import org.junit.Test
 import java.util.Optional
 
 class LeAudioHooksTest {
+    @Test fun externalGameDisableRespectsTheManualGroupUntilAnotherGroupIsSelected() {
+        assertTrue(suppressLeAudioGameDisable(true, false, 7, 8))
+        assertTrue(suppressLeAudioGameDisable(false, true, null, 8))
+        assertTrue(suppressLeAudioGameDisable(false, true, 7, null))
+        assertTrue(suppressLeAudioGameDisable(false, true, 7, 7))
+        assertFalse(suppressLeAudioGameDisable(false, true, 7, 8))
+        assertFalse(suppressLeAudioGameDisable(false, false, 7, 7))
+        assertFalse(suppressLeAudioGameDisable(false, null, null, null))
+    }
+
     @Test fun vcpMuteRequiresBothMuteStatesToBeKnownAndClear() {
         assertTrue(canMuteLeAudioGroup(false, false))
         for (muted in listOf(true, null)) {

@@ -169,6 +169,22 @@ class SnapdragonGuardTest {
         assertFalse(SnapdragonGuard.canSetAptxAdaptive(true, mapOf(SnapdragonGuard.APTX_R22 to "true")))
     }
 
+    @Test fun adaptiveRequiresOffloadEvenWithActiveCompanionAndPreservesTheRequest() {
+        val available = radio + hal + fullA2dpOffloadProperties
+        assertTrue(BluetoothConfiguration(requested, available).native.unlockAptxAdaptive)
+        for (props in listOf(available + (SnapdragonGuard.A2DP_OFFLOAD_DISABLED to "true"),
+            available + (SnapdragonGuard.A2DP_OFFLOAD_SUPPORTED to "false"), radio + hal)) {
+            val config = BluetoothConfiguration(requested, props)
+            assertTrue(config.adaptiveCompanion && config.requested.unlockAptxAdaptive)
+            assertFalse(config.native.unlockAptxAdaptive)
+            val caps = Snapshot(pid = 0, properties = props.summary()).offloadCapabilities(props)
+            assertFalse(caps.allowsAdaptive)
+            assertFalse(SnapdragonGuard.canSetAptxAdaptive(true, props, caps))
+            assertTrue(SnapdragonGuard.canSetAptxAdaptive(false, props, caps))
+        }
+        assertTrue(SnapdragonGuard.canSetAptxAdaptive(true, available))
+    }
+
     @Test fun disablingAdaptiveIsAlwaysAllowed() {
         assertTrue(SnapdragonGuard.canSetAptxAdaptive(false, mapOf(SnapdragonGuard.COMPANION to "1")))
         assertTrue(SnapdragonGuard.canSetAptxAdaptive(false, emptyMap()))

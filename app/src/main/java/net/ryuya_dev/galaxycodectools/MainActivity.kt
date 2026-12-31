@@ -90,6 +90,9 @@ internal fun Snapshot.offloadCapabilities(props: Map<String, String>): A2dpOfflo
     return SnapdragonGuard.a2dpOffloadCapabilities(props, propsReported)
 }
 
+private val A2dpOffloadCapabilities.unavailableSummary: Int
+    get() = if (state == A2dpOffloadState.DISABLED) R.string.offload_disabled else R.string.offload_unsupported
+
 internal class OffloadToggleBinding(
     private val token: String,
     private val hint: Int,
@@ -104,11 +107,7 @@ internal class OffloadToggleBinding(
 
     fun update(caps: A2dpOffloadCapabilities, requested: Boolean, available: Boolean) {
         val allowed = caps.isToggleAllowed(token)
-        val summary = when {
-            allowed -> hint
-            caps.state == A2dpOffloadState.DISABLED -> R.string.offload_disabled
-            else -> R.string.offload_unsupported
-        }
+        val summary = if (allowed) hint else caps.unavailableSummary
         // 一時的なオフ表示や復帰時のチェック変更をユーザー操作として保存しない。
         updatingOffload = true
         try {
@@ -477,8 +476,8 @@ class MainActivity : AppCompatActivity() {
             save(settings.copy(unlockAptxHd = it))
         }
         unlock.divider()
-        val adaptive = unlock.toggle(getString(R.string.adaptive_experimental), R.string.adaptive_summary,
-            settings.unlockAptxAdaptive)
+        val (adaptive, adaptiveSummary) = unlock.toggleWithSummary(
+            getString(R.string.adaptive_experimental), R.string.adaptive_summary, settings.unlockAptxAdaptive)
         unlock.divider()
         val qhs = unlock.toggle(getString(R.string.qhs_switch), R.string.qhs_summary, false)
         unlock.divider()
@@ -552,7 +551,7 @@ class MainActivity : AppCompatActivity() {
             button.isChecked = requestedQhs
             requestQhs(enable)
         }
-        fun updateCompanion(props: Map<String, String>, qualcommBluetooth: Boolean) {
+        fun updateCompanion(props: Map<String, String>, qualcommBluetooth: Boolean, caps: A2dpOffloadCapabilities) {
             val stage = pendingStage
             val pending = stage?.modulePending == true
             val state = companionInstallState(props, pending)
@@ -585,20 +584,26 @@ class MainActivity : AppCompatActivity() {
             val last = CompanionSession.lastAdspTelemetry
             measured.isVisible = last != null
             measured.text = last?.let { adspSummary(it) }
-            displayedAdaptive = qualcommBluetooth && settings.unlockAptxAdaptive
+            val adaptiveAvailable = qualcommBluetooth && caps.allowsAdaptive
+            displayedAdaptive = adaptiveAvailable && settings.unlockAptxAdaptive
             adaptive.isChecked = displayedAdaptive
-            adaptive.isEnabled = qualcommBluetooth && master.isChecked && canManage
+            adaptive.isEnabled = adaptiveAvailable && master.isChecked && canManage
+            adaptiveSummary.setText(if (qualcommBluetooth && !caps.allowsAdaptive) caps.unavailableSummary
+                else R.string.adaptive_summary)
             adaptive.text = getString(R.string.adaptive_experimental) +
                 if (qualcommBluetooth) "" else " · ${getString(R.string.status_unsupported)}"
         }
         adaptive.setOnCheckedChangeListener { button, on ->
             // スイッチを保存済みの状態に戻したときは、変更処理を繰り返さない。
             if (on == displayedAdaptive) return@setOnCheckedChangeListener
-            val props = store.snapshot().deviceProperties()
-            if (!SnapdragonGuard.canSetAptxAdaptive(on, props)) {
+            val report = store.snapshot()
+            val props = report.deviceProperties()
+            val caps = report.offloadCapabilities(props)
+            if (!SnapdragonGuard.canSetAptxAdaptive(on, props, caps)) {
                 button.isChecked = false
-                update(store.snapshot())
-                if (SnapdragonGuard.hasQualcommBluetooth(props)) showCompanionWarning(SnapdragonGuard.companionState(props))
+                update(report)
+                if (!caps.allowsAdaptive) message(caps.unavailableSummary)
+                else if (SnapdragonGuard.hasQualcommBluetooth(props)) showCompanionWarning(SnapdragonGuard.companionState(props))
                 else message(R.string.status_unsupported)
                 return@setOnCheckedChangeListener
             }
@@ -661,7 +666,8 @@ class MainActivity : AppCompatActivity() {
                     }
                     add(getString(systemStatus))
                 }
-                if (needsBluetoothToggleForAdaptive(settings, report, SnapdragonGuard.aptxAdaptiveCompanionActive(props)))
+                val adaptiveAllowed = SnapdragonGuard.canSetAptxAdaptive(true, props, offloadCaps)
+                if (needsBluetoothToggleForAdaptive(settings, report, adaptiveAllowed))
                     add(getString(R.string.adaptive_bt_toggle_required))
                 if (needsBluetoothToggleForAptxLl(settings, report))
                     add(getString(R.string.aptx_ll_bt_toggle_required))
@@ -683,7 +689,7 @@ class MainActivity : AppCompatActivity() {
             updatePriority(available, qualcommBluetooth)
             updateSink(available)
             // 一括設定の後で、処理中のスイッチと主スイッチに依存しない追加モジュールの操作可否を反映する。
-            updateCompanion(props, qualcommBluetooth)
+            updateCompanion(props, qualcommBluetooth, offloadCaps)
         }
     }
 

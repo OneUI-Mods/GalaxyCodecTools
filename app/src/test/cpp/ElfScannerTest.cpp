@@ -1235,7 +1235,7 @@ struct SourceRegistration : Fixture {
   size_t loop{}, split{}, uuid{}, zero{}, sep{}, increment{}, bound{}, secondBound{};
   Address at(size_t i) const { return reinterpret_cast<Address>(code + i); }
 
-  explicit SourceRegistration(unsigned first = 12) {
+  explicit SourceRegistration(unsigned first = 12, bool lhdcv5Gate = false) {
     const auto alloc = next();
     emit(paciasp);
     emit(0xd65f03c0);
@@ -1246,6 +1246,7 @@ struct SourceRegistration : Fixture {
     emit(paciasp);
     reference("Disable APTX HD");
     reference("Disable LC3");
+    if (lhdcv5Gate) reference("Disable LHDCV5");
     const auto create = next();
     emit(paciasp);
     for (unsigned i = first; i < first + 3; ++i) {
@@ -1335,6 +1336,13 @@ void checkSourceRegistration() {
     f.code[f.increment + 1] = 0x6b17031f; // 比較の左右が逆でも上限レジスタは同じ。
     assert(f.scan().sourceSepLoopPatch == f.at(f.sep));
   }
+  // One UI 9 では純正 LHDC v5 があるので、送信 SEP が 11 個でも aptX LL を登録できる。
+  SourceRegistration oneUi9(12, true);
+  oneUi9.code[oneUi9.secondBound] = 0x71002d1f;
+  const auto gated = oneUi9.scan();
+  assert(gated.hasLhdcv5Gate && gated.sinkSbcIndex == 12 && gated.sourceSepCapacity == 11);
+  assert(gated.sourceLoopLimit() == 11 && gated.hasSourceLoopPatch() && gated.sourceSepReady);
+  assert(gated.sourceSepLoopReplacement == (movSize(11) | 23) && !software.canInjectLhdcv5(gated));
   // One UI 7 の固定長配列は拡張せず、生成・登録を両方とも止める。
   SourceRegistration legacy;
   legacy.code[legacy.increment] = 0x110006f7;
@@ -1500,7 +1508,8 @@ void checkSinkCtor(unsigned first = 13) {
   assert(unique.hasSourceLoopPatch() == (first > 10));
   if (first > 10) {
     assert(unique.inlineSourceLoopPatch == reinterpret_cast<Address>(f.code + loop + 1));
-    assert(unique.inlineSourceLoopOriginal == 0x7100267f && unique.inlineSourceLoopReplacement == (first >= 12 ? 0x7100327fu : 0x71002e7fu));
+    assert(unique.hasLhdcv5Gate && unique.inlineSourceLoopOriginal == 0x7100267f &&
+           unique.inlineSourceLoopReplacement == 0x71002e7f);
     f.code[loop + 5] = 0x54ffffa1;
     const auto ambiguous = f.scan();
     assert(!ambiguous.hasSourceLoopPatch() && !ambiguous.inlineSourceLoopPatch && !ambiguous.conflictMask);

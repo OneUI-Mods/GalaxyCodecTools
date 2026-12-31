@@ -83,14 +83,19 @@ void exercise(void *obj, uint16_t mtu) {
   api->feeding_reset();
   underflow = true;
   api->send_frames(0);
+  api->send_frames(80000);
   assert(!packets);
   underflow = false;
+  // 明示的なフラッシュなしで再開し、直近の 10 ms 分だけ読み出す。
+  api->send_frames(90000);
+  assert(readCount > 0 && readCount <= rate * interval / 1000);
   api->feeding_flush();
+  const auto resumedSamples = samples;
   for (unsigned i = 1; i <= 14; ++i) {
     api->set_transmit_queue_length(i % 3);
     api->send_frames(i * interval * 1000);
   }
-  assert(packets && samples && samples <= rate * interval * 14 / 1000);
+  assert(packets && samples > resumedSamples && samples - resumedSamples <= rate * interval * 14 / 1000);
   api->feeding_reset();
   stop = shortRead = true;
   auto before = packets;
@@ -100,7 +105,7 @@ void exercise(void *obj, uint16_t mtu) {
   stop = shortRead = false;
   const auto diag = lhdcv5SwDiagSnapshot();
   assert(diag.encoderInitHits == initial.encoderInitHits + 1 && diag.lastMtu == mtu);
-  assert(diag.sendHits == initial.sendHits + 17 && diag.headerHits == initial.headerHits + packets);
+  assert(diag.sendHits == initial.sendHits + 19 && diag.headerHits == initial.headerHits + packets);
   assert(std::string_view(diag.lastError) == "none" && diag.encoderFailures == initial.encoderFailures);
   api->encoder_cleanup();
   api->encoder_cleanup();
@@ -205,6 +210,18 @@ int main() {
   std::memcpy(obj + layout.userOff + 24, &requested, 8);
   assert(!setConfig(obj, restricted.data(), true, out.data()));
   assert(out[9] == 0x10 && out[10] == 0xd4 && !out[12] && obj[layout.currentOff + 24] == 5);
+  auto single = out;
+  single[12] = 0x40;
+  assert(!isLhdcv5CapabilityInfo(single.data()) && !isLhdcv5CapabilityInfo(out.data()));
+  assert(lhdcv5CodecTypeEquals(single.data(), out.data()) && !lhdcv5CodecEquals(single.data(), out.data()));
+  single[12] |= 0x80;
+  single[13] = 1;
+  assert(lhdcv5CodecTypeEquals(out.data(), single.data()));
+  single[10] = 0xd2;
+  assert(!lhdcv5CodecTypeEquals(single.data(), out.data()));
+  single[10] = out[10];
+  single[9] = 0x20;
+  assert(!lhdcv5CodecTypeEquals(single.data(), out.data()));
   for (auto invalid : {0xc4, 0x14, 0xd2}) {
     auto mismatch = out;
     mismatch[10] = invalid;
