@@ -162,6 +162,14 @@ internal class PendingLeAudioProbe(
     override fun run() = onTimeout(this)
 }
 
+// 開始時は両方のミュート状態を確認できた場合だけ介入する。
+internal fun canMuteLeAudioGroup(isGroupMuted: Boolean?, isSystemMusicMuted: Boolean?) =
+    isGroupMuted == false && isSystemMusicMuted == false
+
+// 自分で送ったミュートが VCP に反映されても、システム側で明示的にミュートされた場合だけ解除を控える。
+internal fun shouldUnmuteLeAudioGroup(hasVolumeControlService: Boolean, isSystemMusicMuted: Boolean?) =
+    hasVolumeControlService && isSystemMusicMuted != true
+
 /** 切替前から再生再開直後まで、同じグループへの連続した要求を一度のミュートにまとめる。 */
 internal class LeAudioSwitchMuteController(
     private val postDelayed: (Runnable, Long) -> Boolean,
@@ -650,7 +658,7 @@ internal class LeAudioHooks(
         removeCallbacks = removeCallbacks,
         isStreaming = { isGroupStreaming(native.get().profileField("mService") ?: leAudioService(), it) },
         canMute = ::canMuteGroup,
-        shouldUnmute = ::shouldUnmuteGroup,
+        shouldUnmute = { shouldUnmuteLeAudioGroup(volumeControlService() != null, systemMusicMuted()) },
         sendMute = { sendVcpMute(it, mute = true, reason = "switch") },
         sendUnmute = { groupId, reason -> sendVcpMute(groupId, mute = false, reason = reason) },
     )
@@ -1311,24 +1319,21 @@ internal class LeAudioHooks(
     private fun volumeControlService() =
         loader.profileService("vc.VolumeControlService", "getVolumeControlService", "getVolumeControlService")
 
-    // ユーザーのミュート状態を確認できない機種では、イヤホン側にも介入しない。
-    private fun isSystemOrVcpMuted(vc: Any, groupId: Int): Boolean = runCatching {
-        vc.javaClass.profileMethod("getGroupMute", Integer.TYPE).invoke(vc, groupId) == true ||
-            context.getSystemService(AudioManager::class.java)?.isStreamMute(AudioManager.STREAM_MUSIC) == true
-    }.getOrDefault(true)
+    private fun systemMusicMuted(): Boolean? = runCatching {
+        context.getSystemService(AudioManager::class.java)?.isStreamMute(AudioManager.STREAM_MUSIC)
+    }.getOrNull()
 
     private fun canMuteGroup(groupId: Int): Boolean {
         val vc = volumeControlService() ?: return false
-        return !retired && (vc.profileCall("getConnectedDevices") as? Collection<*>)?.isNotEmpty() == true &&
-            vc.profileField("mNativeInterface") != null && !isSystemOrVcpMuted(vc, groupId)
+        if (retired || (vc.profileCall("getConnectedDevices") as? Collection<*>)?.isNotEmpty() != true ||
+            vc.profileField("mNativeInterface") == null) return false
+        val groupMuted = runCatching {
+            vc.javaClass.profileMethod("getGroupMute", Integer.TYPE).invoke(vc, groupId) as? Boolean
+        }.getOrNull()
+        return canMuteLeAudioGroup(groupMuted, systemMusicMuted())
     }
 
-    private fun shouldUnmuteGroup(groupId: Int): Boolean {
-        val vc = volumeControlService() ?: return false
-        return !isSystemOrVcpMuted(vc, groupId)
-    }
-
-    // 音量表示とサービスのグループ別ミュート状態を変えず、VCP でイヤホンだけを制御する。
+    // 音量表示を操作せず、VCP でイヤホンに直接送る。
     private fun sendVcpMute(groupId: Int, mute: Boolean, reason: String): Boolean {
         val vcNative = volumeControlService().profileField("mNativeInterface") ?: return false
         return runCatching {

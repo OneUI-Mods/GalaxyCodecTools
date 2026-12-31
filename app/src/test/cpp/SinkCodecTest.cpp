@@ -1092,7 +1092,7 @@ void checkPlaybackHooks() {
     assert(std::strstr(events.data(), line));
   unlockAptxAdaptive = false;
   assert(a2dpTransportStartRequestHook(nullptr, false) == 1 && halStartRequest.hits == 40);
-  assert(halClientStartSessionHook(param) == -22 && halStartSession.hits == 41);
+  assert(halClientStartSessionHook(param) == -22 && halStartSession.hits == 42);
   unlockAptxAdaptive = true;
   assert(status.find("hal_upd_cfg_atag=-1;hal_upd_cfg_ctype=-1;hal_upd_cfg_stag=-1;"
                      "hal_start_ses_type=-1;hal_start_ses_atag=-1;hal_start_ses_ctype=-1;"
@@ -1149,6 +1149,68 @@ void checkPlaybackHooks() {
   assert(!halClientStartSessionHook(client));
   assert(halStartSession.snapshot().config == HalConfig{});
   adaptive.halTransportOff = adaptive.halAudioTagOff = adaptive.halTransportAudioTagOff = 0;
+}
+
+void checkHalUpdateRecovery() {
+  const auto saved = adaptive;
+  adaptive.halAudioTagOff = 0x68;
+  adaptive.halSehAidl = true;
+  unlockAptxAdaptive = false;
+  assert(enabled() && !playbackDiagnosticsEnabled() && effectiveSbcXqMode() == SbcXqMode::Off);
+  const auto sessions = halStartSession.hits.exchange(0);
+  struct Client {
+    std::array<int, 0x6c / 4> config{};
+    int updates{}, starts{}, startRc{};
+    bool started{}, reenter{}, reject{};
+  };
+  originalUpdateConfig = [](void *self, const void *config) {
+    auto &client = *static_cast<Client *>(self);
+    assert(config == client.config.data());
+    ++client.updates;
+    return client.started && !client.reject;
+  };
+  originalStartSession = [](void *self) {
+    auto &client = *static_cast<Client *>(self);
+    assert(++client.starts == 1);
+    if (client.reenter) assert(!halClientUpdateAudioConfigHook(self, client.config.data()));
+    client.started = client.startRc == 0;
+    return client.startRc;
+  };
+  auto update = [](Client &client) { return halClientUpdateAudioConfigHook(&client, client.config.data()); };
+  Client first, other;
+  assert(!update(other) && !other.starts && other.updates == 1);
+  assert(halClientStartSessionHook(&first) == 0 && halStartSession.hits == 1);
+  assert(update(first) && first.starts == 1 && first.updates == 1);
+  assert(update(other) && other.starts == 1 && other.updates == 3);
+  assert(std::strstr(nativeEvents.read().data(), "HAL_UPD_REC rc=0 ok=1 atag=0"));
+  for (int tag : {2, 3}) {
+    Client le;
+    le.config.back() = tag;
+    assert(!update(le) && !le.starts && le.updates == 1);
+  }
+  Client busy;
+  busy.config.back() = 1;
+  busy.startRc = -16;
+  assert(!update(busy) && busy.starts == 1 && busy.updates == 1);
+  assert(std::strstr(nativeEvents.read().data(), "HAL_UPD_REC rc=-16 ok=0 atag=1"));
+  Client nested;
+  nested.config.back() = 1;
+  nested.reenter = true;
+  assert(update(nested) && nested.starts == 1 && nested.updates == 3 && !inUpdateRecover);
+  Client rejected;
+  rejected.reject = true;
+  assert(!update(rejected) && rejected.starts == 1 && rejected.updates == 2);
+  Client disabled;
+  masterEnabled = false;
+  assert(!update(disabled) && !disabled.starts);
+  masterEnabled = true;
+  originalStartSession = nullptr;
+  assert(!update(disabled) && !disabled.starts);
+  readStatus();
+  assert(status.find(";hal_upd_rec=4/2;") != status.npos);
+  halStartSession.hits = sessions;
+  adaptive = saved;
+  unlockAptxAdaptive = true;
 }
 
 void checkLdacFallback() {
@@ -1472,10 +1534,11 @@ void checkAdaptiveHooks() {
     assert(bool(originalUpdateConfig.load()) == (fail != 25));
     assert(bool(originalStartSession.load()) == (fail != 26));
   }
-  // LDAC 単独の有効化では開始フックだけを登録し、後から Adaptive が同じ入口を再利用する。
+  // LDAC 単独でも更新と開始を登録し、後から Adaptive が同じ入口を再利用する。
   count = optionalCalls = 0;
   unlockAptxAdaptive = aptxAdReady = false;
   clearVendorHooks();
+  originalUpdateConfig = nullptr;
   originalStartSession = nullptr;
   adaptive = t;
   adaptive.halTransportOff = 0x20;
@@ -1488,7 +1551,7 @@ void checkAdaptiveHooks() {
         nullptr, nullptr, true, true, true, true, true, 4501, enabled);
   };
   configureLdac(true);
-  assert(!count && optionalCalls == 1 && originalStartSession.load() && ldacExamined);
+  assert(!count && optionalCalls == 2 && originalUpdateConfig.load() && originalStartSession.load() && ldacExamined);
   assert(!adaptiveExamined && !aptxAdReady);
   configureLdac(false);
   configureLdac(true);
@@ -1498,13 +1561,13 @@ void checkAdaptiveHooks() {
   Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureLowLatency(nullptr, nullptr, true);
   assert(!originalVsc && !standardExamined);
   configureLdac(true);
-  assert(!count && optionalCalls == 2 && originalVsc.load() && !adaptiveExamined);
+  assert(!count && optionalCalls == 3 && originalVsc.load() && !adaptiveExamined);
   Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureLowLatency(nullptr, nullptr, false);
   masterEnabled = false;
   Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxAdaptive(nullptr, nullptr, true);
   assert(!adaptiveExamined && !aptxAdReady);
   configureLdac(true);
-  assert(count == 17 && optionalCalls == 2 && aptxAdReady);
+  assert(count == 17 && optionalCalls == 3 && aptxAdReady);
   configureLdac(false);
   checkAdaptiveDelegation(info);
   originalIndex = [](Info) { return 77; };
@@ -1555,6 +1618,7 @@ void checkAdaptiveHooks() {
   assert(status.find("rva_btm_vsc=0x1a;") != status.npos);
   assert(status.ends_with("aptx_ad_hal_ch_mode=0;aptx_ad_hal_features=0xf000003"));
   checkStartDiagnostics();
+  checkHalUpdateRecovery();
   checkPlaybackHooks();
   checkLdacFallback();
   checkHalPayloadPositions();
@@ -2233,6 +2297,107 @@ void checkQtiCommands() {
   assert(buffer == 60);
   finish(0);
   enable(false);
+
+  // 応答を落とし、実時間を待たずに次のコマンドで期限切れを検出させる。
+  auto agePending = [] {
+    std::lock_guard lock(qtiMutex);
+    assert(qtiPendingSinceMs && !expireStaleQtiPendingLocked(qtiPendingSinceMs + 4999));
+    qtiPendingSinceMs = avdtNowMs() - 5001;
+    return qtiPendingGen;
+  };
+  auto assertReset = [](uint64_t generation) {
+    std::lock_guard lock(qtiMutex);
+    assert(qtiPendingGen == generation + 1 && !qtiPendingSinceMs && !qtiOwned && !qtiPriorOwned);
+    assert(!qtiStartPending && !nativeStartPending && !qtiStopPending && !qtiStopQueued);
+    assert(!nativeStartPatchedLatency && !startCb && !stopCb && !qtiModeLlEpoch);
+  };
+  auto ignoreLate = [](VscCb callback) {
+    const auto sent = calls, delivered = replies;
+    const auto events = nativeEvents.read();
+    uint8_t data[]{0, subop};
+    VscComplete success{opcode, 2, data};
+    callback(&success);
+    callback(nullptr);
+    assert(calls == sent && replies == delivered && nativeEvents.read() == events);
+  };
+  assert(captureAptxAdaptivePeerTlv(tlv.data(), tlv.size(), 3));
+  begin();
+  uint64_t generation;
+  {
+    std::lock_guard lock(qtiMutex);
+    generation = qtiPendingGen;
+    assert(qtiStartPending && !expireStaleQtiPendingLocked(qtiPendingSinceMs + 4999));
+    assert(expireStaleQtiPendingLocked(qtiPendingSinceMs + 5000));
+  }
+  assertReset(generation);
+  ignoreLate(completion);
+  begin();
+  const auto lateStart = completion;
+  halt();
+  assert(qtiStartPending && qtiStopQueued);
+  generation = agePending();
+  begin();
+  assert(qtiPendingGen == generation + 1 && qtiStartPending && !qtiPriorOwned && !qtiStopQueued && !stopCb);
+  assert(std::strstr(nativeEvents.read().data(), "QTI_PEND_EXP op=qti_start"));
+  ignoreLate(lateStart);
+  assert(qtiStartPending && startCb == reply);
+  finish(0);
+  assert(qtiOwned && !qtiPendingSinceMs);
+
+  // 再開が失効した場合は元の所有権で STOP を送り、STOP 自体が失効したら純正に戻す。
+  begin();
+  assert(qtiPriorOwned);
+  agePending();
+  halt();
+  assert(opcode == qtiOpcode && subop == 5 && qtiOwned && qtiStopPending);
+  const auto lateStop = completion;
+  generation = agePending();
+  halt();
+  assertReset(generation);
+  assert(opcode == standardOpcode && completion == reply);
+  assert(std::strstr(nativeEvents.read().data(), "QTI_PEND_EXP op=stop"));
+  ignoreLate(lateStop);
+
+  // 標準 START も同じ期限で解放し、古い拒否応答で再送やフォールバックを起こさない。
+  enable(true);
+  native();
+  assert(nativeStartPending && nativeStartPatchedLatency);
+  const auto lateNativeStart = completion;
+  generation = agePending();
+  native();
+  assert(qtiPendingGen == generation + 1 && nativeStartPending && nativeStartPatchedLatency);
+  assert(std::strstr(nativeEvents.read().data(), "QTI_PEND_EXP op=native_start"));
+  ignoreLate(lateNativeStart);
+  halt();
+  finish(0);
+  assert(opcode == standardOpcode && subop == 2 && qtiStopPending && !qtiStopQueued);
+  const auto lateNativeStop = completion;
+  generation = qtiPendingGen;
+  Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_resetAptxAdaptiveNegotiation(
+      nullptr, nullptr, nullptr);
+  assertReset(generation);
+  ignoreLate(lateNativeStop);
+
+  native();
+  halt();
+  assert(nativeStartPending && qtiStopQueued);
+  generation = qtiPendingGen;
+  Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure(
+      nullptr, nullptr, false, false, false, false, false, 4501, false);
+  assertReset(generation);
+  ignoreLate(completion);
+  masterEnabled = true;
+  enable(false);
+  assert(captureAptxAdaptivePeerTlv(tlv.data(), tlv.size(), 3));
+  begin();
+  assert(qtiStartPending && qtiOwned);
+  generation = qtiPendingGen;
+  Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxAdaptive(nullptr, nullptr, false);
+  assertReset(generation);
+  ignoreLate(completion);
+  unlockAptxAdaptive = true;
+  native();
+  assert(completion == reply);
 }
 
 struct SbcHalClient {
@@ -2295,6 +2460,17 @@ void checkSbcHalUpdate(Info hal, int oldRate, int fullRate, int limitedRate) {
   update(38, 38, limitedRate, false);
   assert(sbcXqHalHits == hits + 5 && sbcXqHalMtu == 663 && sbcXqHalBp == 38 && sbcXqKbps == 453);
   assert(halUpdateConfig.failures == failures + 1);
+  // 復旧後の再試行にも同じ調整済みの構成を渡し、呼び出し元には元の構成を返す。
+  const auto start = originalStartSession.exchange(+[](void *self) {
+    static_cast<SbcHalClient *>(self)->success = true;
+    return 0;
+  });
+  const auto before = config;
+  const auto callsBeforeRetry = client.calls;
+  assert(halClientUpdateAudioConfigHook(&client, config.data()));
+  assert(client.calls == callsBeforeRetry + 2 && config == before);
+  assert(halUpdateConfig.failures == failures + 1);
+  originalStartSession = start;
   const auto startFailures = halStartSession.failures.load();
   assert(halClientStartSessionHook(nullptr) == -16 && halStartSession.failures == startFailures);
   assert(halClientStartSessionHook(&client) == -22 && halStartSession.failures == startFailures + 1);

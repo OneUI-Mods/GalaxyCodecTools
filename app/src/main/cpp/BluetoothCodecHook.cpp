@@ -27,6 +27,7 @@
 #include <new>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <utility>
 
 using namespace codec;
 
@@ -173,6 +174,8 @@ struct HalProbe : PlaybackProbe {
   }
 };
 HalProbe halUpdateConfig, halStartSession;
+std::atomic<uint64_t> halUpdateRecoverHits{}, halUpdateRecoverOk{};
+thread_local bool inUpdateRecover{};
 std::atomic<uint8_t (*)(void *, Info, uint16_t, uint8_t *, uint8_t)> originalAvdtPrs{};
 std::atomic<void (*)(uint8_t **, const void *)> originalAvdtBld{};
 using SetconfigHandler = void (*)(void *, Info);
@@ -890,12 +893,25 @@ bool halClientUpdateAudioConfigHook(void *self, const void *config) {
   bool ok;
   {
     SbcXqHalRestore restore;
-    if (observe && config && adaptive.halAudioTagOff >= 0x68) {
+    if (config && adaptive.halAudioTagOff >= 0x68 && (observe || enabled())) {
       sent.readAudio(static_cast<Info>(config), adaptive);
       if (sbcEnabled && !sbcXqAutoFallback && sent.audioTag == 1 && sent.codecType == 1 && sent.specificTag == 0)
         adjustSbcXqHal(const_cast<uint8_t *>(static_cast<Info>(config)) + adaptive.halAudioCodecOff(), &restore);
     }
     ok = delegate(originalUpdateConfig, self, config);
+    // 初回開始後に反対側の A2DP セッションだけが閉じている場合、同じ構成で一度だけ復旧する。
+    if (!ok && enabled() && self && config && originalStartSession.load() && halStartSession.hits.load() > 0 &&
+        (sent.audioTag == 0 || sent.audioTag == 1) && !inUpdateRecover) {
+      struct RecoveryGuard {
+        RecoveryGuard() { inUpdateRecover = true; }
+        ~RecoveryGuard() { inUpdateRecover = false; }
+      } guard;
+      ++halUpdateRecoverHits;
+      const int startRc = delegate(originalStartSession, self);
+      if (startRc == 0) ok = delegate(originalUpdateConfig, self, config);
+      if (ok) ++halUpdateRecoverOk;
+      recordEvent("HAL_UPD_REC", "rc=%d ok=%d atag=%d", startRc, ok, sent.audioTag);
+    }
   }
   if (observe && halUpdateConfig.record(ok, !ok, sent))
     recordEvent("HAL_UPD_CFG", "ok=%d atag=%d ctype=%d stag=%d", ok,
@@ -958,7 +974,8 @@ int halClientStartSessionHook(void *self) {
       retryLdacSession(self, transport, sent))
     rc = 0;
   // 開始済みのセッションへの再呼び出しは失敗に含めない。
-  if (observe && halStartSession.record(rc, rc != 0 && rc != -16, sent))
+  if (!observe) ++halStartSession.hits;
+  else if (halStartSession.record(rc, rc != 0 && rc != -16, sent))
     recordEvent("HAL_START_SES", "rc=%d ses=%d atag=%d ctype=%d stag=%d hz=%d", rc,
                 sent.sessionType, sent.audioTag, sent.codecType, sent.specificTag, sent.sampleRateHz);
   return rc;
@@ -977,6 +994,8 @@ std::atomic<unsigned> qtiLastStatus{}, qtiModeLastStatus{};
 
 // 応答は別スレッドや送信中の再入でも届く。状態の更新だけをロック内で行う。
 std::mutex qtiMutex;
+constexpr uint64_t qtiPendingTimeoutMs = 5000;
+uint64_t qtiPendingSinceMs{}, qtiPendingGen{};
 bool qtiOwned{}, qtiStartPending{}, qtiStopPending{}, qtiStopQueued{}, qtiPriorOwned{}, nativeStartPending{};
 std::atomic<bool> standardExamined{};
 std::atomic<uint64_t> stdOffloadLlFallbackEpoch{}, stdOffloadLlHits{}, stdOffloadLlFallbackHits{};
@@ -985,6 +1004,47 @@ bool nativeStartPatchedLatency{};
 uint64_t nativeStartLlEpoch{};
 uint64_t qtiStartLlEpoch{}, qtiModeLlEpoch{};
 VscCb startCb{}, stopCb{};
+
+void clearQtiPendingLocked() {
+  qtiStartPending = nativeStartPending = qtiStopPending = qtiStopQueued = false;
+  qtiPriorOwned = nativeStartPatchedLatency = false;
+  startCb = stopCb = nullptr;
+  qtiStartLlEpoch = nativeStartLlEpoch = qtiModeLlEpoch = 0;
+  qtiPendingSinceMs = 0;
+  ++qtiPendingGen;
+}
+
+const char *expireStaleQtiPendingLocked(uint64_t nowMs) {
+  if (!(qtiStartPending || nativeStartPending || qtiStopPending) ||
+      nowMs < qtiPendingSinceMs || nowMs - qtiPendingSinceMs < qtiPendingTimeoutMs) return nullptr;
+  const char *operation = qtiStartPending ? "qti_start" : nativeStartPending ? "native_start" : "stop";
+  // QTI の START が未完了なら、予約済みの STOP はまだ送信されていない。
+  if (qtiStartPending) qtiOwned = qtiPriorOwned;
+  else if (qtiStopPending) qtiOwned = false;
+  clearQtiPendingLocked();
+  return operation;
+}
+
+void resetQtiVscState(const char *reason) {
+  bool active;
+  {
+    std::lock_guard lock(qtiMutex);
+    active = qtiOwned || qtiStartPending || nativeStartPending || qtiStopPending || qtiModeLlEpoch;
+    qtiOwned = false;
+    clearQtiPendingLocked();
+  }
+  if (active) recordEvent("QTI_RESET", "reason=%s", reason);
+}
+
+// VSC の応答には要求ごとの引数を渡せない。失効や切断のたびに入口を替え、再送後の遅着を区別する。
+constexpr size_t qtiCallbackSlots = 32;
+template<auto respond>
+VscCb qtiCallbackFor(uint64_t generation) {
+  static constexpr auto callbacks = []<size_t... slots>(std::index_sequence<slots...>) {
+    return std::array<VscCb, sizeof...(slots)>{[](VscComplete *p) { respond(p, slots); }...};
+  }(std::make_index_sequence<qtiCallbackSlots>{});
+  return callbacks[generation % qtiCallbackSlots];
+}
 
 uint8_t vscStatus(const VscComplete *p) {
   return p && p->paramLen && p->paramBuf ? p->paramBuf[0] : 0x1f;
@@ -998,13 +1058,16 @@ void replyStandard(VscCb cb, uint8_t status, uint8_t subop) {
   cb(&response);
 }
 
-void qtiStopResponseCb(VscComplete *p) {
-  const auto status = vscStatus(p);
+void qtiStopResponseCb(VscComplete *p, size_t slot) {
+  uint8_t status;
   VscCb cb;
   {
     std::lock_guard lock(qtiMutex);
+    if (!qtiStopPending || qtiStopQueued || slot != qtiPendingGen % qtiCallbackSlots) return;
+    status = vscStatus(p);
     if (!status) qtiOwned = false;
     qtiStopPending = false;
+    qtiPendingSinceMs = 0;
     cb = stopCb;
     stopCb = nullptr;
   }
@@ -1013,10 +1076,34 @@ void qtiStopResponseCb(VscComplete *p) {
   replyStandard(cb, status, 2);
 }
 
-void sendQtiStop() {
+void nativeStopResponseCb(VscComplete *p, size_t slot) {
+  VscCb cb;
+  {
+    std::lock_guard lock(qtiMutex);
+    if (!qtiStopPending || qtiStopQueued || slot != qtiPendingGen % qtiCallbackSlots) return;
+    qtiStopPending = false;
+    qtiPendingSinceMs = 0;
+    cb = stopCb;
+    stopCb = nullptr;
+  }
+  if (cb) cb(p);
+}
+
+void sendPendingStop(bool useQti, uint64_t generation) {
+  {
+    std::lock_guard lock(qtiMutex);
+    // START の応答先から再入して切断された場合は、予約していた STOP を送らない。
+    if (!qtiStopPending || generation != qtiPendingGen) return;
+    qtiStopQueued = false;
+    qtiPendingSinceMs = avdtNowMs();
+  }
+  if (!useQti) {
+    uint8_t stop[]{2};
+    return delegate(originalVsc, standardOpcode, sizeof(stop), stop, qtiCallbackFor<nativeStopResponseCb>(generation));
+  }
   uint8_t cmd[]{0x05, 0};
   ++qtiStopHits;
-  delegate(originalVsc, qtiOpcode, sizeof(cmd), cmd, qtiStopResponseCb);
+  delegate(originalVsc, qtiOpcode, sizeof(cmd), cmd, qtiCallbackFor<qtiStopResponseCb>(generation));
 }
 
 void sendQtiHqMode() {
@@ -1058,13 +1145,16 @@ void qtiModeResponseCb(VscComplete *p) {
   else sendQtiHqMode();
 }
 
-void qtiStartResponseCb(VscComplete *p) {
-  const auto status = vscStatus(p);
+void qtiStartResponseCb(VscComplete *p, size_t slot) {
+  uint8_t status;
   bool stopping, ll, ull;
-  uint64_t llEpoch;
+  uint64_t llEpoch, generation;
   VscCb cb;
   {
     std::lock_guard lock(qtiMutex);
+    if (!qtiStartPending || slot != qtiPendingGen % qtiCallbackSlots) return;
+    status = vscStatus(p);
+    generation = qtiPendingGen;
     stopping = qtiStopQueued;
     llEpoch = qtiStartLlEpoch;
     const auto state = adaptiveDiagSnapshot();
@@ -1073,7 +1163,8 @@ void qtiStartResponseCb(VscComplete *p) {
          tier != AdaptiveLatencyTier::Hq;
     ull = tier == AdaptiveLatencyTier::Ull;
     if (ll) qtiModeLlEpoch = llEpoch;
-    qtiStartPending = qtiStopQueued = false;
+    qtiStartPending = false;
+    qtiPendingSinceMs = stopping ? avdtNowMs() : 0;
     qtiOwned = !status || qtiPriorOwned;
     cb = startCb;
     startCb = nullptr;
@@ -1087,26 +1178,18 @@ void qtiStartResponseCb(VscComplete *p) {
     else sendQtiHqMode();
   }
   replyStandard(cb, status, 1);
-  if (stopping) sendQtiStop();
+  if (stopping) sendPendingStop(true, generation);
 }
 
-void nativeStopResponseCb(VscComplete *p) {
-  VscCb cb;
-  {
-    std::lock_guard lock(qtiMutex);
-    qtiStopPending = false;
-    cb = stopCb;
-    stopCb = nullptr;
-  }
-  if (cb) cb(p);
-}
-
-void nativeStartResponseCb(VscComplete *p) {
-  const auto status = vscStatus(p);
+void nativeStartResponseCb(VscComplete *p, size_t slot) {
   bool stopping, useQti;
+  uint64_t generation;
   VscCb cb;
   {
     std::unique_lock lock(qtiMutex);
+    if (!nativeStartPending || slot != qtiPendingGen % qtiCallbackSlots) return;
+    const auto status = vscStatus(p);
+    generation = qtiPendingGen;
     stopping = qtiStopQueued;
     if (nativeStartPatchedLatency) {
       nativeStartPatchedLatency = false;
@@ -1121,44 +1204,51 @@ void nativeStartResponseCb(VscComplete *p) {
         ++stdOffloadLlFallbackHits;
         recordEvent("STD_LL_FB", "st=%02x", unsigned(status));
         auto retry = stdOffloadBackup;
+        qtiPendingSinceMs = avdtNowMs();
         lock.unlock();
-        return delegate(originalVsc, standardOpcode, retry.size(), retry.data(), nativeStartResponseCb);
+        return delegate(originalVsc, standardOpcode, retry.size(), retry.data(),
+                        qtiCallbackFor<nativeStartResponseCb>(generation));
       }
     }
-    nativeStartPending = qtiStopQueued = false;
+    nativeStartPending = false;
+    qtiPendingSinceMs = stopping ? avdtNowMs() : 0;
     if (!status) qtiOwned = false;
     useQti = qtiOwned;
     cb = startCb;
     startCb = nullptr;
   }
   if (cb) cb(p);
-  if (!stopping) return;
-  if (useQti) return sendQtiStop();
-  uint8_t stop[]{2};
-  delegate(originalVsc, standardOpcode, sizeof(stop), stop, nativeStopResponseCb);
+  if (stopping) sendPendingStop(useQti, generation);
 }
 
 void btmVendorSpecificCommandHook(uint16_t opcode, uint8_t len, uint8_t *buf, VscCb cb) {
   const auto send = loadOriginal(originalVsc);
   if (!send) return;
   if (opcode != standardOpcode || !buf || !len) return send(opcode, len, buf, cb);
+  const char *expired;
+  uint64_t generation;
   if (buf[0] == 2) {
     bool busy, owned;
     {
       std::lock_guard lock(qtiMutex);
+      expired = expireStaleQtiPendingLocked(avdtNowMs());
+      generation = qtiPendingGen;
       busy = qtiStopPending;
       owned = qtiOwned;
       if (!busy && (owned || qtiStartPending || nativeStartPending)) {
         stopCb = cb;
         qtiStopPending = true;
         if (qtiStartPending || nativeStartPending) {
+          // STOP の予約だけでは送信済み START の期限を延ばさない。
           qtiStopQueued = true;
           return;
         }
+        qtiPendingSinceMs = avdtNowMs();
       }
     }
+    if (expired) recordEvent("QTI_PEND_EXP", "op=%s", expired);
     if (busy) return replyStandard(cb, 0x0c, 2);
-    if (owned) return sendQtiStop();
+    if (owned) return sendPendingStop(true, generation);
     return send(opcode, len, buf, cb);
   }
   if (len != 57 || buf[0] != 1) return send(opcode, len, buf, cb);
@@ -1171,12 +1261,15 @@ void btmVendorSpecificCommandHook(uint16_t opcode, uint8_t len, uint8_t *buf, Vs
   std::array<uint8_t, 57> patched;
   {
     std::lock_guard lock(qtiMutex);
+    expired = expireStaleQtiPendingLocked(avdtNowMs());
+    generation = qtiPendingGen;
     busy = qtiStartPending || nativeStartPending || qtiStopPending;
     const auto state = adaptiveDiagSnapshot();
     patchLatency = !useQti && enabled() && state.llRequested && !buf[5] && !buf[6] &&
                    stdOffloadLlFallbackEpoch != state.standardEpoch;
     trackNative = !useQti && (qtiOwned || patchLatency);
     if (!busy && (useQti || trackNative)) {
+      qtiPendingSinceMs = avdtNowMs();
       startCb = cb;
       if (useQti) {
         // 非同期応答は送信した START のバッファ設定と対応させる。
@@ -1196,14 +1289,16 @@ void btmVendorSpecificCommandHook(uint16_t opcode, uint8_t len, uint8_t *buf, Vs
       }
     }
   }
+  if (expired) recordEvent("QTI_PEND_EXP", "op=%s", expired);
   if (busy) return replyStandard(cb, 0x0c, 1);
   if (!useQti) {
     if (adaptiveStart) recordEvent("QTI_START", "build_fail");
-    return send(opcode, len, patchLatency ? patched.data() : buf, trackNative ? nativeStartResponseCb : cb);
+    return send(opcode, len, patchLatency ? patched.data() : buf,
+                trackNative ? qtiCallbackFor<nativeStartResponseCb>(generation) : cb);
   }
   ++qtiStartHits;
   recordEvent("QTI_START", "rate=%u mtu=%u", unsigned(cmd[9]), unsigned(cmd[15] | (cmd[16] << 8)));
-  send(qtiOpcode, sizeof(cmd), cmd, qtiStartResponseCb);
+  send(qtiOpcode, sizeof(cmd), cmd, qtiCallbackFor<qtiStartResponseCb>(generation));
 }
 
 void btaAvVendorOffloadStartHook(void *control, void *data) {
@@ -1886,11 +1981,11 @@ void attemptPlaybackHooks() noexcept {
     adaptiveExamined = true;
     installAdaptiveHooks(adaptive);
   }
+  // LDAC 単独でもセッション切替後の更新失敗を検出する。Adaptive で登録済みの入口は再利用する。
+  if ((wantSbc || (wantLdac && !(wantAdaptive && aptxAdReady))) && adaptive.halAudioTagOff >= 0x68)
+    installDiagnostic("halClientUpdateAudioConfig", adaptive.halClientUpdateAudioConfig,
+                      halClientUpdateAudioConfigHook, originalUpdateConfig, {});
   if (wantSbc) {
-    // Adaptive が未使用でも、実効 MTU が確定した後の更新を優先する。
-    if (adaptive.halAudioTagOff >= 0x68)
-      installDiagnostic("halClientUpdateAudioConfig", adaptive.halClientUpdateAudioConfig,
-                        halClientUpdateAudioConfigHook, originalUpdateConfig, {});
     installDiagnostic("halClientStartSession", adaptive.halClientStartSession,
                       halClientStartSessionHook, originalStartSession, {});
     if (adaptive.hasHalConfig())
@@ -2097,6 +2192,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure(
     jint priority, jboolean ldac) {
   if (!master) {
     masterEnabled = false;
+    resetQtiVscState("disabled");
     lastTxCodec = unknownCodec;
     genericTransientRetry.reset();
     resetSbcXq(SbcXqMode::Off);
@@ -2170,7 +2266,10 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxAd
     JNIEnv *, jclass, jboolean enable) {
   unlockAptxAdaptive = enable;
   refreshAdaptiveQhs();
-  if (!enable) resetAptxAdaptiveNegotiation("disabled");
+  if (!enable) {
+    resetQtiVscState("adaptive_disabled");
+    resetAptxAdaptiveNegotiation("disabled");
+  }
   if (enable && !adaptiveExamined) requestInstall();
 }
 
@@ -2208,7 +2307,9 @@ extern "C" JNIEXPORT void JNICALL
 Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_resetAptxAdaptiveNegotiation(
     JNIEnv *env, jclass, jstring reason) {
   const char *text = reason ? env->GetStringUTFChars(reason, nullptr) : nullptr;
-  resetAptxAdaptiveNegotiation(text && *text ? text : "reset");
+  const auto cause = text && *text ? text : "reset";
+  resetQtiVscState(cause);
+  resetAptxAdaptiveNegotiation(cause);
   if (text) env->ReleaseStringUTFChars(reason, text);
   genericTransientRetry.reset();
   std::lock_guard lock(sbcXqMutex);
@@ -2323,8 +2424,9 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "hal_start_req_low_latency=%u;hal_upd_cfg_last_ok=%d;"
       "hal_upd_cfg_atag=%d;hal_upd_cfg_ctype=%d;hal_upd_cfg_stag=%d;"
       "hal_start_ses_type=%d;hal_start_ses_atag=%d;hal_start_ses_ctype=%d;hal_start_ses_stag=%d;"
-      "hal_start_ses_hz=%d;ldac_hal_fb_hits=%llu;aptx_ad_hal_cap_ext_ver=%u;"
-      "aptx_ad_hal_ch_mode=%d;aptx_ad_hal_features=0x%x",
+      "hal_start_ses_hz=%d;ldac_hal_fb_hits=%llu;"
+      "hal_upd_rec=%" PRIu64 "/%" PRIu64 ";"
+      "aptx_ad_hal_cap_ext_ver=%u;aptx_ad_hal_ch_mode=%d;aptx_ad_hal_features=0x%x",
       masterEnabled ? state.load() : "disabled", scanned ? image.buildId : "",
       active && ((scan.supported && originalSupport.load()) || (scan.inlineGates() && originalCreate.load())),
       active && scan.inlineGates(), active && originalCreate.load(),
@@ -2424,6 +2526,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       update.config.audioTag, update.config.codecType, update.config.specificTag, session.config.sessionType,
       session.config.audioTag, session.config.codecType, session.config.specificTag, session.config.sampleRateHz,
       static_cast<unsigned long long>(ldacHalFallbackHits.load()),
+      halUpdateRecoverHits.load(), halUpdateRecoverOk.load(),
       unsigned(diag.halCapExtVer), diag.halChannelMode, diag.halFeatures);
   if (length < 0 || size_t(length) >= sizeof(buffer)) return env->NewStringUTF("state=status_overflow");
   return env->NewStringUTF(buffer);

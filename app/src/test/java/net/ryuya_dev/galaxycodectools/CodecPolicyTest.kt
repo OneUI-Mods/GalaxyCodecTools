@@ -499,6 +499,23 @@ class CodecPolicyTest {
         assertTrue(policy.isOffloadSupportedCodec(all.copy(masterEnabled = false), 0, true, 6))
     }
 
+    @Test fun explicitCodecIdsIgnoreStaleActiveStatusDuringSwitches() {
+        val aac = defaults.copy(offloadAac = true, offloadLdac = false)
+        val ldac = defaults.copy(offloadAac = false, offloadLdac = true)
+        val beta = aac.copy(lhdcv5Supported = false, unlockLhdcv5Beta = true)
+        assertFalse(policy.isOffloadSupportedCodec(aac, policy.CODEC_LDAC, false, 1))
+        assertFalse(policy.isOffloadSupportedCodec(ldac, policy.CODEC_AAC, false, 4))
+        assertTrue(policy.isOffloadSupportedCodec(beta, policy.CODEC_APTX, true, 11))
+        assertTrue(policy.isOffloadSupportedCodec(beta, policy.CODEC_AAC, false, 11))
+        assertTrue(policy.isOffloadSupportedCodec(aac, policy.CODEC_APTX_HD, false, 10))
+        assertTrue(policy.isOffloadSupportedCodec(aac, policy.CODEC_LDAC, true, 1))
+        assertFalse(policy.isOffloadSupportedCodec(aac, policy.CODEC_LDAC, true, 4))
+        assertFalse(policy.isOffloadSupportedCodec(ldac, policy.CODEC_AAC, true, 1))
+        assertFalse(policy.isOffloadSupportedCodec(aac, 128, false, 1))
+        assertTrue(policy.isOffloadSupportedCodec(aac, 256, true, 4))
+        assertFalse(policy.isOffloadSupportedCodec(aac, 256, true, aac.sscIndex + 1))
+    }
+
     @Test fun serviceUsesExactBitIds() {
         for (id in 0..256) {
             assertEquals(id in listOf(2, 32, 64), policy.isOffloadSupportedCodec(all, id, false))

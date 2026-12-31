@@ -15,6 +15,22 @@ import org.junit.Test
 import java.util.Optional
 
 class LeAudioHooksTest {
+    @Test fun vcpMuteRequiresBothMuteStatesToBeKnownAndClear() {
+        assertTrue(canMuteLeAudioGroup(false, false))
+        for (muted in listOf(true, null)) {
+            assertFalse(canMuteLeAudioGroup(muted, false))
+            assertFalse(canMuteLeAudioGroup(false, muted))
+        }
+    }
+
+    @Test fun ownVcpMuteIsReleasedUnlessSystemMuteIsConfirmedOrServiceIsMissing() {
+        assertTrue(shouldUnmuteLeAudioGroup(true, false))
+        assertTrue(shouldUnmuteLeAudioGroup(true, null))
+        assertFalse(shouldUnmuteLeAudioGroup(true, true))
+        for (systemMuted in listOf(false, true, null))
+            assertFalse(shouldUnmuteLeAudioGroup(false, systemMuted))
+    }
+
     @Test fun inputHookChangesOnlyTheNewDirectionsAndNeverMutatesStockArguments() {
         val device = Any()
         val args = listOf(device, 4, 3, 3)

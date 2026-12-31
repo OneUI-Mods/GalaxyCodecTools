@@ -300,14 +300,30 @@ internal object CodecPolicy {
         s: CodecSettings, id: Int, original: Boolean, activeIndex: Int? = null,
         lhdcv5Supported: Boolean = s.lhdcv5Supported,
     ): Boolean {
-        if (activeIndex == 10 || (activeIndex == 11 && unlock(s, 11, lhdcv5Supported))) return false
         if (!lhdcv5Supported && activeIndex == 7) return original
         if (!s.masterEnabled) return original
-        // 切り替え中に古いアクティブ設定が残っていても、未知の ID はオフロードしない。
         if (id == CODEC_UNKNOWN) return false
-        if (activeIndex == null && id == CODEC_SBC && s.sbcXqSoftwareOnly) return false
-        if (id == CODEC_APTX_ADAPTIVE) return isOffloadAllowedForCodecIndex(s, 5) == true
-        if (activeIndex != null) isOffloadAllowedForCodecIndex(s, activeIndex, lhdcv5Supported)?.let { return it }
+        // 未登録のコーデックにも SBC の ID が渡されるため、この場合だけ実際の設定を優先する。
+        if (id == CODEC_SBC) {
+            if (activeIndex == null) return original && !s.sbcXqSoftwareOnly
+            return isOffloadAllowedForCodecIndex(s, activeIndex, lhdcv5Supported) ?: original
+        }
+        if (id == CODEC_APTX_ADAPTIVE) {
+            if (activeIndex == 10 || (activeIndex == 11 && unlock(s, 11, lhdcv5Supported))) return false
+            return isOffloadAllowedForCodecIndex(s, 5) == true
+        }
+        // 切替直後の BluetoothCodecStatus には前のコーデックが残ることがある。
+        val expectedIndex = when (id) {
+            CODEC_AAC -> 1
+            CODEC_APTX -> 2
+            CODEC_APTX_HD -> 3
+            CODEC_LDAC -> 4
+            128 -> s.sscIndex
+            256 -> s.sscIndex + 1
+            else -> null
+        }
+        if (activeIndex != null && activeIndex == expectedIndex)
+            isOffloadAllowedForCodecIndex(s, activeIndex, lhdcv5Supported)?.let { return it }
         return original || when (id) {
             CODEC_AAC -> isOffloadAllowedForCodecIndex(s, 1) == true
             CODEC_APTX_HD -> isOffloadAllowedForCodecIndex(s, 3) == true

@@ -131,6 +131,32 @@ class A2dpSymbolsTest {
         var mCurCodecId = 0
     }
 
+    @Test fun advanceSyncOnlySkipsSoftwareWhenBothSidesAlreadyAgree() {
+        val settings = CodecSettings(offloadLdac = false)
+        for (requested in listOf(false, true)) {
+            assertEquals(0, resolveAdvanceNativeOffloadSync(settings, 4, requested, null, -1))
+            assertEquals(0, resolveAdvanceNativeOffloadSync(settings, 4, requested, false, -1))
+            assertEquals(0, resolveAdvanceNativeOffloadSync(settings, 4, requested, true, 0))
+            assertEquals(0, resolveAdvanceNativeOffloadSync(settings, 4, requested, false, 1))
+            assertEquals(null, resolveAdvanceNativeOffloadSync(settings, 4, requested, false, 0))
+        }
+    }
+
+    @Test fun advanceSyncRestoresOffloadWithoutOverridingDualPlay() {
+        val settings = CodecSettings(offloadAac = true)
+        assertEquals(1, resolveAdvanceNativeOffloadSync(settings, 1, true, false, 0))
+        assertEquals(1, resolveAdvanceNativeOffloadSync(settings, 1, true, false, -1))
+        assertEquals(1, resolveAdvanceNativeOffloadSync(settings, 1, true, false, 1))
+        assertEquals(1, resolveAdvanceNativeOffloadSync(settings, 1, true, true, 0))
+        assertEquals(1, resolveAdvanceNativeOffloadSync(settings, 2, true, null, 0))
+        assertEquals(null, resolveAdvanceNativeOffloadSync(settings, 1, true, null, -1))
+        assertEquals(null, resolveAdvanceNativeOffloadSync(settings, 1, true, true, 1))
+        assertEquals(null, resolveAdvanceNativeOffloadSync(settings, 1, true, true, -1))
+        assertEquals(null, resolveAdvanceNativeOffloadSync(settings, 1, false, false, 0))
+        assertEquals(null, resolveAdvanceNativeOffloadSync(settings, 1, false, true, 1))
+        assertEquals(null, resolveAdvanceNativeOffloadSync(settings.copy(masterEnabled = false), 1, true, false, 0))
+    }
+
     @Test fun nativeModeUsesHelperFirstAndSupportsVoidAndBoolean() {
         val primary = NativeInterface()
         val fallback = NativeInterface()
@@ -139,6 +165,9 @@ class A2dpSymbolsTest {
         assertEquals(0, primary.mode)
         assertEquals(1, fallback.mode)
         assertEquals(true, syncNativeSoftwareMode(Helper(), fallback, method))
+        assertEquals(0, fallback.mode)
+        assertEquals(true, syncNativeOffloadMode(Helper(primary), fallback, method, 1))
+        assertEquals(1, primary.mode)
         assertEquals(0, fallback.mode)
         assertEquals(null, syncNativeSoftwareMode(Helper(), null, method))
         assertEquals(null, syncNativeSoftwareMode(Helper(primary), null, null))

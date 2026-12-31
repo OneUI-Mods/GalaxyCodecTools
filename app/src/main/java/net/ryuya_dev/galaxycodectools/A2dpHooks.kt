@@ -15,12 +15,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.database.ContentObserver
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.telephony.TelephonyManager
 import dev.ryuya.xposedkit.HotReloadGate
 import io.github.libxposed.api.XposedInterface.Chain
 import java.lang.ref.WeakReference
@@ -30,6 +32,7 @@ import java.lang.reflect.Modifier
 import java.util.Optional
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 private typealias Config = BluetoothCodecConfig
@@ -248,12 +251,28 @@ internal fun Any?.profileField(name: String): Any? = runCatching {
     this?.findProfileField(name)?.get(this)
 }.getOrNull()
 
-// 初回接続ではデバイスがまだ非アクティブで、通常のオフロード更新が省略される。
-internal fun syncNativeSoftwareMode(helper: Any?, fallback: Any?, method: Method?): Boolean? {
+// 初回のソフトウェア経路と、そこからの復帰だけを同期する。純正が制限した経路は維持する。
+internal fun resolveAdvanceNativeOffloadSync(
+    settings: CodecSettings, type: Int, requested: Boolean, previousOffload: Boolean?, lastSyncedNativeMode: Int,
+): Int? {
+    if (!settings.masterEnabled) return null
+    val effective = CodecPolicy.resolveOffloadAdvanceMode(settings, type, requested)
+    val target = when {
+        !effective && CodecPolicy.isOffloadAllowedForCodecIndex(settings, type) == false -> 0
+        effective && (previousOffload == false || lastSyncedNativeMode == 0) -> 1
+        else -> return null
+    }
+    return target.takeUnless { previousOffload == (it == 1) && lastSyncedNativeMode == it }
+}
+
+internal fun syncNativeOffloadMode(helper: Any?, fallback: Any?, method: Method?, mode: Int): Boolean? {
     method ?: return null
     val receiver = helper.profileField("mA2dpNativeInterface") ?: fallback ?: return null
-    return method.invoke(receiver, 0) != false
+    return method.invoke(receiver, mode) != false
 }
+
+internal fun syncNativeSoftwareMode(helper: Any?, fallback: Any?, method: Method?): Boolean? =
+    syncNativeOffloadMode(helper, fallback, method, 0)
 
 internal fun Any?.correctCodecState(s: CodecSettings, type: Int, stateMachine: Boolean) {
     if (this == null || !s.masterEnabled) return
@@ -545,6 +564,7 @@ internal class A2dpHooks(
     private val supportCodecMethod = resolver.supportCodec()
     private val nativePreferenceMethod = resolver.nativeCodecPreference()
     @Volatile private var nativeInterfaceRef = WeakReference<Any>(null)
+    private val lastSyncedNativeMode = AtomicInteger(-1)
     private val automaticLhdcRequest = ThreadLocal<Config>()
     private val allowLatency = resolver.allowLowLatencyAudio()
     @Volatile private var properties = SnapdragonGuard.properties()
@@ -703,6 +723,7 @@ internal class A2dpHooks(
                 headset.retire()
                 serviceRef.clear()
                 nativeInterfaceRef.clear()
+                lastSyncedNativeMode.set(-1)
                 explicitSbcGuard.clear()
                 lastPreferenceBlock.set(null)
                 lastNormalization.set(null)
@@ -772,6 +793,7 @@ internal class A2dpHooks(
                 pendingLeAudioDevice = null
                 profileDiag.set("")
                 if (resetLeAudio ?: shouldResetLeAudioForAdapterState(state)) {
+                    lastSyncedNativeMode.set(-1)
                     leAudio.bluetoothOff()
                     headset.bluetoothOff()
                 }
@@ -1336,6 +1358,13 @@ internal class A2dpHooks(
         if (running) handler.postDelayed(reportSink, 400L)
     }
 
+    @SuppressLint("MissingPermission")
+    private fun isCallActive(helper: Any?): Boolean = runCatching {
+        val source = helper.profileField("mContext") as? Context ?: context
+        val telephony = source.getSystemService(TelephonyManager::class.java)
+        telephony != null && telephony.callState != TelephonyManager.CALL_STATE_IDLE
+    }.getOrDefault(false)
+
     private fun installOffloadSync() {
         resolver.notifyHalSwitchInAdvance()?.let { method ->
             val id = "codec.A2dpServiceHelper.notifyHalSwitchInAdvance"
@@ -1348,17 +1377,37 @@ internal class A2dpHooks(
                     .onFailure { context.hookError(id, it) }.getOrNull() ?: return@registerAround chain.proceed()
                 val requested = chain.args[1] as? Boolean ?: false
                 val effective = CodecPolicy.resolveOffloadAdvanceMode(s, type, requested)
-                if (CodecPolicy.isOffloadAllowedForCodecIndex(s, type) == false) {
-                    // 純正の要求が既に false でもネイティブ側は前のセッションのままの場合がある。
-                    val synced = runCatching { syncNativeSoftwareMode(chain.thisObject, nativeInterfaceRef.get(), nativeMode) }
-                        .onFailure { context.hookError("codec.A2dpNativeInterface.setOffloadMode", it) }.getOrNull()
-                    if (effective != requested || synced == false)
+                val helper = chain.thisObject
+                val previousOffload = helper.profileCall("isOffloadEnabled") as? Boolean
+                    ?: when (helper.profileField("mOffloadMode")) {
+                        0, false -> false
+                        1, true -> true
+                        else -> null
+                    }
+                val targetNativeMode = resolveAdvanceNativeOffloadSync(
+                    s, type, requested, previousOffload, lastSyncedNativeMode.get(),
+                )
+                // 経路変更に伴うネイティブの一時停止と再生開始が衝突しないよう、純正の通知まで保護する。
+                val audioManager = if (targetNativeMode != null && !isCallActive(helper))
+                    helper.profileField("mAudioManager") as? AudioManager else null
+                val suspended = audioManager != null && runCatching {
+                    audioManager.setParameters("A2dpSuspended=true")
+                }.isSuccess
+                val result = try {
+                    val synced = targetNativeMode?.let { mode ->
+                        runCatching { syncNativeOffloadMode(helper, nativeInterfaceRef.get(), nativeMode, mode) }
+                            .onFailure { context.hookError("codec.A2dpNativeInterface.setOffloadMode", it) }.getOrNull()
+                            .also { if (it == true) lastSyncedNativeMode.set(mode) }
+                    }
+                    if (effective != requested || synced == false || targetNativeMode == 1)
                         context.diagnostic("hal_switch_advance",
-                            "codec=$type requested=$requested effective=$effective native=$synced")
-                }
-                val result = if (effective == requested) chain.proceed()
+                            "codec=$type requested=$requested effective=$effective native=$synced target=$targetNativeMode")
+                    if (effective == requested) chain.proceed()
                     else chain.proceed(arrayOf(chain.args[0], effective, status))
-                if (!retired && settings.masterEnabled) chain.thisObject.correctCodecState(s, type, stateMachine = false)
+                } finally {
+                    if (suspended) runCatching { audioManager?.setParameters("A2dpSuspended=false") }
+                }
+                if (!retired && settings.masterEnabled) helper.correctCodecState(s, type, stateMachine = false)
                 result
             }
             if (installed) deoptimizeCallers("deopt.$id", resolver.notifyHalSwitchInAdvanceCallers())
@@ -1541,6 +1590,7 @@ internal class A2dpHooks(
         val sourceOwner = "A2dpNativeInterface"
         val getter = resolver.nativeMethods(sourceOwner, "getSupportedCodecTypes").singleOrNull()
         registerNative(resolver, sourceOwner, "init", sync = true) { method, chain, result ->
+            lastSyncedNativeMode.set(-1)
             if (result != false) nativeInterfaceRef = WeakReference(chain.thisObject)
             val (prioritySlot, offloadSlot) = resolver.configPositions(method)
             val configs = chain.args[prioritySlot]
