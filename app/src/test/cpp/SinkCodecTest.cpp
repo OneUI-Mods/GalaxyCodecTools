@@ -1652,9 +1652,13 @@ void checkAptxLlHooks() {
   };
   assert(!getEncoder(info));
   image.readable[0] = {reinterpret_cast<Address>(slots.data()), reinterpret_cast<Address>(slots.data() + 8)};
-  slots[6] = pc + 4;
   assert(!getEncoder(info));
-  slots[6] = pc;
+  image.readable[0].end = reinterpret_cast<Address>(slots.data() + slots.size());
+  for (auto i : {6, 7, 8, 9}) {
+    slots[i] = pc + 4;
+    assert(!getEncoder(info));
+    slots[i] = i == 6 ? pc : 0;
+  }
   assert(getEncoder(info));
   uintptr_t methods[10]{};
   adaptive.aptxHdVtable = reinterpret_cast<Address>(methods);
@@ -1669,6 +1673,7 @@ void checkAptxLlHooks() {
   readStatus();
   assert(status.find("aptx_ll_ready=1;aptx_ll_hits=1;aptx_ll_init_hits=1;aptx_ll_equals_hits=1;aptx_ll_enc_hits=1;") != status.npos);
   assert(status.find("ll_create_fail=0;ll_fail_step=none;ll_fail_rc=0;loop_patch=1;rva_loop_patch=0x10;") != status.npos);
+  assert(status.find("lhdcv5_usercfg_ok=0;lhdcv5_usercfg_err=not_found;rva_usercfg_patch=0x0;") != status.npos);
   assert(status.find("aptx_ll_new_caps=") < status.find("rva_offload_rsp="));
   configure(false);
   assert(!supported(10) && !createCodec(10, 3501) && supported(5) && !llInfo(info));
@@ -2661,12 +2666,44 @@ void checkLhdcv5Deferral() {
   }
 }
 
+void checkSoftwarePlaybackDiagnostics() {
+  const auto before = offloadResponse.hits.load();
+  const auto started = a2dpStarted.hits.load(), requests = halStartRequest.hits.load();
+  const auto updates = halUpdateConfig.hits.load(), sessions = halStartSession.hits.load();
+  static unsigned responses{};
+  originalOffloadRsp = [](Info) { ++responses; };
+  originalA2dpStarted = [](const void *, Info, bool local, bool) { return local; };
+  originalStartRequest = [](void *, bool) -> uint8_t { return 3; };
+  originalUpdateConfig = [](void *, const void *config) { return config == nullptr; };
+  originalStartSession = [](void *) { return -71; };
+  uint8_t param[16]{0x34, 0x12, 1};
+  const uint8_t result[]{1};
+  Info buffer = result;
+  std::memcpy(param + 8, &buffer, sizeof(buffer));
+  const auto delegated = responses;
+  btaAvOffloadRspHook(param);
+  assert(responses == delegated + 1 && offloadResponse.hits == before + 1);
+  assert(btifA2dpOnStartedHook(nullptr, nullptr, true, false) && a2dpStarted.hits == started + 1);
+  assert(a2dpTransportStartRequestHook(nullptr, false) == 3 && halStartRequest.hits == requests + 1);
+  assert(halClientUpdateAudioConfigHook(nullptr, nullptr) && halUpdateConfig.hits == updates + 1);
+  assert(halClientStartSessionHook(nullptr) == -71 && halStartSession.hits == sessions + 1);
+}
+
 void checkLegacySehSetupCodec() {
   using Fixture = codec::test::Lhdcv5PatchFixture;
   const auto configure = Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure;
   const auto beta = Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureLhdcv5Beta;
   const auto lowLatency = Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxLl;
-  installHook = [](void *, void *, void **backup) {
+  static unsigned diagnostics{};
+  installHook = [](void *entry, void *replacement, void **backup) {
+    const auto address = reinterpret_cast<Address>(entry);
+    if (address >= 21 && address <= 25) {
+      const std::array hooks{reinterpret_cast<void *>(btaAvOffloadRspHook),
+          reinterpret_cast<void *>(btifA2dpOnStartedHook), reinterpret_cast<void *>(a2dpTransportStartRequestHook),
+          reinterpret_cast<void *>(halClientUpdateAudioConfigHook), reinterpret_cast<void *>(halClientStartSessionHook)};
+      assert(replacement == hooks[address - 21]);
+      ++diagnostics;
+    }
     *backup = reinterpret_cast<void *>(stockSupport);
     return 0;
   };
@@ -2676,36 +2713,55 @@ void checkLegacySehSetupCodec() {
     protectionCalls = 0;
     alignas(4096) Fixture fixture;
     fixture.setup(400, 25, false);
+    fixture.userConfig(800, 7);
     fixture.code[100] = 0x7100267f;
     image = fixture.image();
+    image.baseAddress = fixture.pc(0);
     targets = {.supported = 29, .create = 30, .inlineSourceLoopPatch = fixture.pc(100),
                .inlineSourceLoopOriginal = fixture.code[100], .inlineSourceLoopReplacement = 0x7100327f,
                .sinkSbcIndex = 12};
     adaptive = playbackTargets();
     adaptive.aptxAdFoundMask = AptxAdaptiveTargets::llRequired;
     adaptive.a2dpGetPacketTimestamp = 20;
+    adaptive.btaAvOffloadRsp = 21;
+    adaptive.btifA2dpOnStarted = 22;
+    adaptive.a2dpTransportStartRequest = 23;
+    adaptive.halClientUpdateAudioConfig = 24;
+    adaptive.halClientStartSession = 25;
+    originalOffloadRsp = nullptr;
+    originalA2dpStarted = nullptr;
+    originalStartRequest = nullptr;
+    originalUpdateConfig = nullptr;
+    originalStartSession = nullptr;
+    diagnostics = 0;
     clearVendorHooks();
     ready = order != Order::BeforeCore;
     examined = playbackScanned = standardExamined = true;
     lhdcv5HalExamined = lhdcv5HalOk = lhdcv5Examined = lhdcv5EnqExamined = false;
+    lhdcv5UserConfigExamined = lhdcv5UserConfigOk = false;
     aptxLlExamined = aptxLlReady = lhdcv5SwReady = sourceLoopPatched = false;
     unlockAptxLl = unlockLhdcv5Beta = unlockAptxAdaptive = false;
     configure(nullptr, nullptr, order != Order::CodecFirst, false, false, false, false, 4501, false);
     enable(nullptr, nullptr, true);
     if (order == Order::CodecFirst) {
-      assert(!lhdcv5HalExamined && !aptxLlExamined);
+      assert(!lhdcv5UserConfigExamined && !lhdcv5HalExamined && !aptxLlExamined);
       configure(nullptr, nullptr, true, false, false, false, false, 4501, false);
     } else if (order == Order::BeforeCore) {
-      assert(!lhdcv5HalExamined && !aptxLlExamined);
+      assert(!lhdcv5UserConfigExamined && !lhdcv5HalExamined && !aptxLlExamined);
       installTargets();
     }
     assert(lhdcv5SwEnabled() == (enable == beta) && llEnabled() == (enable == lowLatency));
     assert(lhdcv5HalExamined && lhdcv5HalOk && !lhdcv5Examined && !lhdcv5EnqExamined);
     assert(fixture.code[400] == 0x51002908 && fixture.code[405] == codec::test::branch(45));
+    assert(lhdcv5UserConfigOk && fixture.code[800] == 0x71002c5f);
+    assert(!aptxAdReady && diagnostics == 5);
+    checkSoftwarePlaybackDiagnostics();
     readStatus();
     assert(status.find("lhdcv5_hal_ok=1;lhdcv5_hal_err=none;") != status.npos);
+    assert(status.find("lhdcv5_usercfg_ok=1;lhdcv5_usercfg_err=none;rva_usercfg_patch=0xc80;") != status.npos);
+    assert(status.find("aptx_ad_hal_features=") != status.npos);
     attempt();
-    assert(lhdcv5HalOk && protectionCalls == 4);
+    assert(lhdcv5HalOk && lhdcv5UserConfigOk && protectionCalls == 6 && diagnostics == 5);
     image = {};
   }
 }

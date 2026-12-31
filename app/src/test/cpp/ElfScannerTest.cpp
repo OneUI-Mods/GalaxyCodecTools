@@ -13,7 +13,7 @@ constexpr char sinkName[] = "A2DP_IsSinkCodecSupported";
 
 // 命令と文字列を別ページに置き、実際の配置から ADRP と ADD の即値を作る。
 struct Fixture {
-  char strings[1024]{};
+  char strings[2048]{};
   alignas(4096) uint32_t code[1280]{};
   Address halInfo{};
   size_t used = 0, bytes = 0;
@@ -26,6 +26,7 @@ struct Fixture {
     emit(0x91000000 | (reg << 5) | reg | ((address & 4095) << 10));
   }
   void reference(const char *name, uint32_t reg = 8) {
+    assert(bytes + std::strlen(name) + 1 <= sizeof(strings));
     addressPair(reinterpret_cast<Address>(strings + bytes), reg);
     std::strcpy(strings + bytes, name);
     bytes += std::strlen(name) + 1;
@@ -1001,6 +1002,44 @@ void checkPlaybackDiagnostics() {
   assert(ambiguous.halClientStartSession == session);
   const auto reserved = resolveAptxAdaptive(f.image(), {.btaAvCoDisableCurrentCodec = response}, true);
   assert(!reserved.btaAvOffloadRsp && reserved.halClientStartSession == session && !reserved.aptxAdConflictMask);
+}
+
+void checkOneUi8PlaybackDiagnostics() {
+  Fixture f;
+  auto function = [&](std::initializer_list<const char *> labels) {
+    const auto address = f.next();
+    f.emit(paciasp);
+    for (const auto label : labels) f.reference(label);
+    f.emit(0xd65f03c0);
+    return address;
+  };
+  auto request = [&](const char *tag) {
+    return function({tag, "StartRequest", "unable to start stream: already pending",
+                     "unable to start stream: busy with pending command {}"});
+  };
+  const auto file = "packages/modules/Bluetooth/system/audio_hal_interface/aidl/a2dp/client_interface_aidl.cc";
+  // 受信側の初期化や他のトランスポートが同じログを出しても、送信側を一意に選ぶ。
+  request("BTAudioA2dpSehAIDL");
+  request("BTAudioA2dpHIDL");
+  function({"init", "default_audio_config {}", "a2dp_decoding"});
+  function({"BTAudioClientSehAIDL", "StartSession", "session started already"});
+  function({"BTAudioClientAIDL", "UpdateAudioConfig", "BluetoothAudioHal session has not started"});
+  const auto wrong = resolveAptxAdaptive(f.image(), {});
+  assert(!wrong.a2dpTransportStartRequest && !wrong.halClientUpdateAudioConfig && !wrong.halClientStartSession);
+  const auto transport = request("BTAudioA2dpAIDL");
+  const auto response = function({"offload_vendor_callback", "VS_HCI_STOP_A2DP_MEDIA successful",
+                                  "Offload failed for subopcode= {}"});
+  const auto update = function({file, "BTAudioClientAIDL", "UpdateAudioConfig", "BluetoothAudioHal session has not started"});
+  const auto session = function({file, "BTAudioClientAIDL", "StartSession", "session started already"});
+  const auto found = resolveAptxAdaptive(f.image(), {});
+  assert(found.a2dpTransportStartRequest == transport && found.btaAvOffloadRsp == response);
+  assert(found.halClientUpdateAudioConfig == update && found.halClientStartSession == session);
+  assert(!found.halTransportOff && !found.halAudioTagOff && !found.aptxAdConflictMask && !found.aptxAdFoundMask);
+  // 同じ引数やタグの候補が複数あれば、必須マスクに影響を与えず診断だけを見送る。
+  request("BTAudioA2dpAIDL");
+  const auto conflict = resolveAptxAdaptive(f.image(), {});
+  assert(!conflict.a2dpTransportStartRequest && !conflict.aptxAdConflictMask);
+  assert(conflict.halClientUpdateAudioConfig == update && conflict.halClientStartSession == session);
 }
 
 void checkScheduledHal() {
@@ -2284,6 +2323,7 @@ int main() {
   checkAidl16();
   checkScheduledHal();
   checkPlaybackDiagnostics();
+  checkOneUi8PlaybackDiagnostics();
   checkSourceRegistration();
   checkSourceSepBranches();
   checkSourceRegistrationFailures();

@@ -1401,6 +1401,8 @@ enum AdaptiveBit : size_t {
   // 以下は関数内の照合専用で、診断用のマスクには含めない。
   AidlTag, HalAccess, ReturnsName, PacketTimestamp,
   OffloadFailure, StartBusy, TransportUpdate, UnsupportedCodec,
+  OffloadCallback, OffloadStop, A2dpTransportTag, StartRequestName,
+  A2dpClientFile, ClientTag, UpdateConfigName, SessionInactive, StartSessionName, SessionStarted,
   NameCaller, SampleRateCaller, DepthCaller, ChannelsCaller
 };
 static_assert(ChannelsCaller < 64);
@@ -1420,11 +1422,17 @@ constexpr std::array<Address AptxAdaptiveTargets::*, Count> fields{
     &AptxAdaptiveTargets::a2dpCodecEquals, nullptr, // 生成経路は adaptiveFactory で判定する。
     &AptxAdaptiveTargets::avdtMsgPrsCfg, &AptxAdaptiveTargets::avdtMsgBldCfg};
 static_assert(!fields[Factory] && fields[AvdtPrs] && fields[AvdtBld]);
-constexpr std::array<std::pair<std::string_view, AdaptiveBit>, 34> markers{{
+constexpr std::array<std::pair<std::string_view, AdaptiveBit>, 44> markers{{
     {"VS_HCI_START_A2DP_MEDIA successful", OffloadRsp}, {"Offload failed for subopcode= {}", OffloadFailure},
+    {"offload_vendor_callback", OffloadCallback}, {"VS_HCI_STOP_A2DP_MEDIA successful", OffloadStop},
     {"## ON A2DP STARTED ## peer {} p_av_start:{}", A2dpStarted},
     {"unable to start stream: already pending", StartRequest},
     {"unable to start stream: busy with pending command {}", StartBusy},
+    {"BTAudioA2dpAIDL", A2dpTransportTag}, {"StartRequest", StartRequestName},
+    {"packages/modules/Bluetooth/system/audio_hal_interface/aidl/a2dp/client_interface_aidl.cc", A2dpClientFile},
+    {"BTAudioClientAIDL", ClientTag}, {"UpdateAudioConfig", UpdateConfigName},
+    {"BluetoothAudioHal session has not started", SessionInactive},
+    {"StartSession", StartSessionName}, {"session started already", SessionStarted},
     {"provider_->UpdateAudioConfig SessionType={}", UpdateConfig},
     {"transport_->UpdateAudioConfig SessionType={}", TransportUpdate},
     {"default_audio_config={}", StartSession}, {": Unsupported CodecSpecific=", UnsupportedCodec},
@@ -1772,15 +1780,19 @@ struct AdaptiveScan {
     if (!mask) return;
     for (auto index : {AvdtPrs, AvdtRej, AvdtRsp, A2dpStarted})
       if (mask & (1ULL << index)) matches[index].record(fn.start);
-    // 同一関数内に対になるログがそろった場合だけ診断候補にする。
-    const auto pair = [&](AdaptiveBit first, AdaptiveBit second) {
-      if ((mask & (1ULL << first)) && (mask & (1ULL << second))) matches[first].record(fn.start);
-    };
-    pair(OffloadRsp, OffloadFailure);
-    // 他のトランスポートも同じ二つのログを参照するため A2DP のタグを必須にする。
-    if (mask & (1ULL << AidlTag)) pair(StartRequest, StartBusy);
-    pair(UpdateConfig, TransportUpdate);
-    pair(StartSession, UnsupportedCodec);
+    // 旧版には開始成功のログがないため、同じコールバックの停止成功と失敗を組にする。
+    const auto has = [mask](AdaptiveBit bit) { return (mask & (1ULL << bit)) != 0; };
+    if (has(OffloadFailure) && (has(OffloadRsp) || (has(OffloadCallback) && has(OffloadStop))))
+      matches[OffloadRsp].record(fn.start);
+    // One UI 8 の SEH と HIDL にも同じログがある。通常の A2DP AIDL のタグだけを完全一致で扱う。
+    if (has(StartRequest) && has(StartBusy) && (has(AidlTag) || (has(A2dpTransportTag) && has(StartRequestName))))
+      matches[StartRequest].record(fn.start);
+    // 空白区切りの default_audio_config は受信側にもあるため、送信側のパスと関数名を併用する。
+    const bool a2dpClient = has(A2dpClientFile) && has(ClientTag);
+    if ((has(UpdateConfig) && has(TransportUpdate)) || (a2dpClient && has(UpdateConfigName) && has(SessionInactive)))
+      matches[UpdateConfig].record(fn.start);
+    if ((has(StartSession) && has(UnsupportedCodec)) || (a2dpClient && has(StartSessionName) && has(SessionStarted)))
+      matches[StartSession].record(fn.start);
     constexpr auto halMask = (1ULL << HalConfig) | (1ULL << AidlTag) | (1ULL << HalAccess);
     if ((mask & halMask) == halMask) matches[HalConfig].record(fn.start);
     if ((mask & (1ULL << Offload)) && startCount < starts.size()) starts[startCount++] = fn.start;

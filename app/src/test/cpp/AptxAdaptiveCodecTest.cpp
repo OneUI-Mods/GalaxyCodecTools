@@ -30,14 +30,22 @@ void construct(void *self, int index, uint64_t id, const std::string &name, int 
 }
 
 void checkEncoder() {
-  // エンコーダーの関数テーブルを問い合わせ用コールバックまで読み取る。
-  struct EncoderPrefix {
+  // Samsung の送信キューが参照する末尾の二つも実際に呼び出す。
+  struct Encoder {
     void (*initialize)(const void *, void *, void *, void *);
     void (*cleanup)(), (*reset)(), (*flush)();
     uint64_t (*interval)();
     int (*frameSize)();
+    void (*send)(uint64_t);
+    void (*queue)(size_t);
+    void (*setCurrentEncoderInfo)(const void *);
+    uint64_t (*getOverflowUnit)();
   };
-  const auto encoder = load<EncoderPrefix>(static_cast<const uint8_t *>(adaptiveEncoder()));
+  static_assert(sizeof(Encoder) == 10 * sizeof(void *));
+  const auto encoder = load<Encoder>(static_cast<const uint8_t *>(adaptiveEncoder()));
+  assert(encoder.setCurrentEncoderInfo && encoder.getOverflowUnit);
+  encoder.setCurrentEncoderInfo(nullptr);
+  assert(encoder.getOverflowUnit() == 200);
   assert(encoder.frameSize() == 0);
   assert(encoder.interval() == 20);
 }

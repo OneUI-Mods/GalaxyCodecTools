@@ -37,8 +37,10 @@ struct A2dpEncoderInterface {
   int (*get_effective_frame_size)();
   void (*send_frames)(uint64_t);
   void (*set_transmit_queue_length)(size_t);
+  void (*set_current_encoder_info)(const void *);
+  uint64_t (*get_overflow_unit)();
 };
-static_assert(sizeof(A2dpEncoderInterface) == 8 * sizeof(void *));
+static_assert(sizeof(A2dpEncoderInterface) == 10 * sizeof(void *));
 
 const Lhdcv5Info &lhdcv5SwSourceCaps();
 bool isLhdcv5CodecInfo(const uint8_t *info);

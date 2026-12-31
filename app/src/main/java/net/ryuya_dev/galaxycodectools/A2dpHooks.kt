@@ -217,13 +217,39 @@ internal class CodecStatusChanges {
 }
 
 // Samsung 独自の入口は世代ごとに異なるため、項目ごとに失敗を閉じ込める。
-internal fun Any?.profileField(name: String): Any? = runCatching {
-    this ?: return null
-    val field = generateSequence<Class<*>>(javaClass) { it.superclass }
+private fun Any.findProfileField(name: String) =
+    generateSequence<Class<*>>(javaClass) { it.superclass }
         .takeWhile { it != Any::class.java }
         .firstNotNullOfOrNull { type -> runCatching { type.getDeclaredField(name) }.getOrNull() }
-    field?.apply { isAccessible = true }?.get(this)
+        ?.apply { isAccessible = true }
+
+internal fun Any?.profileField(name: String): Any? = runCatching {
+    this?.findProfileField(name)?.get(this)
 }.getOrNull()
+
+// 初回接続ではデバイスがまだ非アクティブで、通常のオフロード更新が省略される。
+internal fun syncNativeSoftwareMode(helper: Any?, fallback: Any?, method: Method?): Boolean? {
+    method ?: return null
+    val receiver = helper.profileField("mA2dpNativeInterface") ?: fallback ?: return null
+    return method.invoke(receiver, 0) != false
+}
+
+internal fun Any?.correctCodecState(s: CodecSettings, type: Int, stateMachine: Boolean) {
+    if (this == null || !s.masterEnabled) return
+    fun correctInt(name: String, resolve: (Int) -> Int) {
+        runCatching {
+            val field = findProfileField(name) ?: return
+            if (field.type != Integer.TYPE || Modifier.isStatic(field.modifiers) || Modifier.isFinal(field.modifiers)) return
+            val raw = field.getInt(this)
+            val corrected = resolve(raw)
+            if (raw != corrected) field.setInt(this, corrected)
+        }.onFailure { hookWarning("codec.$name", it) }
+    }
+    // 状態機械が切り替え前の経路を保存しても、次のアクティブ化に持ち越さない。
+    if (stateMachine && CodecPolicy.isOffloadAllowedForCodecIndex(s, type) == false)
+        correctInt("mOffloadMode") { 0 }
+    correctInt("mCurCodecId") { CodecPolicy.normalizeBigDataCodecId(type, it, s.lhdcv5Supported) }
+}
 
 // RemoteDevices など、クラスやメソッドがパッケージ内に限定されている実装にも対応する。
 internal fun Class<*>.profileMethod(name: String, vararg types: Class<*>): Method = try {
@@ -1231,6 +1257,47 @@ internal class A2dpHooks(
         if (running) handler.postDelayed(reportSink, 400L)
     }
 
+    private fun installOffloadSync() {
+        resolver.notifyHalSwitchInAdvance()?.let { method ->
+            val id = "codec.A2dpServiceHelper.notifyHalSwitchInAdvance"
+            val nativeMode = resolver.nativeSetOffloadMode()
+            val installed = registerAround(id, method) { chain ->
+                val s = settings
+                if (retired || !s.masterEnabled) return@registerAround chain.proceed()
+                val status = chain.args[2] as? BluetoothCodecStatus
+                val type = runCatching { status?.codecConfig?.let(::index) }
+                    .onFailure { context.hookError(id, it) }.getOrNull() ?: return@registerAround chain.proceed()
+                val requested = chain.args[1] as? Boolean ?: false
+                val effective = CodecPolicy.resolveOffloadAdvanceMode(s, type, requested)
+                if (CodecPolicy.isOffloadAllowedForCodecIndex(s, type) == false) {
+                    // 純正の要求が既に false でもネイティブ側は前のセッションのままの場合がある。
+                    val synced = runCatching { syncNativeSoftwareMode(chain.thisObject, nativeInterfaceRef.get(), nativeMode) }
+                        .onFailure { context.hookError("codec.A2dpNativeInterface.setOffloadMode", it) }.getOrNull()
+                    if (effective != requested || synced == false)
+                        context.diagnostic("hal_switch_advance",
+                            "codec=$type requested=$requested effective=$effective native=$synced")
+                }
+                val result = if (effective == requested) chain.proceed()
+                    else chain.proceed(arrayOf(chain.args[0], effective, status))
+                if (!retired && settings.masterEnabled) chain.thisObject.correctCodecState(s, type, stateMachine = false)
+                result
+            }
+            if (installed) deoptimizeCallers("deopt.$id", resolver.notifyHalSwitchInAdvanceCallers())
+        }
+        resolver.stateMachineCodecConfigEvent()?.let { method ->
+            val id = "codec.A2dpStateMachine.processCodecConfigEvent"
+            val installed = register(id, method) { chain, result ->
+                val s = settings
+                if (!s.masterEnabled) return@register result
+                val status = chain.args[0] as? BluetoothCodecStatus
+                val type = status?.codecConfig?.let(::index) ?: return@register result
+                chain.thisObject.correctCodecState(s, type, stateMachine = true)
+                result
+            }
+            if (installed) deoptimizeCallers("deopt.$id", resolver.stateMachineCodecConfigEventCallers())
+        }
+    }
+
     private fun installOptionalCodecGuard() {
         val update = resolver.updateOptionalCodecsSupport() ?: return
         val enable = resolver.enableOptionalCodecs() ?: return
@@ -1315,6 +1382,7 @@ internal class A2dpHooks(
             resolver.lookup(target)?.let { target to it }
         }.toMap()
         attach(resolver, direct)
+        installOffloadSync()
         resolver.setReconfigA2dp()?.let { method ->
             val installed = registerAround("codec.A2dpServiceHelper.setReconfigA2dp", method) { chain ->
                 val delay = chain.args[0] as? Int ?: return@registerAround chain.proceed()
@@ -1517,11 +1585,13 @@ internal class A2dpHooks(
         hook(A2dpTarget.NEXT) { chain, result ->
             rememberService(chain.thisObject)
             val s = settings
-            if (result == true || !s.masterEnabled || !(s.offloadAac || s.offloadLdac || s.unlockAptxAdaptive)) return@hook result
+            if (!s.masterEnabled) return@hook result
+            val activeIndex = activeCodecIndex(chain.thisObject!!)
             val peer = chain.args[1] as Int
-            val uhq = peer and CodecPolicy.SSC_UHQ != 0 && enabled(chain, s.sscIndex)
-            val ldac = peer and CodecPolicy.CODEC_LDAC != 0 && enabled(chain, 4)
-            CodecPolicy.isOffloadSupportedNextCodec(s, false, peer, ldac, uhq)
+            val checkPeer = result == false && (s.offloadAac || s.offloadLdac || s.unlockAptxAdaptive)
+            val uhq = checkPeer && peer and CodecPolicy.SSC_UHQ != 0 && enabled(chain, s.sscIndex)
+            val ldac = checkPeer && peer and CodecPolicy.CODEC_LDAC != 0 && enabled(chain, 4)
+            CodecPolicy.isOffloadSupportedNextCodec(s, result as Boolean, peer, ldac, uhq, activeIndex)
         }
         hook(A2dpTarget.HQ) { chain, result ->
             rememberService(chain.thisObject)

@@ -13,6 +13,8 @@ import java.lang.reflect.Modifier
 private const val CONFIG = "A2dpCodecConfig"
 private const val ADAPTER = "com.android.bluetooth.btservice.AdapterService"
 private const val SERVICE = "A2dpService"
+private const val MACHINE = "com.android.bluetooth.a2dp.A2dpStateMachine"
+private const val NATIVE_INTERFACE = "com.android.bluetooth.a2dp.A2dpNativeInterface"
 private const val EVENT_TYPE = "com.android.bluetooth.a2dp.A2dpStackEvent"
 
 internal enum class A2dpTarget(
@@ -54,10 +56,9 @@ internal class A2dpSymbols(private val loader: ClassLoader) {
 
     // サービス側が同一コーデックの再設定を省略する場合も、純正の送信インターフェースを使う。
     fun nativeCodecPreference(): Method? {
-        val owner = "com.android.bluetooth.a2dp.A2dpNativeInterface"
         for (type in listOf(Array<BluetoothCodecConfig>::class.java, BluetoothCodecConfig::class.java)) {
             for (result in listOf(java.lang.Boolean.TYPE, Void.TYPE)) {
-                optionalMethod(owner, "setCodecConfigPreference", result, BluetoothDevice::class.java, type)
+                optionalMethod(NATIVE_INTERFACE, "setCodecConfigPreference", result, BluetoothDevice::class.java, type)
                     ?.let { return it }
             }
         }
@@ -92,6 +93,27 @@ internal class A2dpSymbols(private val loader: ClassLoader) {
     fun setReconfigA2dpCallers(): List<Executable> =
         load(A2dpTarget.EVENT.className)?.instanceMethods { it.name == "updateBtDevToAudio" }.orEmpty()
 
+    fun notifyHalSwitchInAdvance() = optionalMethod(A2dpTarget.EVENT.className, "notifyHalSwitchInAdvance",
+        Void.TYPE, BluetoothDevice::class.java, java.lang.Boolean.TYPE, BluetoothCodecStatus::class.java)
+
+    fun notifyHalSwitchInAdvanceCallers(): List<Executable> =
+        load(A2dpTarget.STATUS.className)?.instanceMethods { it.name == "setActiveDevice" }.orEmpty()
+
+    fun stateMachineCodecConfigEvent() = optionalMethod(MACHINE, "processCodecConfigEvent",
+        Void.TYPE, BluetoothCodecStatus::class.java, Integer.TYPE, Integer.TYPE)
+
+    fun stateMachineCodecConfigEventCallers(): List<Executable> {
+        val states = runCatching { load(MACHINE)?.declaredClasses }.getOrNull().orEmpty().toMutableSet()
+        // 内部クラスの列挙ができない版でも、既知の状態は個別に探す。
+        for (name in listOf("Connected", "Connecting", "Disconnecting", "Disconnected"))
+            load("$MACHINE\$$name")?.let(states::add)
+        return states.flatMap { state -> state.instanceMethods { it.name == "processMessage" } }
+    }
+
+    fun nativeSetOffloadMode() =
+        optionalMethod(NATIVE_INTERFACE, "setOffloadMode", java.lang.Boolean.TYPE, Integer.TYPE)
+            ?: optionalMethod(NATIVE_INTERFACE, "setOffloadMode", Void.TYPE, Integer.TYPE)
+
     fun updateOptionalCodecsSupport() = optionalMethod(A2dpTarget.STATUS.className,
         "updateOptionalCodecsSupport", Void.TYPE, BluetoothDevice::class.java)
 
@@ -99,9 +121,8 @@ internal class A2dpSymbols(private val loader: ClassLoader) {
         "enableOptionalCodecs", Void.TYPE, BluetoothDevice::class.java)
 
     fun optionalCodecCallers(): List<Executable> = buildList {
-        val machine = "com.android.bluetooth.a2dp.A2dpStateMachine"
-        addAll(load(machine)?.instanceMethods { it.name == "processCodecConfigEvent" }.orEmpty())
-        addAll(load("$machine\$Connected")?.instanceMethods { it.name == "enter" && it.parameterCount == 0 }.orEmpty())
+        addAll(load(MACHINE)?.instanceMethods { it.name == "processCodecConfigEvent" }.orEmpty())
+        addAll(load("$MACHINE\$Connected")?.instanceMethods { it.name == "enter" && it.parameterCount == 0 }.orEmpty())
         addAll(load(A2dpTarget.STATUS.className)?.instanceMethods {
             it.name == "updateOptionalCodecsSupport" || it.name == "connectionStateChanged"
         }.orEmpty())

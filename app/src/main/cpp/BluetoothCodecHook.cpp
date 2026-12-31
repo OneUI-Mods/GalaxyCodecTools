@@ -197,6 +197,7 @@ bool llEnabled() { return enabled() && unlockAptxLl && aptxLlReady; }
 bool llInfo(Info info) { return llEnabled() && isAptxLlCodecInfo(info); }
 bool adaptiveEnabled() { return enabled() && unlockAptxAdaptive && aptxAdReady; }
 bool adaptiveInfo(Info info) { return adaptiveEnabled() && isAptxAdaptiveCodecInfo(info); }
+bool playbackDiagnosticsEnabled() { return adaptiveEnabled() || lhdcv5SwEnabled() || llEnabled(); }
 
 // 登録中は元関数が未公開の場合がある。失敗時は追加経路を使わない。
 template<class F> F loadOriginal(const std::atomic<F> &slot) {
@@ -513,6 +514,9 @@ constexpr uint64_t vendorCodec(uint32_t vendor, uint16_t codec) {
 
 constexpr auto lhdcv5Id = vendorCodec(0x53a, 0x4c35);
 std::atomic<bool> lhdcv5Examined{}, lhdcv5HalExamined{}, lhdcv5HalOk{}, lhdcv5EnqOk{};
+std::atomic<bool> lhdcv5UserConfigExamined{}, lhdcv5UserConfigOk{};
+std::atomic<const char *> lhdcv5UserConfigError{"none"};
+std::atomic<Address> lhdcv5UserConfigPc{};
 std::atomic<size_t> lhdcv5OvfFound{}, lhdcv5OvfPatched{};
 std::atomic<const char *> lhdcv5OvfError{"none"}, lhdcv5HalError{"none"}, lhdcv5EnqError{"none"};
 std::mutex lhdcv5EnqMutex;
@@ -544,6 +548,20 @@ void attemptLhdcv5SehSetupCodecPatch() {
   lhdcv5HalError = halError ? halError : "none";
   lhdcv5HalOk = !halError;
   recordEvent("LHDCV5_HAL", "ok=%d reg=%u err=%s", !halError, hal.fileReg, lhdcv5HalError.load());
+}
+
+bool needsLhdcv5SetCodecUserConfigPatch() {
+  return enabled() && !lhdcv5UserConfigExamined && (lhdcv5SwReady || aptxLlReady);
+}
+
+void attemptLhdcv5SetCodecUserConfigPatch() {
+  if (!needsLhdcv5SetCodecUserConfigPatch() || lhdcv5UserConfigExamined.exchange(true)) return;
+  const auto plan = findLhdcv5SetCodecUserConfigPatch(image);
+  const auto error = applyLhdcv5SetCodecUserConfigPatch(image, plan);
+  lhdcv5UserConfigPc = plan.instruction.pc;
+  lhdcv5UserConfigError = error ? error : "none";
+  lhdcv5UserConfigOk = !error;
+  recordEvent("LHDCV5_USERCFG", "ok=%d limit=%u err=%s", !error, plan.originalLimit, lhdcv5UserConfigError.load());
 }
 
 void attemptLhdcv5RuntimePatches() {
@@ -788,7 +806,7 @@ bool btaAvCoDisableCurrentCodecHook(void *btaAvCo, const void *peerAddress, uint
 }
 
 void btaAvOffloadRspHook(Info param) {
-  if (adaptiveEnabled() && param) {
+  if (playbackDiagnosticsEnabled() && param) {
     uint16_t opcode, length;
     std::memcpy(&opcode, param, sizeof(opcode));
     std::memcpy(&length, param + 2, sizeof(length));
@@ -807,7 +825,7 @@ void btaAvOffloadRspHook(Info param) {
 }
 
 bool btifA2dpOnStartedHook(const void *peer, Info start, bool local, bool pendingStart) {
-  if (!adaptiveEnabled()) return delegate(originalA2dpStarted, peer, start, local, pendingStart);
+  if (!playbackDiagnosticsEnabled()) return delegate(originalA2dpStarted, peer, start, local, pendingStart);
   ++a2dpStarted.hits;
   // 元関数が通知を解放する可能性があるため、引数は委譲前に読み取る。
   const unsigned status = start ? start[2] : 0, initiator = start ? start[3] : 0;
@@ -823,7 +841,7 @@ bool btifA2dpOnStartedHook(const void *peer, Info start, bool local, bool pendin
 
 uint8_t a2dpTransportStartRequestHook(void *self, bool lowLatency) {
   const auto ack = delegate(originalStartRequest, self, lowLatency);
-  if (adaptiveEnabled()) {
+  if (playbackDiagnosticsEnabled()) {
     ++halStartRequest.hits;
     if (halStartRequest.update(ack | (unsigned(lowLatency) << 8)))
       recordEvent("HAL_START_REQ", "ack=%u ll=%d", unsigned(ack), lowLatency);
@@ -833,7 +851,7 @@ uint8_t a2dpTransportStartRequestHook(void *self, bool lowLatency) {
 
 bool halClientUpdateAudioConfigHook(void *self, const void *config) {
   const bool sbcEnabled = enabled() && effectiveSbcXqMode() != SbcXqMode::Off;
-  const bool observe = adaptiveEnabled() || sbcEnabled;
+  const bool observe = playbackDiagnosticsEnabled() || sbcEnabled;
   HalConfig sent;
   bool ok;
   {
@@ -852,7 +870,8 @@ bool halClientUpdateAudioConfigHook(void *self, const void *config) {
 }
 
 int halClientStartSessionHook(void *self) {
-  const bool observe = adaptiveEnabled() || (enabled() && (offloadLdac || effectiveSbcXqMode() != SbcXqMode::Off));
+  const bool observe = playbackDiagnosticsEnabled() ||
+      (enabled() && (offloadLdac || effectiveSbcXqMode() != SbcXqMode::Off));
   HalConfig sent;
   Info transport = nullptr;
   if (observe && self && adaptive.halTransportOff && adaptive.halTransportAudioTagOff >= 0x70) {
@@ -1242,7 +1261,7 @@ const void *getEncoder(Info info) {
     if (!stock || !image.canRead(reinterpret_cast<Address>(stock), sizeof(slots))) return nullptr;
     std::memcpy(slots.data(), stock, sizeof(slots));
     for (size_t i = 0; i < slots.size(); ++i) {
-      if (i == 7 && !slots[i]) continue;
+      if (i >= 7 && !slots[i]) continue;
       if (!image.isCode(slots[i])) return nullptr;
     }
     const auto encoder = aptxLlEncoder(slots.data(), adaptive.layout);
@@ -1608,6 +1627,17 @@ bool installVendorHooks(Transaction &tx, const AptxAdaptiveTargets &t, bool with
       tx.ensure("a2dpCodecEquals", t.a2dpCodecEquals, a2dpCodecEqualsHook, originalA2dpCodecEquals);
 }
 
+void installPlaybackDiagnostics(const AptxAdaptiveTargets &t, const Transaction &tx) noexcept {
+  installDiagnostic("btaAvOffloadRsp", t.btaAvOffloadRsp, btaAvOffloadRspHook, originalOffloadRsp, tx);
+  installDiagnostic("btifA2dpOnStarted", t.btifA2dpOnStarted, btifA2dpOnStartedHook, originalA2dpStarted, tx);
+  installDiagnostic("a2dpTransportStartRequest", t.a2dpTransportStartRequest,
+                    a2dpTransportStartRequestHook, originalStartRequest, tx);
+  installDiagnostic("halClientUpdateAudioConfig", t.halClientUpdateAudioConfig,
+                    halClientUpdateAudioConfigHook, originalUpdateConfig, tx);
+  installDiagnostic("halClientStartSession", t.halClientStartSession,
+                    halClientStartSessionHook, originalStartSession, tx);
+}
+
 void installAdaptiveHooks(const AptxAdaptiveTargets &t) noexcept {
   if (!t.complete()) {
     adFailStep = "resolve";
@@ -1631,14 +1661,7 @@ void installAdaptiveHooks(const AptxAdaptiveTargets &t) noexcept {
         installDiagnostic("avdtSetconfigRej", t.avdtSetconfigRej, avdtSetconfigRejHook, originalAvdtRej, tx);
         installDiagnostic("avdtSetconfigRsp", t.avdtSetconfigRsp, avdtSetconfigRspHook, originalAvdtRsp, tx);
       }
-      installDiagnostic("btaAvOffloadRsp", t.btaAvOffloadRsp, btaAvOffloadRspHook, originalOffloadRsp, tx);
-      installDiagnostic("btifA2dpOnStarted", t.btifA2dpOnStarted, btifA2dpOnStartedHook, originalA2dpStarted, tx);
-      installDiagnostic("a2dpTransportStartRequest", t.a2dpTransportStartRequest,
-                        a2dpTransportStartRequestHook, originalStartRequest, tx);
-      installDiagnostic("halClientUpdateAudioConfig", t.halClientUpdateAudioConfig,
-                        halClientUpdateAudioConfigHook, originalUpdateConfig, tx);
-      installDiagnostic("halClientStartSession", t.halClientStartSession,
-                        halClientStartSessionHook, originalStartSession, tx);
+      installPlaybackDiagnostics(t, tx);
       return;
     }
   } catch (...) {
@@ -1759,6 +1782,8 @@ void installSoftwareCodecHooks(const AptxAdaptiveTargets &t) noexcept {
         aptxLlReady = true;
         lhdcv5SwReady = sw;
         attemptLhdcv5SehSetupCodecPatch();
+        attemptLhdcv5SetCodecUserConfigPatch();
+        installPlaybackDiagnostics(t, tx);
         recordEvent("HOOK", "ll=installed lhdcv5_sw=%d", sw);
         return;
       }
@@ -1938,6 +1963,7 @@ void installTargets() noexcept {
       installSbcXqHooks(tx);
       attemptPlaybackHooks();
       attemptLhdcv5SehSetupCodecPatch();
+      attemptLhdcv5SetCodecUserConfigPatch();
       attemptLhdcv5RuntimePatches();
       return;
     }
@@ -1956,6 +1982,7 @@ void attempt() noexcept {
   if (examined) {
     attemptPlaybackHooks();
     attemptLhdcv5SehSetupCodecPatch();
+    attemptLhdcv5SetCodecUserConfigPatch();
     attemptLhdcv5RuntimePatches();
     return;
   }
@@ -2028,7 +2055,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure(
   masterEnabled = master;
   refreshAvdtAbortTarget();
   if (master && (!examined || (ldac && !ldacExamined) || (lhdc && targets.hasLhdcv5Gate && !lhdcv5Examined) ||
-                 needsSoftwareCodecHooks() || needsLhdcv5SehSetupCodecPatch()))
+                 needsSoftwareCodecHooks() || needsLhdcv5SehSetupCodecPatch() || needsLhdcv5SetCodecUserConfigPatch()))
     requestInstall();
 }
 
@@ -2092,7 +2119,8 @@ extern "C" JNIEXPORT void JNICALL
 Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureLhdcv5Beta(
     JNIEnv *, jclass, jboolean enable) {
   unlockLhdcv5Beta = enable;
-  if (enable && ((!aptxLlExamined && (!examined || !targets.hasLhdcv5Gate)) || needsLhdcv5SehSetupCodecPatch()))
+  if (enable && ((!aptxLlExamined && (!examined || !targets.hasLhdcv5Gate)) ||
+                 needsLhdcv5SehSetupCodecPatch() || needsLhdcv5SetCodecUserConfigPatch()))
     requestInstall();
 }
 
@@ -2100,7 +2128,8 @@ extern "C" JNIEXPORT void JNICALL
 Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxLl(
     JNIEnv *, jclass, jboolean enable) {
   unlockAptxLl = enable;
-  if (enable && (!aptxLlExamined || needsLhdcv5SehSetupCodecPatch())) requestInstall();
+  if (enable && (!aptxLlExamined || needsLhdcv5SehSetupCodecPatch() || needsLhdcv5SetCodecUserConfigPatch()))
+    requestInstall();
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -2160,6 +2189,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "aptx_hd_hits=%llu;lhdcv5_hits=%llu;opus_hits=%llu;priority_hits=%llu;hal_hits=%llu;"
       "lhdcv5_ovf_found=%zu;lhdcv5_ovf_patched=%zu;lhdcv5_ovf_err=%s;"
       "lhdcv5_hal_ok=%d;lhdcv5_hal_err=%s;lhdcv5_enq_ok=%d;lhdcv5_enq_err=%s;"
+      "lhdcv5_usercfg_ok=%d;lhdcv5_usercfg_err=%s;rva_usercfg_patch=0x%llx;"
       "aptx_ad_ready=%d;aptx_ad_mask=0x%x;aptx_ad_conflicts=0x%x;aptx_ad_hits=%llu;"
       "aptx_ad_hal_hits=%llu;aptx_ad_offload_hits=%llu;rva_hal_cfg=0x%llx;rva_offload_start=0x%llx;"
       "aptx_ad_init_hits=%llu;aptx_ad_equals_hits=%llu;rva_vendor_init=0x%llx;rva_codec_equals=0x%llx;"
@@ -2247,6 +2277,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       static_cast<unsigned long long>(halHits.load()),
       lhdcv5OvfFound.load(), lhdcv5OvfPatched.load(), lhdcv5OvfError.load(),
       lhdcv5HalOk.load(), lhdcv5HalError.load(), lhdcv5EnqOk.load(), lhdcv5EnqError.load(),
+      lhdcv5UserConfigOk.load(), lhdcv5UserConfigError.load(), rva(lhdcv5UserConfigPc.load()),
       aptxAdReady.load(), ad.aptxAdFoundMask, ad.aptxAdConflictMask,
       static_cast<unsigned long long>(aptxAdHits.load()),
       static_cast<unsigned long long>(aptxAdHalHits.load()),

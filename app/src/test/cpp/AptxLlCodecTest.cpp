@@ -84,9 +84,15 @@ void stockInit(void *a0, void *a1, void *a2, void *a3, void *a4, void *a5) {
 }
 
 void checkEncoder(uint8_t *obj, const AdaptiveLayout &verified) {
+  static_assert(sizeof(AptxEncoderSlots) == 10 * sizeof(void *));
   AptxEncoderSlots stock{};
   stock.fill(reinterpret_cast<uintptr_t>(stockInit));
-  stock.back() = 0;
+  stock[7] = stock[8] = stock[9] = 0;
+  static const void *received{};
+  if (verified.baseCtorHasCodecId) {
+    stock[8] = reinterpret_cast<uintptr_t>(+[](const void *info) { received = info; });
+    stock[9] = reinterpret_cast<uintptr_t>(+[]() -> uint64_t { return 321; });
+  }
   assert(!aptxLlEncoder(nullptr, verified) && !aptxLlEncoder(stock.data(), {}));
   for (int i = 0; i < 7; ++i) {
     auto invalid = stock;
@@ -94,7 +100,12 @@ void checkEncoder(uint8_t *obj, const AdaptiveLayout &verified) {
     assert(!aptxLlEncoder(invalid.data(), verified));
   }
   const auto encoder = static_cast<const uintptr_t *>(aptxLlEncoder(stock.data(), verified));
-  assert(encoder && encoder[0] != stock[0] && std::equal(stock.begin() + 1, stock.end(), encoder + 1));
+  assert(encoder && encoder[0] != stock[0] && std::equal(stock.begin() + 1, stock.begin() + 8, encoder + 1));
+  assert(encoder[8] && encoder[9]);
+  if (stock[8]) assert(encoder[8] == stock[8] && encoder[9] == stock[9]);
+  reinterpret_cast<void (*)(const void *)>(encoder[8])(obj);
+  assert(received == (stock[8] ? obj : nullptr));
+  assert(reinterpret_cast<uint64_t (*)()>(encoder[9])() == (stock[9] ? 321u : 200u));
   assert(encoder == aptxLlEncoder(stock.data(), verified) && !aptxLlEncoder(encoder, verified));
   const auto init = reinterpret_cast<decltype(&stockInit)>(encoder[0]);
   expectedArgs = {obj + 1, obj, obj + 2, obj + 3, obj + 4, obj + 5};

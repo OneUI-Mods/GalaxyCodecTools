@@ -233,6 +233,71 @@ void checkHal(bool stockLhdc, bool legacyPath = false) {
   }
 }
 
+void checkUserConfig() {
+  for (unsigned limit : {7u, 8u}) {
+    Fixture f;
+    f.userConfig(100, limit);
+    const auto im = f.image();
+    const auto plan = findLhdcv5SetCodecUserConfigPatch(im);
+    assert(!plan.conflict && plan.originalLimit == limit && plan.instruction.pc == f.pc(100));
+    assert(plan.instruction.original == f.code[100] && plan.instruction.replacement == 0x71002c5f);
+    // RX への復帰が失敗したら、元の上限と保護状態を復元する。
+    static unsigned calls;
+    calls = 0;
+    const auto protect = +[](void *, size_t, int mode) {
+      ++calls;
+      assert(mode == (PROT_READ | PROT_EXEC | (calls == 1 ? PROT_WRITE : 0)));
+      return calls == 2 ? -1 : 0;
+    };
+    assert(std::string_view(applyLhdcv5SetCodecUserConfigPatch(im, plan, protect)) == "restore_rx");
+    assert(calls == 3 && f.code[100] == plan.instruction.original);
+    assert(!applyLhdcv5SetCodecUserConfigPatch(im, plan, allow));
+    assert(f.code[100] == 0x71002c5f && f.code[101] == cond(63, 12));
+    assert(!findLhdcv5SetCodecUserConfigPatch(im).instruction.pc);
+    assert(std::string_view(applyLhdcv5SetCodecUserConfigPatch(im, plan, allow)) == "changed");
+    assert(f.code[100] == 0x71002c5f);
+  }
+  Fixture f;
+  f.userConfig(100, 7);
+  const auto im = f.image();
+  const auto reject = [&](int i, uint32_t op) {
+    const auto original = f.code[i];
+    f.code[i] = op;
+    const auto plan = findLhdcv5SetCodecUserConfigPatch(im);
+    assert(!plan.instruction.pc && !plan.conflict);
+    assert(std::string_view(applyLhdcv5SetCodecUserConfigPatch(im, plan, allow)) == "not_found");
+    f.code[i] = original;
+  };
+  reject(99, 0xb94006e2);
+  reject(100, 0x7100245f);
+  reject(101, cond(-4, 12));
+  reject(101, cond(63, 10));
+  reject(101, cond(4, 12));
+  reject(102, 0xf9400661);
+  reject(103, 0x39404683);
+  reject(104, 0xaa1403e0);
+  reject(105, branch(95));
+  reject(105, 0x94000000);
+  reject(105, 0x80000000 | branch(2048 - 105));
+  f.code[55] = nop;
+  assert(findLhdcv5SetCodecUserConfigPatch(im).instruction.pc == f.pc(100));
+  reject(218, nop);
+  // 引数設定の順序やレジスタが異なる版でも、呼び出し元の参照で照合できる。
+  f.userConfig(100, 7);
+  f.code[218] = nop;
+  f.code[102] = 0xaa1303e1;
+  f.code[103] = 0x394046c3;
+  f.code[104] = 0xf94006c0;
+  f.code[105] = nop;
+  f.code[106] = 0x80000000 | branch(94);
+  assert(findLhdcv5SetCodecUserConfigPatch(f.image()).instruction.pc == f.pc(100));
+  f.userConfig(500, 8);
+  const auto conflict = findLhdcv5SetCodecUserConfigPatch(f.image());
+  assert(conflict.conflict && !conflict.instruction.pc);
+  assert(std::string_view(applyLhdcv5SetCodecUserConfigPatch(f.image(), conflict, allow)) == "conflict");
+  assert(f.code[100] == 0x71001c5f && f.code[500] == 0x7100205f);
+}
+
 void checkEnqueue() {
   Fixture f;
   f.enqueue(100);
@@ -337,4 +402,5 @@ int main(int argc, char **argv) {
   checkHal(false);
   checkHal(false, true);
   checkEnqueue();
+  checkUserConfig();
 }

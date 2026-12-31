@@ -402,7 +402,8 @@ void *createLhdcv5Software(int priority, AdaptiveAllocator allocate, uintptr_t c
 
 const A2dpEncoderInterface *lhdcv5SwEncoder() {
   static const A2dpEncoderInterface api{encoderInit, cleanup, resetFeeding, resetFeeding,
-                                        intervalMs, frameSize, sendFrames, queueLength};
+                                        intervalMs, frameSize, sendFrames, queueLength,
+                                        [](const void *) {}, []() -> uint64_t { return 360; }};
   return &api;
 }
 bool buildLhdcv5Header(BtHdr *buffer, uint16_t frames) {

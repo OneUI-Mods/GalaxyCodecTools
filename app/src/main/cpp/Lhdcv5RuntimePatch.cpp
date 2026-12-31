@@ -313,6 +313,59 @@ Lhdcv5EnqueueDualAudioPatch findLhdcv5EnqueueDualAudioPatch(const Image &im) {
 }
 
 namespace {
+// FindPeerSink の引数設定は順不同で各一回だけ許し、途中に別の処理があれば除外する。
+bool callsFindPeerSink(const Image &im, Range code, Address pc, Address fallback) {
+  unsigned peerReg = 32;
+  bool loadedAddress = false, loadedEndpoint = false, movedPeer = false;
+  for (auto p = pc + 8; p <= pc + 24 && code.contains(p, 4) && p < fallback; p += 4) {
+    const auto op = word(p);
+    if (op == nop) continue;
+    if ((op & 0xfc000000) == bl) {
+      const auto target = branchTarget(p, op);
+      if (!loadedAddress || !loadedEndpoint || !movedPeer || !im.isCode(target)) return false;
+      if (target >= pc - 4 && target <= p) return false;
+      const auto first = pc - std::min<Address>(pc - code.start, 0x100);
+      if (reference(im, code, first, pc - 8, "SetCodecUserConfig")) return true;
+      for (auto segment : im.executable)
+        if (segment.contains(target, 4))
+          return reference(im, segment, target, target + 0x80, "FindPeerSink");
+      return false;
+    }
+    // mov x1, xM は転送元のビットだけを除き、転送先の x1 も照合する。
+    if (!movedPeer && (op & 0xffe0ffff) == 0xaa0003e1 && ((op >> 16) & 31) != 31) {
+      movedPeer = true;
+      continue;
+    }
+    const auto base = (op >> 5) & 31;
+    if (base == 31 || (peerReg != 32 && peerReg != base)) return false;
+    peerReg = base;
+    if (!loadedAddress && (op & 0xfffffc1f) == 0xf9400400) loadedAddress = true;
+    else if (!loadedEndpoint && (op & 0xfffffc1f) == 0x39404403) loadedEndpoint = true;
+    else return false;
+  }
+  return false;
+}
+}
+
+Lhdcv5SetCodecUserConfigPatch findLhdcv5SetCodecUserConfigPatch(const Image &im) {
+  Lhdcv5SetCodecUserConfigPatch plan{};
+  for (auto code : im.executable) {
+    for (auto pc = code.start + 4; code.contains(pc, 24); pc += 4) {
+      const auto op = word(pc);
+      if ((op != 0x71001c5f && op != 0x7100205f) || (word(pc - 4) & 0xfffffc1f) != 0xb9400002) continue;
+      const auto branch = word(pc + 4);
+      if ((branch & 0xff00001f) != 0x5400000c) continue;
+      const auto fallback = branchTarget(pc + 4, branch);
+      if (fallback <= pc + 4 || !code.contains(fallback, 4) || !callsFindPeerSink(im, code, pc, fallback)) continue;
+      if (plan.instruction.pc) return {.conflict = true};
+      plan.instruction = {pc, op, (op & ~(0xfffu << 10)) | (11u << 10)};
+      plan.originalLimit = (op >> 10) & 0xfff;
+    }
+  }
+  return plan;
+}
+
+namespace {
 bool replace(const Lhdcv5Instruction &change, bool undo) {
   auto *ptr = reinterpret_cast<uint32_t *>(change.pc);
   auto expected = undo ? change.replacement : change.original;
@@ -418,6 +471,13 @@ const char *applyLhdcv5SehSetupCodecPatch(const Image &im, const Lhdcv5SehSetupC
 
 const char *applyLhdcv5EnqueueDualAudioPatch(const Image &im, const Lhdcv5EnqueueDualAudioPatch &plan,
                                             Lhdcv5Protect protect) {
+  if (plan.conflict) return "conflict";
+  if (!plan.instruction.pc) return "not_found";
+  return apply(im, {&plan.instruction, 1}, protect);
+}
+
+const char *applyLhdcv5SetCodecUserConfigPatch(const Image &im, const Lhdcv5SetCodecUserConfigPatch &plan,
+                                              Lhdcv5Protect protect) {
   if (plan.conflict) return "conflict";
   if (!plan.instruction.pc) return "not_found";
   return apply(im, {&plan.instruction, 1}, protect);

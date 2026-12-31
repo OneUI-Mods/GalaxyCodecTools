@@ -294,7 +294,10 @@ struct Encoder {
   int (*frameSize)();
   void (*send)(uint64_t);
   void (*queue)(size_t);
+  void (*setCurrentEncoderInfo)(const void *);
+  uint64_t (*getOverflowUnit)();
 };
+static_assert(sizeof(Encoder) == 10 * sizeof(void *));
 }
 
 const void *adaptiveEncoder() {
@@ -302,7 +305,8 @@ const void *adaptiveEncoder() {
       [](const void *, void *, void *, void *) {}, [] {}, [] {}, [] {},
       []() -> uint64_t { return 20; },
       // btif_a2dp_get_peer_mtu() が実際の peer_mtu を 660 に制限しないよう、AOSPA と同じく 0 を返す。
-      [] { return 0; }, [](uint64_t) {}, [](size_t) {}};
+      [] { return 0; }, [](uint64_t) {}, [](size_t) {},
+      [](const void *) {}, []() -> uint64_t { return 200; }};
   return &encoder;
 }
 

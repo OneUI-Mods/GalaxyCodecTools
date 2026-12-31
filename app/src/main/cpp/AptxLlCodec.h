@@ -8,7 +8,8 @@ constexpr uint64_t aptxLlCodecId = 0x02000affULL;
 constexpr char aptxLlName[] = "AptX-LL";
 constexpr int aptxLlPcmBits = 16;
 using AptxLlInfo = std::array<uint8_t, avdtCodecSize>;
-using AptxEncoderSlots = std::array<uintptr_t, 8>;
+using AptxEncoderSlots = std::array<uintptr_t, 10>;
+static_assert(sizeof(AptxEncoderSlots) == 10 * sizeof(void *));
 
 struct AptxLlOta {
   uint8_t rates{}, channelMode{};

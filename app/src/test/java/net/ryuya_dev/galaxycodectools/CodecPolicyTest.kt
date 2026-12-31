@@ -476,6 +476,38 @@ class CodecPolicyTest {
         assertFalse(policy.isOffloadSupportedCodec(all.copy(offloadAptxHd = false), 32, false))
     }
 
+    @Test fun advanceModeOnlyDisablesOffloadAndPreservesSystemRestrictions() {
+        val s = all.copy(lhdcv5Supported = false, unlockLhdcv5Beta = true, unlockAptxLl = true,
+            unlockAptxAdaptive = true)
+        for (requested in listOf(true, false)) {
+            for (type in listOf(11, 10, 6))
+                assertFalse(policy.resolveOffloadAdvanceMode(s, type, requested))
+            assertFalse(policy.resolveOffloadAdvanceMode(s.copy(sbcXqMode = SbcXqMode.AUTO), 0, requested))
+            assertFalse(policy.resolveOffloadAdvanceMode(s.copy(offloadAac = false), 1, requested))
+            for (type in listOf(null, 0, 1, 4, 5, 7, 99))
+                assertEquals(requested, policy.resolveOffloadAdvanceMode(s, type, requested))
+            for (type in listOf(0, 1, 6, 10, 11))
+                assertEquals(requested, policy.resolveOffloadAdvanceMode(s.copy(masterEnabled = false), type, requested))
+            assertEquals(requested, policy.resolveOffloadAdvanceMode(s, 11, requested, lhdcv5Supported = true))
+            assertFalse(policy.resolveOffloadAdvanceMode(s, 7, requested, lhdcv5Supported = true))
+        }
+    }
+
+    @Test fun softwareCodecBlocksNextOffloadEvenWhenStockOrPeerWouldEnableIt() {
+        val s = all.copy(lhdcv5Supported = false, unlockLhdcv5Beta = true, unlockAptxLl = true,
+            sbcXqMode = SbcXqMode.XQ_551)
+        for (original in listOf(true, false)) {
+            for (type in listOf(11, 10, 0, 6)) {
+                assertFalse(policy.isOffloadSupportedNextCodec(s, original, policy.CODEC_AAC, false, false, type))
+                assertEquals(original, policy.isOffloadSupportedNextCodec(
+                    s.copy(masterEnabled = false), original, policy.CODEC_AAC, false, false, type))
+            }
+            for (type in listOf(1, 7, null))
+                assertTrue(policy.isOffloadSupportedNextCodec(s, original, policy.CODEC_AAC, false, false, type))
+            assertEquals(original, policy.isOffloadSupportedNextCodec(all, original, 0, false, false, 0))
+        }
+    }
+
     @Test fun nextCodecPreservesUhqAndLdacPrecedence() {
         for (flag in listOf(512, 1024, 1536)) {
             assertFalse(policy.isOffloadSupportedNextCodec(all, false, flag or 66, true, true))

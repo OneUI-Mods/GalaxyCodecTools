@@ -41,6 +41,17 @@ struct Lhdcv5PatchFixture {
     pair(i, reg, address);
     return address;
   }
+  void userConfig(int i, unsigned limit) {
+    text(i - 45, "SetCodecUserConfig", 25);
+    code[i - 1] = 0xb94002e2;
+    code[i] = 0x7100005f | (limit << 10);
+    code[i + 1] = cond(63, 12);
+    code[i + 2] = 0xf9400660;
+    code[i + 3] = 0x39404663;
+    code[i + 4] = 0xaa1403e1;
+    code[i + 5] = 0x80000000 | branch(95);
+    text(i + 118, "FindPeerSink");
+  }
   Address setup(int i, unsigned fileReg, bool stockLhdc, bool legacyPath = false) {
     code[i - 20] = 0x7100191f;
     code[i - 19] = cond(10, 0);

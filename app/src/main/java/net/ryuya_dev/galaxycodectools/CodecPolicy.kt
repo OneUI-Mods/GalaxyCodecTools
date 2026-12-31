@@ -252,6 +252,16 @@ internal object CodecPolicy {
         }
     }
 
+    // MultiSound や DualPlay などで純正が無効にしたオフロードは有効に戻さない。
+    fun resolveOffloadAdvanceMode(
+        settings: CodecSettings, codecIndex: Int?, requestedOffload: Boolean,
+        lhdcv5Supported: Boolean = settings.lhdcv5Supported,
+    ): Boolean {
+        if (settings.masterEnabled && codecIndex != null &&
+            isOffloadAllowedForCodecIndex(settings, codecIndex, lhdcv5Supported) == false) return false
+        return requestedOffload
+    }
+
     fun isOffloadSupportedCodec(
         s: CodecSettings, id: Int, original: Boolean, activeIndex: Int? = null,
         lhdcv5Supported: Boolean = s.lhdcv5Supported,
@@ -273,8 +283,9 @@ internal object CodecPolicy {
     }
 
     fun isOffloadSupportedNextCodec(
-        s: CodecSettings, original: Boolean, peer: Int, ldac: Boolean, uhq: Boolean,
+        s: CodecSettings, original: Boolean, peer: Int, ldac: Boolean, uhq: Boolean, activeIndex: Int? = null,
     ): Boolean {
+        if (s.masterEnabled && activeIndex != null && isOffloadAllowedForCodecIndex(s, activeIndex) == false) return false
         if (original || !s.masterEnabled) return original
         if (s.unlockAptxAdaptive && peer and CODEC_APTX_ADAPTIVE != 0) {
             val adPriority = priority(s, 5)

@@ -1,6 +1,7 @@
 package net.ryuya_dev.galaxycodectools
 
 import android.bluetooth.BluetoothCodecConfig
+import android.bluetooth.BluetoothCodecStatus
 import android.bluetooth.BluetoothDevice
 import android.os.Handler
 import android.os.Looper
@@ -13,6 +14,11 @@ import java.lang.reflect.Executable
 
 class A2dpSymbolsTest {
     private class NativeInterface {
+        var mode = 1
+        fun setOffloadMode(value: Int): Boolean {
+            mode = value
+            return true
+        }
         fun setCodecConfigPreference(device: BluetoothDevice, config: BluetoothCodecConfig) = Unit
         fun setCodecConfigPreference(device: BluetoothDevice, configs: Array<BluetoothCodecConfig>) = true
     }
@@ -30,6 +36,8 @@ class A2dpSymbolsTest {
 
     private abstract class Service() : Source<List<String>> {
         constructor(enabled: Boolean) : this() { if (enabled) start() }
+        fun setActiveDevice(device: BluetoothDevice) = true
+        private fun setActiveDevice(device: BluetoothDevice, force: Boolean) = force
         fun updateLowLatencyAudioSupport(device: BluetoothDevice) = Unit
         private fun updateOptionalCodecsSupport(device: BluetoothDevice) = Unit
         fun enableOptionalCodecs(device: BluetoothDevice) = Unit
@@ -50,9 +58,89 @@ class A2dpSymbolsTest {
 
     private class StateMachine {
         private fun processCodecConfigEvent(event: String) = Unit
+        private fun processCodecConfigEvent(status: BluetoothCodecStatus, codec: Int, flags: Int) = Unit
         class Connected {
             fun enter() = Unit
+            fun processMessage(message: Message) = true
         }
+        class Connecting {
+            fun processMessage(message: Message) = false
+        }
+    }
+
+    @Test fun resolvesOffloadHooksAndDeoptimizesAllCallers() {
+        val device = BluetoothDevice::class.java
+        val status = BluetoothCodecStatus::class.java
+        val service = Service::class.java
+        assertEquals(SourceHelper::class.java.getDeclaredMethod("notifyHalSwitchInAdvance",
+            device, java.lang.Boolean.TYPE, status), symbols.notifyHalSwitchInAdvance())
+        assertEquals(setOf(service.getDeclaredMethod("setActiveDevice", device),
+            service.getDeclaredMethod("setActiveDevice", device, java.lang.Boolean.TYPE)),
+            symbols.notifyHalSwitchInAdvanceCallers().toSet())
+        assertEquals(StateMachine::class.java.getDeclaredMethod("processCodecConfigEvent",
+            status, Integer.TYPE, Integer.TYPE), symbols.stateMachineCodecConfigEvent())
+        assertEquals(setOf(StateMachine.Connected::class.java.getDeclaredMethod("processMessage", Message::class.java),
+            StateMachine.Connecting::class.java.getDeclaredMethod("processMessage", Message::class.java)),
+            symbols.stateMachineCodecConfigEventCallers().toSet())
+    }
+
+    private class VoidNative {
+        var mode = 1
+        private fun setOffloadMode(value: Int) { mode = value }
+    }
+
+    private class Helper(val mA2dpNativeInterface: NativeInterface? = null) {
+        var mCurCodecId = 0
+    }
+
+    @Test fun nativeModeUsesHelperFirstAndSupportsVoidAndBoolean() {
+        val primary = NativeInterface()
+        val fallback = NativeInterface()
+        val method = symbols.nativeSetOffloadMode()
+        assertEquals(true, syncNativeSoftwareMode(Helper(primary), fallback, method))
+        assertEquals(0, primary.mode)
+        assertEquals(1, fallback.mode)
+        assertEquals(true, syncNativeSoftwareMode(Helper(), fallback, method))
+        assertEquals(0, fallback.mode)
+        assertEquals(null, syncNativeSoftwareMode(Helper(), null, method))
+        assertEquals(null, syncNativeSoftwareMode(Helper(primary), null, null))
+        val other = VoidNative()
+        val voidSymbols = A2dpSymbols(object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String): Class<*> = when (name) {
+                "com.android.bluetooth.a2dp.A2dpNativeInterface" -> VoidNative::class.java
+                else -> super.loadClass(name)
+            }
+        })
+        assertEquals(true, syncNativeSoftwareMode(null, other, voidSymbols.nativeSetOffloadMode()))
+        assertEquals(0, other.mode)
+    }
+
+    private class CachedState {
+        var mCurCodecId = 0
+        var mOffloadMode = 1
+    }
+
+    @Test fun restoresIdsAndDiscardsOnlyDisallowedCachedOffload() {
+        val s = CodecSettings(lhdcv5Supported = false, unlockLhdcv5Beta = true, unlockAptxLl = true,
+            unlockAptxAdaptive = true, offloadAac = true)
+        for ((type, expected) in mapOf(11 to CodecPolicy.CODEC_UNKNOWN, 10 to CodecPolicy.CODEC_UNKNOWN,
+            6 to CodecPolicy.CODEC_UNKNOWN, 5 to CodecPolicy.CODEC_APTX_ADAPTIVE, 1 to CodecPolicy.CODEC_AAC)) {
+            val helper = Helper()
+            helper.correctCodecState(s, type, stateMachine = false)
+            assertEquals(expected, helper.mCurCodecId)
+            val cache = CachedState()
+            cache.correctCodecState(s.copy(masterEnabled = false), type, stateMachine = true)
+            assertEquals(0, cache.mCurCodecId)
+            assertEquals(1, cache.mOffloadMode)
+            cache.correctCodecState(s, type, stateMachine = true)
+            assertEquals(expected, cache.mCurCodecId)
+            assertEquals(if (type == 1 || type == 5) 1 else 0, cache.mOffloadMode)
+        }
+        val cache = CachedState()
+        cache.correctCodecState(s.copy(sbcXqMode = SbcXqMode.AUTO), 0, stateMachine = true)
+        assertEquals(0, cache.mOffloadMode)
+        cache.correctCodecState(s, 1, stateMachine = true)
+        assertEquals(0, cache.mOffloadMode)
     }
 
     @Test fun resolvesOptionalCodecSyncAndItsCallersAcrossTheStateMachineAndService() {
@@ -63,6 +151,7 @@ class A2dpSymbolsTest {
         assertEquals(service.getDeclaredMethod("enableOptionalCodecs", device), symbols.enableOptionalCodecs())
         assertEquals(setOf(update, service.getDeclaredMethod("connectionStateChanged", device, Integer.TYPE),
             StateMachine::class.java.getDeclaredMethod("processCodecConfigEvent", String::class.java),
+            symbols.stateMachineCodecConfigEvent(),
             StateMachine.Connected::class.java.getDeclaredMethod("enter"),
             ServiceBinder::class.java.getDeclaredMethod("enableOptionalCodecs", device)),
             symbols.optionalCodecCallers().toSet())
@@ -88,6 +177,7 @@ class A2dpSymbolsTest {
     }
 
     private abstract class SourceHelper : AudioUpdate<String> {
+        private fun notifyHalSwitchInAdvance(device: BluetoothDevice, offload: Boolean, status: BluetoothCodecStatus) = Unit
         private fun setReconfigA2dp(delay: Int) = Unit
         fun setReconfigA2dp(delay: Long) = Unit
         override fun updateBtDevToAudio(device: String) = Unit
@@ -203,6 +293,11 @@ class A2dpSymbolsTest {
         })
         assertEquals(null, missing.allowLowLatencyAudio())
         assertEquals(null, missing.nativeCodecPreference())
+        assertEquals(null, missing.notifyHalSwitchInAdvance())
+        assertTrue(missing.notifyHalSwitchInAdvanceCallers().isEmpty())
+        assertEquals(null, missing.stateMachineCodecConfigEvent())
+        assertTrue(missing.stateMachineCodecConfigEventCallers().isEmpty())
+        assertEquals(null, missing.nativeSetOffloadMode())
         assertTrue(missing.updateLowLatencyAudioSupportCallers().isEmpty())
         assertEquals(null, missing.getAdapterService())
         assertEquals(null, missing.currentPeerCodec())

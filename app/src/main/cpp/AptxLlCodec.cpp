@@ -259,13 +259,16 @@ const void *aptxLlEncoder(const void *stockAptxInterface, const AdaptiveLayout &
   std::memcpy(slots.data(), stockAptxInterface, sizeof(slots));
   if (std::find(slots.begin(), slots.begin() + 7, 0) != slots.begin() + 7 ||
       slots[0] == reinterpret_cast<uintptr_t>(aptxLlEncoderInit) || !acceptLayout(verified)) return nullptr;
-  // 先頭の関数だけを差し替え、公開済みの表と呼び出し先は以後変更しない。
+  // 公開済みの表と呼び出し先は以後変更しない。
   static const auto original = slots;
   if (slots != original) return nullptr;
   static const auto wrapper = [] {
     auto copy = original;
     stockInit = reinterpret_cast<EncoderInit>(copy[0]);
     copy[0] = reinterpret_cast<uintptr_t>(aptxLlEncoderInit);
+    // Samsung の送信キューはオーバーフロー時に末尾の関数を無条件で呼ぶ。
+    if (!copy[8]) copy[8] = reinterpret_cast<uintptr_t>(+[](const void *) {});
+    if (!copy[9]) copy[9] = reinterpret_cast<uintptr_t>(+[]() -> uint64_t { return 200; });
     return copy;
   }();
   return wrapper.data();

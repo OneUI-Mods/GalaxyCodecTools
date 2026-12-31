@@ -28,10 +28,17 @@ struct Lhdcv5EnqueueDualAudioPatch {
   bool conflict{};
 };
 
+struct Lhdcv5SetCodecUserConfigPatch {
+  Lhdcv5Instruction instruction{};
+  uint32_t originalLimit{};
+  bool conflict{};
+};
+
 using Lhdcv5Protect = int (*)(void *, size_t, int);
 Lhdcv5OverflowChecks findLhdcv5OverflowChecks(const Image &image);
 Lhdcv5SehSetupCodecPatch findLhdcv5SehSetupCodecPatch(const Image &image);
 Lhdcv5EnqueueDualAudioPatch findLhdcv5EnqueueDualAudioPatch(const Image &image);
+Lhdcv5SetCodecUserConfigPatch findLhdcv5SetCodecUserConfigPatch(const Image &image);
 
 // 成功時は nullptr、失敗時は診断用の固定文字列を返す。
 const char *applyLhdcv5OverflowPatch(const Image &, const Lhdcv5OverflowChecks &,
@@ -40,4 +47,6 @@ const char *applyLhdcv5SehSetupCodecPatch(const Image &, const Lhdcv5SehSetupCod
                                          Lhdcv5Protect protect = mprotect);
 const char *applyLhdcv5EnqueueDualAudioPatch(const Image &, const Lhdcv5EnqueueDualAudioPatch &,
                                             Lhdcv5Protect protect = mprotect);
+const char *applyLhdcv5SetCodecUserConfigPatch(const Image &, const Lhdcv5SetCodecUserConfigPatch &,
+                                              Lhdcv5Protect protect = mprotect);
 }

@@ -109,6 +109,12 @@ void exercise(void *obj, bool ll, uint16_t mtu) {
 }
 
 int main() {
+  static_assert(sizeof(A2dpEncoderInterface) == 10 * sizeof(void *));
+  static_assert(offsetof(A2dpEncoderInterface, set_current_encoder_info) == 8 * sizeof(void *));
+  static_assert(offsetof(A2dpEncoderInterface, get_overflow_unit) == 9 * sizeof(void *));
+  assert(api->set_current_encoder_info && api->get_overflow_unit);
+  api->set_current_encoder_info(nullptr);
+  assert(api->get_overflow_unit() == 360);
   assert(lhdcv5SwSourceCaps() == source && isLhdcv5CapabilityInfo(source.data()));
   assert(!isLhdcv5CodecInfo(nullptr) && !buildLhdcv5Header(nullptr, 4));
   std::array<uintptr_t, 10> methods{};
