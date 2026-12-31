@@ -1,5 +1,4 @@
 #include "Lhdcv5SoftwareCodec.h"
-#include "lhdcv5BT.h"
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -61,9 +60,10 @@ bool enqueue(BtHdr *buf, size_t count, uint32_t bytes) {
     assert(pos + 2 < buf->len);
     const unsigned channelSize = data[pos] | ((data[pos + 1] & 3) << 8);
     assert(channelSize > 8);
-    const unsigned kbps = quality == 8 ? 1000 : quality == 7 ? 900 : quality == 6 ? (rate == 44100 ? 480 : 500) :
-                          quality == 3 ? (rate == 44100 ? 240 : 256) : 400;
-    assert(channelSize == kbps * 50000 / ((rate == 44100 ? 73500 : 80000) * 2));
+    if (quality != 9) {
+      unsigned kbps = quality == 8 ? 1000 : quality == 7 ? 900 : quality == 5 ? 400 : rate == 44100 ? 480 : 500;
+      assert(channelSize == kbps * 50000 / ((rate == 44100 ? 73500 : 80000) * 2));
+    }
     pos += 2 + channelSize * 2;
   }
   assert(pos == buf->len);
@@ -108,27 +108,7 @@ void exercise(void *obj, uint16_t mtu) {
 }
 }
 
-void checkAutoBitrate() {
-  HANDLE_LHDC_BT handle{};
-  assert(lhdcv5BT_set_auto_bitrate_index(nullptr, 5) == LHDC_FRET_INVALID_HANDLE_CB);
-  assert(!lhdcv5BT_get_handle(LHDC_VERSION_1, &handle) && handle);
-  assert(!lhdcv5BT_init_encoder(handle, 96000, 24, LHDC_QUALITY_AUTO, 998, 10, 0));
-  assert(!lhdcv5BT_set_max_bitrate(handle, 8));
-  assert(!lhdcv5BT_set_min_bitrate(handle, 3));
-  assert(lhdcv5BT_set_auto_bitrate_index(handle, 9) == LHDC_FRET_INVALID_INPUT_PARAM);
-  for (auto [index, expected] : {std::pair{5u, 400u}, {6u, 500u}, {7u, 900u}, {8u, 1000u}, {3u, 256u}}) {
-    uint32_t bitrate{}, mode{};
-    assert(!lhdcv5BT_set_auto_bitrate_index(handle, index));
-    assert(!lhdcv5BT_get_bitrate(handle, &bitrate) && bitrate == expected);
-    assert(!lhdcv5_enc_ffi_get_quality_mode(handle, &mode) && mode == LHDC_QUALITY_AUTO);
-  }
-  assert(!lhdcv5BT_set_bitrate(handle, 6));
-  assert(lhdcv5BT_set_auto_bitrate_index(handle, 5) != 0);
-  assert(!lhdcv5BT_free_handle(handle));
-}
-
 int main() {
-  checkAutoBitrate();
   static_assert(sizeof(A2dpEncoderInterface) == 10 * sizeof(void *));
   static_assert(offsetof(A2dpEncoderInterface, set_current_encoder_info) == 8 * sizeof(void *));
   static_assert(offsetof(A2dpEncoderInterface, get_overflow_unit) == 9 * sizeof(void *));
@@ -198,17 +178,6 @@ int main() {
   EncoderPeerParams peer{};
   std::memcpy(&peer, samsungPeer, sizeof(peer));
   assert(!peer.reserved && peer.edr && peer.supports3Mbps && peer.mtu == 1000);
-  samples = packets = sequence = readCount = 0;
-  api->encoder_init(&peer, obj, readPcm, enqueue);
-  // 自動モードのまま深い滞留で二段階下がり、再開時に 400 kbps に戻る。
-  api->set_transmit_queue_length(10);
-  quality = 3;
-  api->send_frames(0);
-  assert(packets);
-  api->feeding_reset();
-  quality = 9;
-  api->send_frames(10000);
-  api->encoder_cleanup();
   samples = packets = sequence = readCount = 0;
   api->encoder_init(&peer, obj, readPcm, enqueue);
   stop = reenter = true;

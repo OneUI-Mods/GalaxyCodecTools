@@ -1,7 +1,5 @@
 #include "Lhdcv5SoftwareCodec.h"
-#include "Lhdcv5AutoPolicy.h"
 #include "lhdcv5BT.h"
-#include <ctime>
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -157,8 +155,6 @@ struct Encoder {
   SourceRead read{};
   SourceEnqueue enqueue{};
   uint32_t rate{}, depth{}, samples{}, mtu{}, interval{10}, quality{}, requested{}, ceiling{}, floor{};
-  Lhdcv5AutoPolicy autoPolicy{};
-  unsigned autoIndex{};
   uint32_t timestamp{}, pendingBytes{};
   uint8_t sequence{};
   uint64_t lastUs{}, credit{};
@@ -196,13 +192,6 @@ void encoderError(const char *reason) {
   diag.lastError = reason;
 }
 
-bool resetAuto(Encoder &e) {
-  e.autoPolicy.reset();
-  if (e.quality != LHDC_QUALITY_AUTO) return true;
-  e.autoIndex = std::clamp(5u, e.floor, e.ceiling);
-  return !lhdcv5BT_set_auto_bitrate_index(e.handle, e.autoIndex);
-}
-
 void startEncoder() {
   auto &e = encoder;
   if (lhdcv5BT_get_handle(LHDC_VERSION_1, &e.handle) || !e.handle) return encoderError("handle");
@@ -211,7 +200,6 @@ void startEncoder() {
   if (lhdcv5BT_set_max_bitrate(e.handle, e.ceiling)) return encoderError("max_br");
   if (lhdcv5BT_set_min_bitrate(e.handle, e.floor)) return encoderError("min_br");
   if (lhdcv5BT_set_bitrate(e.handle, e.quality)) return encoderError("set_br");
-  if (!resetAuto(e)) return encoderError("auto_br");
   if (lhdcv5BT_get_block_Size(e.handle, &e.samples) || !e.samples || e.samples > 960)
     return encoderError("block");
   std::lock_guard lock(diagMutex);
@@ -274,8 +262,8 @@ void resetFeeding() {
     e.handle = nullptr;
     e.pendingBytes = 0;
     startEncoder();
-  } else if (!resetAuto(e)) {
-    return encoderError("auto_br");
+  } else if (e.quality == LHDC_QUALITY_AUTO) {
+    lhdcv5BT_set_bitrate(e.handle, LHDC_QUALITY_CTRL_RESET_ABR);
   }
 }
 uint64_t intervalMs() {
@@ -288,14 +276,8 @@ int frameSize() {
 }
 void queueLength(size_t length) {
   std::lock_guard lock(encoderMutex);
-  auto &e = encoder;
-  if (!e.handle || e.quality != LHDC_QUALITY_AUTO) return;
-  timespec now{};
-  if (clock_gettime(CLOCK_MONOTONIC, &now)) return;
-  const auto nowUs = uint64_t(now.tv_sec) * 1000000 + now.tv_nsec / 1000;
-  const auto next = e.autoPolicy.sample(nowUs, length, e.autoIndex, e.floor, e.ceiling);
-  if (next != e.autoIndex && !lhdcv5BT_set_auto_bitrate_index(e.handle, next))
-    e.autoIndex = next;
+  if (encoder.handle && encoder.quality == LHDC_QUALITY_AUTO)
+    lhdcv5BT_adjust_bitrate(encoder.handle, std::min<size_t>(length, UINT16_MAX));
 }
 
 void sendFrames(uint64_t nowUs) {
