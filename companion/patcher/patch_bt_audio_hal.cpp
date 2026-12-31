@@ -330,21 +330,25 @@ struct Elf {
       require(!found || found == target, "成功分岐の行き先が複数あります");
       found = target;
     }
-    // Exynos 2600 のカナリアなしの経路は保存と復元の組、スタック幅、認証付き復帰まで照合する。
-    if (code(ret) == 0xd65f0bff) {
-      using Frame = std::array<uint32_t, 5>;
-      constexpr Frame frame{
-          0xd503233f, 0xd10143ff, 0xa9027bfd, 0xa90357f6, 0xa9044ff4};
-      constexpr Frame restore{
-          0xa9444ff4, 0xa94357f6, 0xa9427bfd, 0x910143ff, 0xd65f0bff};
-      require(found && ret - found == sizeof(restore) &&
-              read<Frame>(offset(body, sizeof(frame), true)) == frame &&
-              read<Frame>(offset(found + 4, sizeof(restore), true)) == restore,
+    require(found, "成功時の復帰位置がありません");
+    // カナリアなしの 0x50 バイトフレームでは、復元命令が壊れてもカナリア経路に戻さない。
+    using Frame = std::array<uint32_t, 5>;
+    constexpr Frame frame{0xd503233f, 0xd10143ff, 0xa9027bfd, 0xa90357f6, 0xa9044ff4};
+    const bool pacFrame = patch - body >= sizeof(frame) &&
+                          read<Frame>(offset(body, sizeof(frame), true)) == frame;
+    const bool retaa = code(ret) == 0xd65f0bff;
+    if (retaa || pacFrame) {
+      // Exynos 2600 は retaa、2400・2500・1580 は autiasp と ret で復帰する。
+      using Restore = std::array<uint32_t, 4>;
+      constexpr Restore restore{0xa9444ff4, 0xa94357f6, 0xa9427bfd, 0x910143ff};
+      require(pacFrame && ret - found == sizeof(restore) + (retaa ? 4 : 8) &&
+              read<Restore>(offset(found + 4, sizeof(restore), true)) == restore &&
+              (retaa || (code(ret - 4) == 0xd50323bf && code(ret) == 0xd65f03c0)),
               "認証付きの成功時復帰経路が一致しません");
       return found;
     }
     // 成功値を設定した直後にスタックカナリアを読み、レジスタを復元して戻る。
-    require(found && ret - found <= 16 * 4 && (code(found + 4) & 0xfffffc00) == 0xf9401400,
+    require(ret - found <= 16 * 4 && (code(found + 4) & 0xfffffc00) == 0xf9401400,
             "成功時の復帰位置がありません");
     for (auto pc = found + 4; pc < ret; pc += 4) {
       const auto op = code(pc);
@@ -644,14 +648,19 @@ struct Elf {
     if (!source || (capability && source != capability)) return false;
 
     const auto add = 0x91030000u | (parent << 5);
-    if (code(pc - 16) == add) return true;
+    const bool hasBti = pc - body >= 52 && code(pc - 52) == 0xd503249f;
+    if (!hasBti && code(pc - 16) == add) return true;
     // SEH は破棄処理の前にコピー先を保存する。処理を飛ばす経路と呼び出す経路の両方を照合する。
     if (pc - body < 48) return false;
     const auto saved = code(pc - 44) & 31;
+    // S24 の bti j で始まる経路だけ、破棄処理の引数に sp + 8 を使う。
+    if (hasBti && (parent != 28 || saved != 26 || code(pc - 32) != 0xf8687a88 ||
+                   code(pc - 4) != 0xb9015b95)) return false;
     return saved >= 19 && saved <= 28 && saved != parent &&
            code(pc - 48) == (0xb9415808u | (parent << 5)) && code(pc - 44) == (add | saved) &&
            code(pc - 40) == 0x3100051f && code(pc - 36) == 0x540000a0 &&
-           (code(pc - 32) & 0xfffffc1f) == 0xf8687808 && code(pc - 28) == 0x910003e0 &&
+           (code(pc - 32) & 0xfffffc1f) == 0xf8687808 &&
+           code(pc - 28) == (hasBti ? 0x910023e0u : 0x910003e0u) &&
            code(pc - 24) == (0xaa0003e1u | (saved << 16)) && code(pc - 20) == 0xd63f0100 &&
            code(pc - 16) == (0xaa0003e0u | (saved << 16));
   }
@@ -691,7 +700,30 @@ struct Elf {
     return false;
   }
 
+  // 置換範囲の後ろにビットプール上下限の参照が残る場合、再検証でもコピー元を照合する。
+  // 最小値は能力テーブルの 6 個のベクタの直後。Snapdragon は比較前にもう 1 語ロードする。
+  bool checkSbcBitpoolSource(SbcPatch &patch) const {
+    constexpr Address bitpoolOffset = 6 * 3 * sizeof(Address);
+    for (unsigned length : {32, 36}) {
+      if (patch.ok - patch.site < sizeof(SbcValidator) + length) break;
+      const auto pc = patch.ok - length;
+      const auto base = (code(pc + 8) >> 5) & 31;
+      if (base == 31 || (code(pc + 8) & 0xfffffc00) != 0xb9400000 ||
+          (code(pc + 20) & 0xffffffe0) != (0xb9400400u | (base << 5)) ||
+          code(pc + 16) != conditional(pc + 16, patch.ok + 8, 12) ||
+          code(patch.ok - 4) != conditional(patch.ok - 4, patch.ok + 8, 11)) continue;
+      if ((code(pc) & 0x9f00001f) != (0x90000000u | base)) return false;
+      const auto limit = addressAt(pc, patch.ok);
+      if (limit <= bitpoolOffset || (patch.capability && patch.capability != limit - bitpoolOffset))
+        return false;
+      patch.capability = limit - bitpoolOffset;
+      break;
+    }
+    return true;
+  }
+
   bool findSbcCall(const Validators &entries, SbcPatch &patch, Address helper) const {
+    if (!checkSbcBitpoolSource(patch)) return false;
     const auto body = functionBody(entries.caps);
     const auto &s = segments[load(body, 4, true)];
     const auto ret = firstReturn(body, s.va + s.filesz, 400, true);
