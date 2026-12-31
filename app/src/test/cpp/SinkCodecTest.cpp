@@ -2491,73 +2491,107 @@ void checkQtiCommands() {
   assertReset(generation);
   ignoreLate(lateNativeStop);
 
-  native();
-  halt();
-  assert(nativeStartPending && qtiStopQueued);
-  generation = qtiPendingGen;
-  a2dpHalStarted = true;
-  Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure(
-      nullptr, nullptr, false, false, false, false, false, 4501, false);
-  assert(!a2dpHalStarted);
-  assertReset(generation);
-  ignoreLate(completion);
-  masterEnabled = true;
-  auto disableAdaptive = [] {
+  auto disableMaster = +[] {
+    Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure(
+        nullptr, nullptr, false, false, false, false, false, 4501, false);
+  };
+  auto disableAdaptive = +[] {
     Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxAdaptive(nullptr, nullptr, false);
   };
-  // Adaptive の無効化と同じ設定の再送を挟んでも、標準の開始・停止応答は一度ずつ届く。
-  a2dpHalStarted = true;
-  const auto halGeneration = a2dpHalGeneration.load();
-  const auto delivered = replies;
-  native();
-  halt();
-  generation = qtiPendingGen;
-  assert(nativeStartPending && nativeStartPatchedLatency && qtiStopQueued);
-  disableAdaptive();
-  const auto epoch = adaptiveDiagSnapshot().llEpoch;
-  disableAdaptive();
-  assert(adaptiveDiagSnapshot().llEpoch == epoch);
-  assert(a2dpHalStarted && a2dpHalGeneration == halGeneration && qtiPendingGen == generation);
-  assert(nativeStartPending && startCb == reply && qtiStopQueued && stopCb == reply);
-  finish(0);
-  assert(replies == delivered + 1 && replySubop == 1 && !replyStatus && !nativeStartPending);
-  assert(opcode == standardOpcode && subop == 2 && qtiStopPending && !qtiStopQueued);
-  unlockAptxAdaptive = true;
-  disableAdaptive();
-  finish(0);
-  assert(replies == delivered + 2 && replySubop == 2 && !replyStatus && !qtiStopPending);
+  for (auto disable : {disableAdaptive, disableMaster}) {
+    // HAL のリセットはマスター無効化時だけ行い、標準 START と予約済み STOP はどちらでも維持する。
+    masterEnabled = unlockAptxAdaptive = true;
+    a2dpHalStarted = true;
+    const auto halGeneration = a2dpHalGeneration.load();
+    const auto nativeReplies = replies;
+    native();
+    halt();
+    generation = qtiPendingGen;
+    assert(nativeStartPending && nativeStartPatchedLatency && qtiStopQueued);
+    disable();
+    if (disable == disableAdaptive) {
+      const auto epoch = adaptiveDiagSnapshot().llEpoch;
+      disableAdaptive();
+      assert(adaptiveDiagSnapshot().llEpoch == epoch);
+      assert(a2dpHalStarted && a2dpHalGeneration == halGeneration);
+    } else {
+      assert(!enabled() && !a2dpHalStarted && a2dpHalGeneration == halGeneration + 1);
+    }
+    assert(qtiPendingGen == generation && nativeStartPending && startCb == reply && qtiStopQueued && stopCb == reply);
+    finish(0);
+    assert(replies == nativeReplies + 1 && replySubop == 1 && !replyStatus && !nativeStartPending);
+    assert(opcode == standardOpcode && subop == 2 && qtiStopPending && !qtiStopQueued);
+    masterEnabled = unlockAptxAdaptive = true;
+    disable();
+    finish(0);
+    assert(replies == nativeReplies + 2 && replySubop == 2 && !replyStatus && !qtiStopPending);
 
-  // QTI の開始応答も破棄せず、無効化後のモード変更だけを抑止する。
-  unlockAptxAdaptive = true;
+    // QTI の開始待ちと停止待ちでそれぞれ無効化しても、応答は一度ずつ返す。
+    masterEnabled = unlockAptxAdaptive = true;
+    enable(false);
+    assert(captureAptxAdaptivePeerTlv(tlv.data(), tlv.size(), 3));
+    const auto qtiReplies = replies;
+    begin();
+    assert(qtiStartPending && qtiOwned);
+    generation = qtiPendingGen;
+    before = calls;
+    disable();
+    if (disable == disableAdaptive) assert(a2dpHalStarted && a2dpHalGeneration == halGeneration);
+    assert(qtiPendingGen == generation && qtiStartPending && startCb == reply);
+    finish(0);
+    assert(replies == qtiReplies + 1 && replyOpcode == standardOpcode && replySubop == 1 && !replyStatus);
+    assert(calls == before && qtiOwned && !qtiStartPending && !startCb);
+    masterEnabled = unlockAptxAdaptive = true;
+    halt();
+    assert(opcode == qtiOpcode && subop == 0x05);
+    disable();
+    assert(qtiPendingGen == generation && qtiOwned && qtiStopPending && stopCb == reply);
+    finish(0);
+    assert(replies == qtiReplies + 2 && replyOpcode == standardOpcode && replySubop == 2 && !replyStatus);
+    assert(!qtiOwned && !qtiStopPending && !stopCb);
+
+    // 再生中の無効化ではモード応答だけを失効させ、後続の停止を QTI に送る。
+    masterEnabled = unlockAptxAdaptive = true;
+    enable(true);
+    assert(captureAptxAdaptivePeerTlv(tlv.data(), tlv.size(), 3));
+    begin();
+    finish(0);
+    assert(qtiOwned && qtiModeLlEpoch && qtiModeSinceMs && completion);
+    generation = qtiPendingGen;
+    const auto modeGeneration = qtiModeGen;
+    const auto repliesBeforeStop = replies;
+    disable();
+    assert(qtiOwned && qtiPendingGen == generation && !qtiStartPending && !qtiStopPending);
+    assert(!qtiModeLlEpoch && !qtiModeSinceMs && qtiModeGen == modeGeneration + 1);
+    ignoreLate(completion);
+    halt();
+    assert(opcode == qtiOpcode && subop == 0x05 && qtiOwned && qtiStopPending);
+    finish(0);
+    assert(replies == repliesBeforeStop + 1 && replyOpcode == standardOpcode && replySubop == 2 && !replyStatus);
+    assert(!qtiOwned && !qtiStopPending && !stopCb);
+  }
+
+  // 再開中の切断では元の所有権と予約済みの停止も破棄し、遅れた開始応答を無視する。
+  masterEnabled = unlockAptxAdaptive = true;
   enable(false);
   assert(captureAptxAdaptivePeerTlv(tlv.data(), tlv.size(), 3));
   begin();
-  assert(qtiStartPending && qtiOwned);
-  generation = qtiPendingGen;
-  before = calls;
-  disableAdaptive();
-  assert(a2dpHalStarted && a2dpHalGeneration == halGeneration);
-  assert(qtiPendingGen == generation && qtiStartPending && startCb == reply);
   finish(0);
-  assert(calls == before && replies == delivered + 3 && replySubop == 1 && !replyStatus);
-  halt();
-  assert(opcode == qtiOpcode && subop == 5);
-  finish(0);
-  assert(!qtiOwned && !qtiStopPending);
-
-  // 開始完了後はモード応答だけを失効させ、古い応答で低遅延の状態を戻さない。
-  unlockAptxAdaptive = true;
-  enable(true);
-  assert(captureAptxAdaptivePeerTlv(tlv.data(), tlv.size(), 3));
+  assert(qtiOwned && !qtiStartPending);
   begin();
-  finish(0);
-  assert(qtiOwned && qtiModeLlEpoch && qtiModeSinceMs && completion);
-  const auto modeGeneration = qtiModeGen;
-  disableAdaptive();
-  assert(!qtiOwned && !qtiModeLlEpoch && !qtiModeSinceMs && qtiModeGen == modeGeneration + 1);
+  halt();
+  assert(qtiOwned && qtiPriorOwned && qtiStartPending && qtiStopQueued && startCb && stopCb);
+  generation = qtiPendingGen;
+  JNINativeInterface_ functions{};
+  functions.GetStringUTFChars = [](JNIEnv *, jstring, jboolean *) { return "disconnected"; };
+  functions.ReleaseStringUTFChars = [](JNIEnv *, jstring, const char *) {};
+  JNIEnv env{&functions};
+  _jstring reason{};
+  Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_resetAptxAdaptiveNegotiation(
+      &env, nullptr, &reason);
+  assertReset(generation);
+  assert(std::strstr(nativeEvents.read().data(), "QTI_RESET reason=disconnected"));
   ignoreLate(completion);
-  enable(false);
-  unlockAptxAdaptive = true;
   native();
   assert(completion == reply);
 }

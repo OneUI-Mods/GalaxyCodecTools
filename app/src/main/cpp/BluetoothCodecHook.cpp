@@ -1035,11 +1035,10 @@ void clearQtiModeLocked() {
   ++qtiModeGen;
 }
 
-void resetAdaptiveQtiState() {
+void clearQtiModeState() {
   std::lock_guard lock(qtiMutex);
-  // 標準オフロードと共有する START / STOP の応答先と、保留中の停止先を維持する。
+  // 設定を無効にしてもセッションは続くため、所有権と START / STOP の応答先は維持する。
   clearQtiModeLocked();
-  if (!qtiStartPending && !nativeStartPending && !qtiStopPending) qtiOwned = false;
 }
 
 uint64_t armQtiModeLocked(uint64_t epoch) {
@@ -2241,7 +2240,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure(
   if (!master) {
     masterEnabled = false;
     resetA2dpHalSession();
-    resetQtiVscState("disabled");
+    clearQtiModeState();
     lastTxCodec = unknownCodec;
     genericTransientRetry.reset();
     resetSbcXq(SbcXqMode::Off);
@@ -2316,7 +2315,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxAd
   const bool wasEnabled = unlockAptxAdaptive.exchange(enable);
   refreshAdaptiveQhs();
   if (wasEnabled && !enable) {
-    resetAdaptiveQtiState();
+    clearQtiModeState();
     resetAptxAdaptiveNegotiation("disabled");
   }
   if (enable && !adaptiveExamined) requestInstall();
