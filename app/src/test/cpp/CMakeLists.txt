@@ -29,6 +29,14 @@ target_include_directories(AacSinkDecoderTest PRIVATE fakes)
 if(GCT_S26_JNI)
     add_test(NAME Lhdcv5SnapdragonTest COMMAND Lhdcv5RuntimePatchTest "${GCT_S26_JNI}")
 endif()
+# 各世代の libbluetooth_jni.so はセミコロン区切りで複数指定できる。
+foreach(version IN ITEMS 70 80 85 90)
+    set(index 0)
+    foreach(image IN LISTS GCT_ONEUI_${version}_JNI)
+        math(EXPR index "${index} + 1")
+        add_test(NAME PlaybackOneUi${version}_${index} COMMAND Lhdcv5RuntimePatchTest "${image}" ${version})
+    endforeach()
+endforeach()
 
 # 実際のエンコーダーを使い、生成物をテストのビルドディレクトリに閉じ込める。
 find_program(CARGO cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)

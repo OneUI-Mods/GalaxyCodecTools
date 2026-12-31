@@ -88,6 +88,16 @@ internal class SettingsCodecDialogHooks(
     fun install(
         onReady: () -> Unit, onFinished: (matched: Boolean) -> Unit = {}, onCleanup: () -> Unit = {},
     ) {
+        if (SettingsSymbols.hasLegacyRadioDialog(loader)) {
+            // 固定の選択番号に一覧用の値を渡すと別のコーデックが保存されるため拡張しない。
+            try {
+                context.diagnostic("settings_controller", "legacy_radio_dialog")
+                onFinished(false)
+            } finally {
+                onCleanup()
+            }
+            return
+        }
         cache.resolve(
             restore = { SettingsSymbols(loader, it.toMutableMap()) },
             standard = { SettingsSymbols.standard(loader) },

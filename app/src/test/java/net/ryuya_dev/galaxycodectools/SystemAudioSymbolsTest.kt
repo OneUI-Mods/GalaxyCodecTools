@@ -182,6 +182,26 @@ class SystemAudioSymbolsTest {
         fun checkMessagesMuteMusic(msg: Int?) = Unit
     }
 
+    private class LegacyBroker {
+        private val mBtHelper = Helper()
+    }
+    private class LegacyInventory {
+        private val mConnectedDevices = LinkedHashMap<String, Any>()
+        private val mDevicesLock = Any()
+        private val mDeviceBroker = LegacyBroker()
+        private fun makeA2dpDeviceAvailable(info: BtDeviceInfo, codec: Int) = Unit
+    }
+    private class BrokerWithoutOffloadFlag {
+        private val mBtHelper = HelperWithA2dp()
+        private fun hasScheduledA2dpConnection(device: BluetoothDevice, profile: Int) = true
+    }
+    private class InventoryWithoutOffloadFlag {
+        private val mConnectedDevices = LinkedHashMap<String, Any>()
+        private val mDevicesLock = Any()
+        private val mDeviceBroker = BrokerWithoutOffloadFlag()
+        private fun makeA2dpDeviceAvailable(info: BtDeviceInfo, source: String, codec: Int) = Unit
+    }
+
     private abstract class InvalidBroker {
         private val MSG_L_BLUETOOTH_DEVICE_CONFIG_CHANGE = 53
         abstract fun messageMutesMusic(msg: Int): Boolean
@@ -356,6 +376,15 @@ class SystemAudioSymbolsTest {
         val recovery = requireNotNull(candidate.a2dpRecovery())
         assertEquals(listOf(info), recovery.availableMethods.map { it.parameterTypes.first() })
         assertEquals(listOf(info), candidate.configChanges().map { it.first.parameterTypes.first() })
+    }
+
+    @Test fun recoveryAllowsMissingScheduleCheckOrOffloadFlagButStillChecksBrokerType() {
+        val legacy = symbolsFor(LegacyBroker::class.java, inventory = LegacyInventory::class.java)
+        val noFlag = symbolsFor(BrokerWithoutOffloadFlag::class.java, HelperWithA2dp::class.java,
+            inventory = InventoryWithoutOffloadFlag::class.java)
+        assertEquals(2, legacy.a2dpRecovery()?.availableMethods?.single()?.parameterCount)
+        assertEquals(3, noFlag.a2dpRecovery()?.availableMethods?.single()?.parameterCount)
+        assertNull(symbolsFor(Broker::class.java, inventory = LegacyInventory::class.java).a2dpRecovery())
     }
 
     @Test fun missingRecoveryMembersLeaveConfigChangeBindingsAvailable() {

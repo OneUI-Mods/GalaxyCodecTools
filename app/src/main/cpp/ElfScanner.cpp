@@ -644,6 +644,17 @@ int inspect(dl_phdr_info *dso, size_t, void *context) {
 
 bool Image::canRead(Address p, size_t size) const { return inside(readable, p, size); }
 bool Image::isCode(Address p) const { return !(p & 3) && inside(executable, p, 4); }
+bool preservesRegister(uint32_t op, unsigned reg) {
+  if (op == 0xd503201f) return true;
+  // 即値演算、レジスタ演算、通常のロード・ストアに限定する。未知の命令では打ち切る。
+  if ((op & 0x1c000000) == 0x10000000 || (op & 0x0e000000) == 0x0a000000 ||
+      (op & 0xfff00000) == 0xd5300000) return (op & 31) != reg;
+  // アトミック命令ではストアと同じビット配置でも汎用レジスタに値を返すことがある。
+  if ((op & 0x3a000000) == 0x28000000 || (op & 0x3b000000) == 0x39000000 ||
+      (op & 0x3b200000) == 0x38000000 || (op & 0x3b200c00) == 0x38200800)
+    return !invalidatesPage(op, reg);
+  return false;
+}
 bool isBluetooth(std::string_view name) {
   return name == "libbluetooth_jni.so" || name.ends_with("/libbluetooth_jni.so");
 }
@@ -1038,7 +1049,23 @@ Address findLeAudioContextOverride(const Image &image) {
     if (!segment.start) break;
     for (Address pc = segment.start; segment.contains(pc, 16); pc += 4) {
       if (!loadsOverride(segment, pc)) continue;
-      const auto start = prologueStart(segment, pc, scanWindow);
+      auto start = prologueStart(segment, pc, scanWindow);
+      // フレーム確保を遅らせた版では、通話フラグの操作が退避命令より前にある。
+      // 別の関数を取り込まないよう、最初に確認できた境界で探索を止める。
+      if (start && !hasCallContextFields(start, pc) && !isBti(word(start))) {
+        for (auto p = start; p > segment.start && pc - p < scanWindow;) {
+          const auto op = word(p -= 4);
+          if (isBti(op)) {
+            start = p;
+            break;
+          }
+          if (isReturn(op) || (op & 0xffe0001f) == 0xd4200000) {
+            start = p + 4;
+            break;
+          }
+          if (isPrologue(segment, p) || branch(p)) break;
+        }
+      }
       if (start && hasCallContextFields(start, pc)) candidate.record(start);
       if (candidate.conflict) return 0;
     }
@@ -1112,10 +1139,13 @@ struct SbcScan {
           const auto off = (insn >> 10) & 0xfff;
           if ((insn & 0xffc00000) == 0x91000000 && count < offsets.size())
             offsets[count++] = off;
+          // 整列済みの配列は先頭の 16 バイトを直接読み込む場合がある。
+          if ((insn & 0xffc00000) == 0x3dc00000 && count < offsets.size())
+            offsets[count++] = off * 16;
           if ((insn & 0xffc00000) == 0x39400000 && off <= 0x400 && loadCount < loads.size())
             loads[loadCount++] = off;
         }
-        if (invalidatesRegister(insn, reg)) break;
+        if ((insn & 0xffc00000) != 0x3dc00000 && invalidatesRegister(insn, reg)) break;
       }
       const auto has = [&](uint32_t off) {
         return std::find(offsets.begin(), offsets.begin() + count, off) != offsets.begin() + count;
@@ -1195,9 +1225,22 @@ Targets resolve(const Image &image) {
     bool hasMatchName = false, hasMatchLog = false;
     bool hasDisableName = false, hasDisableLog = false;
     bool hasOffloadName = false, hasHalConversion = false;
+    // ログの出現順に依存しないよう、関数の末尾で単独の判定だけを確定する。
+    const auto finishOffload = [&] {
+      if (!start || !hasOffloadName) return;
+      if (hasHalConversion) {
+        result.offloadCheckInHalConfig = true;
+        return;
+      }
+      auto &entries = result.isCodecOffloadingEnabled;
+      auto &count = result.isCodecOffloadingEnabledCount;
+      if (count == entries.size()) result.isCodecOffloadingEnabledConflict = true;
+      else entries[count++] = start;
+    };
     unsigned mask = 0;
     for (Address pc = segment.start; segment.contains(pc, 8); pc += 4) {
       if (isPrologue(segment, pc)) {
+        finishOffload();
         start = pc;
         hasMatchName = hasMatchLog = false;
         hasDisableName = hasDisableLog = false;
@@ -1215,18 +1258,10 @@ Targets resolve(const Image &image) {
       // 同じ入口での複数参照は一つとし、所属が不明な参照があれば部分的に採用しない。
       if (label == "IsCodecOffloadingEnabled") {
         hasOffloadName = true;
-        auto &entries = result.isCodecOffloadingEnabled;
-        auto &count = result.isCodecOffloadingEnabledCount;
-        if (!start || pc - start >= 0x4000) {
-          result.isCodecOffloadingEnabledConflict = true;
-        } else if (std::find(entries.begin(), entries.end(), start) == entries.end()) {
-          if (count == entries.size()) result.isCodecOffloadingEnabledConflict = true;
-          else entries[count++] = start;
-        }
+        if (!start || pc - start >= 0x4000) result.isCodecOffloadingEnabledConflict = true;
       }
       // 変換処理に判定がインライン化された版では、第 2 引数が HAL の出力先になる。
       if (label == aacChannelError) hasHalConversion = true;
-      if (start && hasOffloadName && hasHalConversion) result.offloadCheckInHalConfig = true;
       if (label == aptxVoiceKey) voice.observe(image, segment, direct ? pc : addPc);
       if (label == leCodecExtKey) extension.observe(image, segment, direct ? pc : addPc);
       if (start) {
@@ -1286,6 +1321,7 @@ Targets resolve(const Image &image) {
         break;
       }
     }
+    finishOffload();
   }
   if (!supported.value) {
     supported = anchor;
@@ -1397,12 +1433,15 @@ enum AdaptiveBit : size_t {
   SourceIndex, SourceValid, PeerValid, UsesRtp, Equals, BuildHeader, Encoder, Adjust,
   BigData, Name, SampleRate, Depth, Channels, HalConfig, Offload,
   VendorInit, CodecEquals, Factory, AvdtPrs, AvdtBld, Count,
-  AvdtRej = Count, AvdtRsp, OffloadRsp, A2dpStarted, StartRequest, UpdateConfig, StartSession, MatchCount,
+  AvdtRej = Count, AvdtRsp, OffloadRsp, A2dpStarted, StartRej, AvdtStartReq,
+  StartRequest, UpdateConfig, StartSession, SehStartRequest, SehUpdate, SehSession,
+  CommonUpdate, CommonSession, CommonSehUpdate, CommonSehSession, MatchCount,
   // 以下は関数内の照合専用で、診断用のマスクには含めない。
-  AidlTag, HalAccess, ReturnsName, PacketTimestamp,
+  AidlTag = MatchCount, HalAccess, ReturnsName, PacketTimestamp,
   OffloadFailure, StartBusy, TransportUpdate, UnsupportedCodec,
   OffloadCallback, OffloadStop, A2dpTransportTag, StartRequestName,
   A2dpClientFile, ClientTag, UpdateConfigName, SessionInactive, StartSessionName, SessionStarted,
+  SehTransportTag, SehTransportFile, SehClientTag, SehClientFile, CommonClientFile, CommonSehClientFile,
   NameCaller, SampleRateCaller, DepthCaller, ChannelsCaller
 };
 static_assert(ChannelsCaller < 64);
@@ -1422,14 +1461,22 @@ constexpr std::array<Address AptxAdaptiveTargets::*, Count> fields{
     &AptxAdaptiveTargets::a2dpCodecEquals, nullptr, // 生成経路は adaptiveFactory で判定する。
     &AptxAdaptiveTargets::avdtMsgPrsCfg, &AptxAdaptiveTargets::avdtMsgBldCfg};
 static_assert(!fields[Factory] && fields[AvdtPrs] && fields[AvdtBld]);
-constexpr std::array<std::pair<std::string_view, AdaptiveBit>, 44> markers{{
+constexpr std::pair<std::string_view, AdaptiveBit> markers[]{
     {"VS_HCI_START_A2DP_MEDIA successful", OffloadRsp}, {"Offload failed for subopcode= {}", OffloadFailure},
     {"offload_vendor_callback", OffloadCallback}, {"VS_HCI_STOP_A2DP_MEDIA successful", OffloadStop},
     {"## ON A2DP STARTED ## peer {} p_av_start:{}", A2dpStarted},
+    {"bta_av_start_rejected", StartRej}, {"AVDT_StartReq", AvdtStartReq},
     {"unable to start stream: already pending", StartRequest},
     {"unable to start stream: busy with pending command {}", StartBusy},
+    {"A2DP_CTRL_CMD_START in progress", StartRequest}, {"busy in pending_cmd={}", StartBusy},
     {"BTAudioA2dpAIDL", A2dpTransportTag}, {"StartRequest", StartRequestName},
+    {"BTAudioA2dpSehAIDL", SehTransportTag}, {"BTAudioClientSehAIDL", SehClientTag},
+    {"packages/modules/Bluetooth/system/audio_hal_interface/seh_aidl/a2dp/a2dp_encoding_aidl.cc", SehTransportFile},
+    {"packages/modules/Bluetooth/system/audio_hal_interface/seh_aidl/a2dp_encoding_aidl.cc", SehTransportFile},
     {"packages/modules/Bluetooth/system/audio_hal_interface/aidl/a2dp/client_interface_aidl.cc", A2dpClientFile},
+    {"packages/modules/Bluetooth/system/audio_hal_interface/seh_aidl/a2dp/client_interface_aidl.cc", SehClientFile},
+    {"packages/modules/Bluetooth/system/audio_hal_interface/aidl/client_interface_aidl.cc", CommonClientFile},
+    {"packages/modules/Bluetooth/system/audio_hal_interface/seh_aidl/client_interface_aidl.cc", CommonSehClientFile},
     {"BTAudioClientAIDL", ClientTag}, {"UpdateAudioConfig", UpdateConfigName},
     {"BluetoothAudioHal session has not started", SessionInactive},
     {"StartSession", StartSessionName}, {"session started already", SessionStarted},
@@ -1448,7 +1495,7 @@ constexpr std::array<std::pair<std::string_view, AdaptiveBit>, 44> markers{{
     {"A2DP_CodecName", NameCaller}, {"A2DP_GetTrackSampleRate", SampleRateCaller},
     {"A2DP_GetTrackBitsPerSample", DepthCaller}, {"A2DP_GetTrackChannelCount", ChannelsCaller},
     {aacChannelError, HalConfig}, {"bluetooth-a2dp-aidl", AidlTag}, {"BTAudioCodecStatusAIDL", AidlTag},
-    {"bta_av_offload_codec_builder", Offload}, {"A2DP_GetPacketTimestamp", PacketTimestamp}}};
+    {"bta_av_offload_codec_builder", Offload}, {"A2DP_GetPacketTimestamp", PacketTimestamp}};
 
 Address directTarget(Address pc) {
   const auto op = word(pc);
@@ -1778,21 +1825,34 @@ struct AdaptiveScan {
       tracks(fn);
     }
     if (!mask) return;
-    for (auto index : {AvdtPrs, AvdtRej, AvdtRsp, A2dpStarted})
+    for (auto index : {AvdtPrs, AvdtRej, AvdtRsp, A2dpStarted, StartRej, AvdtStartReq})
       if (mask & (1ULL << index)) matches[index].record(fn.start);
     // 旧版には開始成功のログがないため、同じコールバックの停止成功と失敗を組にする。
     const auto has = [mask](AdaptiveBit bit) { return (mask & (1ULL << bit)) != 0; };
     if (has(OffloadFailure) && (has(OffloadRsp) || (has(OffloadCallback) && has(OffloadStop))))
       matches[OffloadRsp].record(fn.start);
-    // One UI 8 の SEH と HIDL にも同じログがある。通常の A2DP AIDL のタグだけを完全一致で扱う。
-    if (has(StartRequest) && has(StartBusy) && (has(AidlTag) || (has(A2dpTransportTag) && has(StartRequestName))))
-      matches[StartRequest].record(fn.start);
-    // 空白区切りの default_audio_config は受信側にもあるため、送信側のパスと関数名を併用する。
-    const bool a2dpClient = has(A2dpClientFile) && has(ClientTag);
-    if ((has(UpdateConfig) && has(TransportUpdate)) || (a2dpClient && has(UpdateConfigName) && has(SessionInactive)))
-      matches[UpdateConfig].record(fn.start);
-    if ((has(StartSession) && has(UnsupportedCodec)) || (a2dpClient && has(StartSessionName) && has(SessionStarted)))
-      matches[StartSession].record(fn.start);
+    // One UI 7 は SEH にも通常のタグを使う。HIDL や受信側と同文のログだけでは採用しない。
+    if (has(StartRequest) && has(StartBusy)) {
+      if (has(SehTransportFile) && has(StartRequestName) && (has(SehTransportTag) || has(A2dpTransportTag)))
+        matches[SehStartRequest].record(fn.start);
+      else if (!has(SehTransportFile) && !has(SehTransportTag) &&
+               (has(AidlTag) || (has(A2dpTransportTag) && has(StartRequestName))))
+        matches[StartRequest].record(fn.start);
+    }
+    // 専用版と共通版が同居する。更新と開始を別ファイルから組み合わせない。
+    const auto client = [&](AdaptiveBit update, AdaptiveBit session, bool common) {
+      if (has(UpdateConfigName) && (common || has(SessionInactive))) matches[update].record(fn.start);
+      if (has(StartSessionName) && has(SessionStarted)) matches[session].record(fn.start);
+    };
+    if (has(SehClientFile) && has(SehClientTag)) client(SehUpdate, SehSession, false);
+    if (has(CommonSehClientFile) && (has(SehClientTag) || has(ClientTag)))
+      client(CommonSehUpdate, CommonSehSession, true);
+    if (has(A2dpClientFile) && has(ClientTag)) client(UpdateConfig, StartSession, false);
+    if (has(CommonClientFile) && has(ClientTag)) client(CommonUpdate, CommonSession, true);
+    if (!has(SehClientFile) && !has(CommonSehClientFile) && !has(CommonClientFile) && !has(SehClientTag)) {
+      if (has(UpdateConfig) && has(TransportUpdate)) matches[UpdateConfig].record(fn.start);
+      if (has(StartSession) && has(UnsupportedCodec)) matches[StartSession].record(fn.start);
+    }
     constexpr auto halMask = (1ULL << HalConfig) | (1ULL << AidlTag) | (1ULL << HalAccess);
     if ((mask & halMask) == halMask) matches[HalConfig].record(fn.start);
     if ((mask & (1ULL << Offload)) && startCount < starts.size()) starts[startCount++] = fn.start;
@@ -1980,19 +2040,32 @@ void resolveHalOffsets(const Image &image, AptxAdaptiveTargets &out) {
   if (!update.start || !start.start) return;
   // 分岐を挟むため、引数レジスタと呼び出し先が保存するレジスタを区別する。
   const auto clobbers = [](uint32_t op, unsigned reg) {
+    if ((op & 0xfff00000) == 0xd5300000) return (op & 31) == reg;
     if ((op & 0x1c000000) != 0x14000000) return invalidatesPage(op, reg);
     const bool call = (op & 0xfc000000) == 0x94000000 || (op & 0xfffffc1f) == 0xd63f0000;
     return call && reg < 19;
   };
-  Candidate transport{}, tag{};
+  Candidate transport{}, audioBase{}, tag{};
   bool selfArg = true, configArg = true;
   unsigned savedConfig = 32;
   for (auto pc = update.start; pc < update.end; pc += 4) {
     const auto op = word(pc), rd = op & 31, rn = (op >> 5) & 31;
-    // x0 からポインタを取得し、直後にその先頭のセッション種別を読む。
-    if (selfArg && (op & 0xffc003e0) == 0xf9400000 && rd != 31 && update.contains(pc, 8) &&
-        (word(pc + 4) & 0xffffffe0) == (0x39400000 | (rd << 5)))
-      transport.record(((op >> 10) & 4095) * 8);
+    // セッション種別の前に仮想関数表がある版も、分岐や上書きを越えずに照合する。
+    if (selfArg && (op & 0xffc003e0) == 0xf9400000 && rd != 31) {
+      for (auto p = pc + 4; p - pc <= 6 * 4 && p < update.end; p += 4) {
+        const auto load = word(p);
+        if ((load & 0xffc003e0) == (0x39400000 | (rd << 5)) && (load & 31) != 31) {
+          const auto session = (load >> 10) & 4095;
+          if (session == 0 || session == 8) {
+            const auto offset = ((op >> 10) & 4095) * 8;
+            if (!offset) return;
+            transport.record(offset);
+            audioBase.record(session + 8);
+          }
+        }
+        if (!preservesRegister(load, rd) || isPrologue(update, p)) break;
+      }
+    }
     if ((op & 0xffc00000) == 0xb9400000 && ((configArg && rn == 1) || rn == savedConfig)) {
       const auto offset = ((op >> 10) & 4095) * 4;
       if (offset >= 0x60 && offset <= 0x90) tag.record(offset);
@@ -2002,8 +2075,9 @@ void resolveHalOffsets(const Image &image, AptxAdaptiveTargets &out) {
     if (clobbers(op, 0)) selfArg = false;
     if (clobbers(op, 1)) configArg = false;
   }
-  const auto offset = transport.unique(), audioTag = tag.unique();
-  if (!offset || audioTag < 0x68) return;
+  const auto offset = transport.unique(), audioTag = tag.unique(), base = audioBase.unique();
+  if (!offset || !base || audioTag < 0x68) return;
+  const auto transportTag = audioTag + base;
 
   // 開始側は x19 に退避した this を使う。大きなオフセットのレジスタ経由にも対応する。
   selfArg = true;
@@ -2014,19 +2088,29 @@ void resolveHalOffsets(const Image &image, AptxAdaptiveTargets &out) {
     if (selfArg && op == 0xaa0003f3) savedSelf = true;
     else if (clobbers(op, 19)) savedSelf = false;
     if (clobbers(op, 0)) selfArg = false;
+    // One UI 7 はエラー時のエピローグを先に置く。直後の正常経路を指す CBZ だけを追う。
+    if (savedSelf && (op & 0xff000000) == 0x34000000) {
+      const auto next = pc + signedValue((op >> 5) & 0x7ffff, 19) * 4;
+      if (next > pc && start.contains(next, 4) && isReturn(word(next - 4))) {
+        pc = next - 4;
+        offsetReg = 32;
+        continue;
+      }
+    }
     if ((op & 0xffffffe0) == (0x52800000 | (offset << 5)) && rd != 31) offsetReg = rd;
     else if (offsetReg < 31 && clobbers(op, offsetReg)) offsetReg = 32;
     if (!savedSelf || rd == 31) continue;
     const bool direct = (op & 0xffffffe0) == (0xf9400260 | ((offset / 8) << 10));
+    const bool unscaled = offset <= 255 && (op & 0xffffffe0) == (0xf8400260 | (offset << 12));
     const bool indexed = offsetReg < 31 && (op & 0xffffffe0) == (0xf8606a60 | (offsetReg << 16));
-    if (!direct && !indexed) continue;
-    // タグが同じポインタから読まれ、先頭の種別から構成までの差が 8 バイトか確認する。
+    if (!direct && !indexed && !unscaled) continue;
+    // 開始側も同じポインタから、更新側で求めた位置のタグを読むことを確認する。
     for (auto p = pc + 4; p - pc <= 0x40 && p < start.end; p += 4) {
       const auto load = word(p);
-      if ((load & 0xffffffe0) == (0xb9400000 | (rd << 5) | (((audioTag + 8) / 4) << 10))) {
+      if ((load & 0xffffffe0) == (0xb9400000 | (rd << 5) | ((transportTag / 4) << 10))) {
         out.halTransportOff = offset;
         out.halAudioTagOff = audioTag;
-        out.halTransportAudioTagOff = audioTag + 8;
+        out.halTransportAudioTagOff = transportTag;
         return;
       }
       if ((load & 0xff000010) != 0x54000000 && invalidatesPage(load, rd)) break;
@@ -2045,7 +2129,17 @@ AptxAdaptiveTargets resolveAptxAdaptive(const Image &image, const Targets &core,
   out.a2dpGetPacketTimestamp = scan.packetTimestamp.unique();
   // 個別の HAL 変換しかない旧版でも、独立して照合できるセッション開始は探索する。
   const bool sessionOnly = core.inlineGates() && !scan.matches[HalConfig].value;
-  if (sessionOnly && !core.hasSourceLoopPatch() && !scan.matches[StartSession].unique()) return out;
+  // 同一系統内の競合を別系統への切替で隠さず、選んだ組の候補だけを使う。
+  const bool seh = scan.matches[SehStartRequest].value || scan.matches[SehUpdate].value ||
+                   scan.matches[SehSession].value ||
+                   (!scan.matches[UpdateConfig].value && !scan.matches[StartSession].value &&
+                    (scan.matches[CommonSehUpdate].value || scan.matches[CommonSehSession].value));
+  const auto update = seh ? SehUpdate : UpdateConfig;
+  const auto session = seh ? SehSession : StartSession;
+  const bool common = !scan.matches[update].value && !scan.matches[session].value;
+  const auto selectedUpdate = common ? (seh ? CommonSehUpdate : CommonUpdate) : update;
+  const auto selectedSession = common ? (seh ? CommonSehSession : CommonSession) : session;
+  if (sessionOnly && !core.hasSourceLoopPatch() && !scan.matches[selectedSession].unique()) return out;
   const auto factory = out;
   scan.finish();
   // コア登録後はフックされた先頭命令から関数境界を再検出できない。
@@ -2060,7 +2154,10 @@ AptxAdaptiveTargets resolveAptxAdaptive(const Image &image, const Targets &core,
     for (auto entry : core.isCodecOffloadingEnabled)
       if (entry == target) return true;
     for (auto p : {core.supported, core.create, core.update, core.getInterface, core.sinkSupported,
-                   core.getDecoder, core.aacSinkCtor, core.avdtScbSndAbortReq, core.btaAvCoDisableCurrentCodec,
+                   core.getDecoder, core.aacSinkCtor, core.aacSinkAlloc, core.avdtScbSndAbortReq,
+                   core.btaAvCoDisableCurrentCodec, core.sbcSetCodecConfig, core.sbcEncoderInit,
+                   core.leAudioContextOverride, core.leAudioEncodingMetadata, core.leAudioPreferredMatch,
+                   core.sysPropOptionalBool, core.osiPropGetBool, out.a2dpGetPacketTimestamp,
                    out.aptxAlloc, out.aptxHdCtor, out.a2dpCodecConfigCtor})
       if (p == target) return true;
     return false;
@@ -2098,25 +2195,24 @@ AptxAdaptiveTargets resolveAptxAdaptive(const Image &image, const Targets &core,
       if (i != index && scan.matches[i].unique() == target) return 0;
     return target;
   };
-  out.btaAvOffloadRsp = playback(OffloadRsp);
-  out.btifA2dpOnStarted = playback(A2dpStarted);
-  out.a2dpTransportStartRequest = playback(StartRequest);
-  out.halClientUpdateAudioConfig = playback(UpdateConfig);
-  out.halClientStartSession = playback(StartSession);
-  resolveHalOffsets(image, out);
-  if (sessionOnly && !out.llComplete()) {
-    // 従来どおり Adaptive の部分一致は公開しない。
-    auto session = factory;
-    session.halClientStartSession = out.halClientStartSession;
-    session.halTransportOff = out.halTransportOff;
-    session.halTransportAudioTagOff = out.halTransportAudioTagOff;
-    return session;
-  }
+  // 旧版でも独立した診断は残し、Adaptive の部分一致は公開しない。
+  const bool partial = sessionOnly && !out.llComplete();
+  auto result = partial ? factory : out;
+  result.btaAvOffloadRsp = playback(OffloadRsp);
+  result.btifA2dpOnStarted = playback(A2dpStarted);
+  result.btaAvStartRejected = playback(StartRej);
+  result.avdtStartReq = playback(AvdtStartReq);
+  result.halSehAidl = seh;
+  result.a2dpTransportStartRequest = playback(seh ? SehStartRequest : StartRequest);
+  result.halClientUpdateAudioConfig = playback(selectedUpdate);
+  result.halClientStartSession = playback(selectedSession);
+  resolveHalOffsets(image, result);
+  if (partial) return result;
   const auto vsc = findVendorCommand(image, out.btaAvVendorOffloadStart);
   if (vsc && !reserved(vsc) && vsc != core.avdtMsgPrsCfg && vsc != core.avdtMsgBldCfg &&
       vsc != core.avdtSetconfigRej && vsc != core.avdtSetconfigRsp &&
       std::none_of(scan.matches.begin(), scan.matches.end(), [vsc](const auto &m) { return m.value == vsc; }))
-    out.btmVendorSpecificCommand = vsc;
-  return out;
+    result.btmVendorSpecificCommand = vsc;
+  return result;
 }
 }

@@ -299,6 +299,24 @@ void checkUserConfig() {
 }
 
 void checkEnqueue() {
+  for (int distance : {8, 12, 13}) {
+    Fixture delayed;
+    delayed.enqueue(100);
+    const int load = 100 - distance;
+    std::fill(delayed.code + load, delayed.code + 100, nop);
+    delayed.code[load] = 0x79400c08;
+    delayed.code[load + 1] = 0xaa0103f4;
+    delayed.code[load + 2] = 0xaa0003f3;
+    delayed.text(98, "btif_a2dp_source_enqueue_callback", 22);
+    const auto find = [&] { return findLhdcv5EnqueueDualAudioPatch(delayed.image()).instruction.pc; };
+    assert(find() == (distance <= 12 ? delayed.pc(100) : 0));
+    // W8、X8、ペアの第 2 出力、分岐、ベースの書き戻しを越えない。
+    for (auto op : {0x52800008u, 0xaa0103e8u, 0xa94023e1u, 0x94000001u, 0x34000009u, 0xf8008509u,
+                    0xf8228028u, 0xd53bd048u}) {
+      delayed.code[load + 1] = op;
+      assert(!find());
+    }
+  }
   Fixture f;
   f.enqueue(100);
   const auto im = f.image();
@@ -319,8 +337,8 @@ void checkEnqueue() {
   assert(std::string_view(applyLhdcv5EnqueueDualAudioPatch(im, enq, allow)) == "changed");
 }
 
-// 指定された S26 Ultra の ELF をホストのメモリ上にだけ展開する。端末の命令は実行しない。
-void checkSnapdragonImage(const char *path) {
+// 指定された ELF をホストのメモリ上にだけ展開する。端末の命令は実行しない。
+void checkFirmware(const char *path, std::string_view version) {
   std::ifstream input(path, std::ios::binary | std::ios::ate);
   assert(input && input.tellg() > 0);
   const size_t size = input.tellg();
@@ -352,8 +370,8 @@ void checkSnapdragonImage(const char *path) {
       else im.constants[constants++] = range;
     } else {
       for (auto d = off; d + 16 <= off + length; d += 16) {
-        if (read(d) == 0x6fffe000) relr = read(d + 8);
-        if (read(d) == 0x6fffe001) bytes = read(d + 8);
+        if (read(d) == 0x6fffe000 || read(d) == 0x24) relr = read(d + 8);
+        if (read(d) == 0x6fffe001 || read(d) == 0x23) bytes = read(d + 8);
       }
     }
   }
@@ -378,10 +396,32 @@ void checkSnapdragonImage(const char *path) {
   const auto core = resolve(im);
   std::fprintf(stderr, "gate=%d avdt_bld=0x%zx avdt_prs=0x%zx\n", core.hasLhdcv5Gate,
                size_t(im.rva(core.avdtMsgBldCfg)), size_t(im.rva(core.avdtMsgPrsCfg)));
-  assert(core.hasLhdcv5Gate && (core.avdtMsgBldCfg || core.avdtMsgPrsCfg));
-  const auto checks = findLhdcv5OverflowChecks(im);
   const auto hal = findLhdcv5SehSetupCodecPatch(im);
   const auto enq = findLhdcv5EnqueueDualAudioPatch(im);
+  if (!version.empty()) {
+    const auto ad = resolveAptxAdaptive(im, core, true);
+    const auto user = findLhdcv5SetCodecUserConfigPatch(im);
+    std::fprintf(stderr, "One UI %s core=%x/%x ad=%x/%x seh=%d req=%zx update=%zx session=%zx "
+        "layout=%x/%x/%x sbc=%zx le=%zx enq=%zx startRej=%zx avdtStartReq=%zx\n", version.data(),
+        core.foundMask, core.conflictMask, ad.aptxAdFoundMask, ad.aptxAdConflictMask, ad.halSehAidl,
+        im.rva(ad.a2dpTransportStartRequest), im.rva(ad.halClientUpdateAudioConfig), im.rva(ad.halClientStartSession),
+        ad.halTransportOff, ad.halAudioTagOff, ad.halTransportAudioTagOff, im.rva(core.sbcSetCodecConfig),
+        im.rva(core.leAudioContextOverride), im.rva(enq.instruction.pc), im.rva(ad.btaAvStartRejected),
+        im.rva(ad.avdtStartReq));
+    assert(!core.conflictMask && !core.isCodecOffloadingEnabledConflict && !ad.aptxAdConflictMask);
+    assert(core.hasSbcSetCodecConfig() && ad.halSehAidl && ad.hasLdacLayout());
+    assert(ad.a2dpTransportStartRequest && ad.halClientUpdateAudioConfig && ad.halClientStartSession);
+    assert(ad.halTransportOff == 0x68 && ad.halAudioTagOff == 0x68 && ad.halTransportAudioOff() == 16);
+    assert(ad.btaAvStartRejected && ad.avdtStartReq && ad.btifA2dpOnStarted);
+    assert(hal.count && !hal.conflict && enq.instruction.pc && !enq.conflict && user.instruction.pc && !user.conflict);
+    // 7 と 8.0 のクライアントには同じ LE Audio 管理クラスと一括 HAL 変換がない。
+    if (version == "85" || version == "90") {
+      assert(core.leAudioContextOverride && core.leAudioEncodingMetadata && ad.hasHalConfig());
+    }
+    return;
+  }
+  assert(core.hasLhdcv5Gate && (core.avdtMsgBldCfg || core.avdtMsgPrsCfg));
+  const auto checks = findLhdcv5OverflowChecks(im);
   std::fprintf(stderr, "LHDCV5_OVF=%zu LHDCV5_HAL=0x%zx fileReg=%u LHDCV5_ENQ=0x%zx\n",
                checks.count, size_t(im.rva(hal.unknownPc)), hal.fileReg, size_t(im.rva(enq.instruction.pc)));
   assert(!checks.overflowed && !checks.conflict && checks.count == 179);
@@ -392,8 +432,8 @@ void checkSnapdragonImage(const char *path) {
 }
 
 int main(int argc, char **argv) {
-  if (argc == 2) {
-    checkSnapdragonImage(argv[1]);
+  if (argc == 2 || argc == 3) {
+    checkFirmware(argv[1], argc == 3 ? argv[2] : "");
     return 0;
   }
   checkOverflow();

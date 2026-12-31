@@ -31,6 +31,7 @@ internal const val SYSTEM_AUDIO_STATE_LIMIT = 320
 internal fun String.persistentStatus() = substringBefore(";rva_offload_rsp=")
 
 private val playbackEvents = setOf("OFFLOAD_REQ", "OFFLOAD_RSP", "A2DP_STARTED", "HAL_START_REQ",
+    "AVDT_START_REJ", "AVDT_START_REQ",
     "HAL_UPD_CFG", "HAL_START_SES", "LDAC_HAL_FB", "QTI_START", "QTI_START_RSP", "QTI_STOP_RSP",
     "QTI_MODE_RSP", "AD_LL_FB", "AD_ULL_FB", "STD_LL_OK", "STD_LL_FB")
 

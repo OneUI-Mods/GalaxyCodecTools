@@ -983,6 +983,42 @@ void checkBluetoothProperties() {
                      "osi_prop_bool_ready=1;le_codec_ext_prop_hits=2;rva_osi_prop_bool=0x300;") != status.npos);
 }
 
+void checkStartDiagnostics() {
+  static uint8_t handles[]{3, 7};
+  static int rejected{}, requests{};
+  static uint16_t result{};
+  originalStartRejected = [](void *scb, Info data) {
+    assert(scb == handles && data == (rejected == 0 ? nullptr : handles));
+    ++rejected;
+  };
+  originalAvdtStartReq = [](Info values, uint8_t count) {
+    assert(values == handles && count == 2 && values[0] == 3 && values[1] == 7);
+    ++requests;
+    return result;
+  };
+  btaAvStartRejectedHook(handles, nullptr);
+  btaAvStartRejectedHook(handles, handles);
+  assert(rejected == 2 && avdtStartRejHits == 2);
+  assert(avdtStartReqHook(handles, 2) == 0 && !avdtStartReqFail);
+  result = 0x101;
+  assert(avdtStartReqHook(handles, 2) == result && avdtStartReqFail == 1);
+  result = 0;
+  assert(avdtStartReqHook(handles, 2) == 0 && avdtLastStartReqRc == 0x101);
+  unlockAptxAdaptive = false;
+  result = 7;
+  btaAvStartRejectedHook(handles, handles);
+  assert(avdtStartReqHook(handles, 2) == result && requests == 4 && rejected == 3);
+  unlockAptxAdaptive = true;
+  readStatus();
+  const auto start = status.find("rva_start_rej=0x1b;avdt_start_rej_hits=2;rva_avdt_start_req=0x1c;"
+                                 "avdt_start_req_fail=1;avdt_last_start_req_rc=257;");
+  assert(start != status.npos && start > status.find(";rva_offload_rsp="));
+  const auto events = nativeEvents.read();
+  assert(std::strstr(events.data(), "AVDT_START_REJ data=0"));
+  assert(std::strstr(events.data(), "AVDT_START_REQ rc=257"));
+  assert(!std::strstr(events.data(), "AVDT_START_REQ rc=7"));
+}
+
 void checkPlaybackHooks() {
   static int responses{};
   originalOffloadRsp = [](Info) { ++responses; };
@@ -1101,6 +1137,7 @@ void checkLdacFallback() {
   unlockAptxAdaptive = false;
   offloadLdac = true;
   adaptive.halTransportOff = 0x20;
+  adaptive.halAudioTagOff = 0x70;
   adaptive.halTransportAudioTagOff = 0x78;
   uint8_t client[0x28]{};
   static uint8_t transport[0x84]{2};
@@ -1172,9 +1209,82 @@ void checkLdacFallback() {
   adaptive.halTransportOff = 0;
   run(first);
   assert(quality == 1 && ldacHalFallbackHits == 3);
-  adaptive.halTransportAudioTagOff = 0;
+  adaptive.halTransportAudioTagOff = adaptive.halAudioTagOff = 0;
   offloadLdac = false;
   unlockAptxAdaptive = true;
+}
+
+void checkHalPayloadPositions() {
+  // 先頭の仮想関数表と共用体の配置は別々に検査する。別の品質位置には番兵を置く。
+  const auto saved = adaptive;
+  offloadLdac = true;
+  adaptive.halTransportOff = 0x68;
+  for (int layout : {0, 1, 2}) {
+    const bool seh = layout == 2;
+    const size_t base = layout == 0 ? 8 : 16;
+    const size_t codec = base + (seh ? 0 : 8);
+    adaptive.halSehAidl = seh;
+    adaptive.halAudioTagOff = seh ? 0x68 : (layout == 0 ? 0x78 : 0x70);
+    adaptive.halTransportAudioTagOff = seh ? 0x78 : 0x80;
+    uint8_t client[0x70]{}, transport[0x84]{};
+    Info pointer = transport;
+    std::memcpy(client + 0x68, &pointer, sizeof(pointer));
+    transport[base - 8] = 2;
+    transport[adaptive.halTransportAudioTagOff] = 1;
+    transport[codec] = 5;
+    transport[codec + 0x58] = 2;
+    const int hz = 88200;
+    std::memcpy(transport + codec + 0x18, &hz, sizeof(hz));
+    transport[codec + 0x1d] = 3;
+    transport[codec == 16 ? 0x35 : 0x2d] = 1;
+    const auto before = std::to_array(transport);
+    assert(halClientUpdateAudioConfigHook(client, transport + base));
+    const auto sent = halUpdateConfig.snapshot().config;
+    assert(sent.audioTag == 1 && sent.codecType == 5 && sent.specificTag == 2);
+    static int calls;
+    calls = 0;
+    originalStartSession = [](void *self) {
+      Info data;
+      std::memcpy(&data, static_cast<Info>(self) + 0x68, sizeof(data));
+      const size_t quality = adaptive.halSehAidl || adaptive.halAudioTagOff == 0x78 ? 0x2d : 0x35;
+      assert(data[quality] == (++calls == 1 ? 3 : 0));
+      return -71;
+    };
+    assert(halClientStartSessionHook(client) == -71 && calls == 2);
+    assert(halStartSession.snapshot().config.sampleRateHz == hz && before == std::to_array(transport));
+    calls = 0;
+    originalStartSession = [](void *self) {
+      ++calls;
+      std::memset(static_cast<uint8_t *>(self) + 0x68, 0, sizeof(Info));
+      return -71;
+    };
+    assert(halClientStartSessionHook(client) == -71 && calls == 1 && before == std::to_array(transport));
+    std::memcpy(client + 0x68, &pointer, sizeof(pointer));
+    calls = 0;
+    originalStartSession = [](void *self) {
+      ++calls;
+      uint8_t *data;
+      std::memcpy(&data, static_cast<Info>(self) + 0x68, sizeof(data));
+      data[adaptive.halTransportAudioTagOff] = 0;
+      return -71;
+    };
+    assert(halClientStartSessionHook(client) == -71 && calls == 1);
+    transport[adaptive.halTransportAudioTagOff] = 1;
+    assert(before == std::to_array(transport));
+    calls = 0;
+    originalStartSession = [](void *) -> int {
+      if (++calls == 1) return -71;
+      throw 1;
+    };
+    try {
+      halClientStartSessionHook(client);
+      assert(false);
+    } catch (int) {
+      assert(calls == 2 && before == std::to_array(transport));
+    }
+  }
+  adaptive = saved;
+  offloadLdac = false;
 }
 
 // 各試行を独立したプロセスとして再現し、共有済みのフックは別の試験で検証する。
@@ -1212,11 +1322,12 @@ void checkAdaptiveHooks() {
   static int optionalCalls{};
   installHook = [](void *entry, void *replacement, void **backup) {
     const auto address = reinterpret_cast<Address>(entry);
-    if (address >= 22 && address <= 27) {
+    if (address >= 22 && address <= 29) {
       const std::array hooks{reinterpret_cast<void *>(btaAvOffloadRspHook),
           reinterpret_cast<void *>(btifA2dpOnStartedHook), reinterpret_cast<void *>(a2dpTransportStartRequestHook),
           reinterpret_cast<void *>(halClientUpdateAudioConfigHook), reinterpret_cast<void *>(halClientStartSessionHook),
-          reinterpret_cast<void *>(btmVendorSpecificCommandHook)};
+          reinterpret_cast<void *>(btmVendorSpecificCommandHook), reinterpret_cast<void *>(btaAvStartRejectedHook),
+          reinterpret_cast<void *>(avdtStartReqHook)};
       assert(replacement == hooks[address - 22]);
       ++optionalCalls;
       if (failure == int(address)) return -1;
@@ -1317,7 +1428,9 @@ void checkAdaptiveHooks() {
   t.halClientUpdateAudioConfig = 25;
   t.halClientStartSession = 26;
   t.btmVendorSpecificCommand = 27;
-  for (auto fail : {22, 23, 24, 25, 26, 27, 0}) {
+  t.btaAvStartRejected = 28;
+  t.avdtStartReq = 29;
+  for (auto fail : {22, 23, 24, 25, 26, 27, 28, 29, 0}) {
     count = optionalCalls = 0;
     failure = fail;
     aptxAdReady = false;
@@ -1328,8 +1441,12 @@ void checkAdaptiveHooks() {
     originalStartRequest = nullptr;
     originalUpdateConfig = nullptr;
     originalStartSession = nullptr;
+    originalStartRejected = nullptr;
+    originalAvdtStartReq = nullptr;
     installAdaptiveHooks(t);
-    assert(count == 17 && optionalCalls == 6 && aptxAdReady && !adFailRc);
+    assert(count == 17 && optionalCalls == 8 && aptxAdReady && !adFailRc);
+    assert(bool(originalStartRejected.load()) == (fail != 28));
+    assert(bool(originalAvdtStartReq.load()) == (fail != 29));
     assert(bool(originalVsc.load()) == (fail != 27));
     assert(bool(originalOffloadRsp.load()) == (fail != 22));
     assert(bool(originalA2dpStarted.load()) == (fail != 23));
@@ -1344,6 +1461,7 @@ void checkAdaptiveHooks() {
   originalStartSession = nullptr;
   adaptive = t;
   adaptive.halTransportOff = 0x20;
+  adaptive.halAudioTagOff = 0x70;
   adaptive.halTransportAudioTagOff = 0x78;
   playbackScanned = true;
   examined = true;
@@ -1412,8 +1530,10 @@ void checkAdaptiveHooks() {
   assert(status.find("aptx_ad_peer_losc=0;aptx_ad_peer_raw=;aptx_ad_tx_raw=;aptx_ll_ready=0;") != status.npos);
   assert(status.find("rva_btm_vsc=0x1a;") != status.npos);
   assert(status.ends_with("aptx_ad_hal_ch_mode=0;aptx_ad_hal_features=0xf000007"));
+  checkStartDiagnostics();
   checkPlaybackHooks();
   checkLdacFallback();
+  checkHalPayloadPositions();
   checkAvdtDelegation(info);
   checkAdaptiveDisableCurrentCodec(info);
   checkPeerSepAbortOrder();
@@ -2105,23 +2225,24 @@ struct SbcHalClient {
 void checkSbcHalUpdate(Info hal, int oldRate, int fullRate, int limitedRate) {
   SbcHalClient client;
   SbcHalClient::Config config{};
-  std::memcpy(config.data() + 2, hal, 0x2c);
+  const int base = adaptive.halSehAidl ? 0 : 8;
+  std::memcpy(config.data() + base / 4, hal, 0x2c);
   config[0x68 / 4] = 1;
-  config[0x0c / 4] = oldRate;
-  auto &mtu = config[0x10 / 4], &minBp = config[0x2c / 4];
+  config[(base + 4) / 4] = oldRate;
+  auto &mtu = config[(base + 8) / 4], &minBp = config[(base + 0x24) / 4];
   const auto update = [&](int low, int high, int expectedRate, bool success = true) {
     const auto before = config;
     client.expected = config;
-    client.expected[0x0c / 4] = expectedRate;
-    client.expected[0x2c / 4] = low;
-    client.expected[0x30 / 4] = high;
+    client.expected[(base + 4) / 4] = expectedRate;
+    client.expected[(base + 0x24) / 4] = low;
+    client.expected[(base + 0x28) / 4] = high;
     client.success = success;
     const int calls = client.calls;
     assert(halClientUpdateAudioConfigHook(&client, config.data()) == success);
     assert(config == before && client.calls == calls + 1);
   };
   const auto hits = sbcXqHalHits.load();
-  for (int offset : {0x68, 8, 0x60, 0x24, 0x25, 0x26}) {
+  for (int offset : {0x68, base, base + 0x58, base + 0x1c, base + 0x1d, base + 0x1e}) {
     auto &value = reinterpret_cast<uint8_t *>(config.data())[offset];
     value ^= 1;
     update(2, 53, oldRate);
@@ -2402,6 +2523,9 @@ void checkSbcXqHooks() {
   // 交渉時にオフロードを想定していなくても、HAL には ADSP の上限内の値だけを渡す。
   checkSbcHalUpdate(hal, 328, 574, 453);
   checkSbcHalUpdate(hal, 328000, 574000, 453000);
+  adaptive.halSehAidl = true;
+  checkSbcHalUpdate(hal, 328000, 574000, 453000);
+  adaptive.halSehAidl = false;
   originalHalConfig = nullptr;
   readStatus();
   assert(status.find("sbc_xq_sw_ready=0;sbc_xq_hal_ready=1;sbc_xq_mode=1") != status.npos);
@@ -2742,6 +2866,12 @@ void checkLegacySehSetupCodec() {
     aptxLlExamined = aptxLlReady = lhdcv5SwReady = sourceLoopPatched = false;
     unlockAptxLl = unlockLhdcv5Beta = unlockAptxAdaptive = false;
     configure(nullptr, nullptr, order != Order::CodecFirst, false, false, false, false, 4501, false);
+    // 準備済みでも両方の設定がオフなら探索も書き換えも開始しない。
+    const auto originalLimit = fixture.code[800];
+    aptxLlReady = lhdcv5SwReady = true;
+    attemptLhdcv5SetCodecUserConfigPatch();
+    assert(!lhdcv5UserConfigExamined && !protectionCalls && fixture.code[800] == originalLimit);
+    aptxLlReady = lhdcv5SwReady = false;
     enable(nullptr, nullptr, true);
     if (order == Order::CodecFirst) {
       assert(!lhdcv5UserConfigExamined && !lhdcv5HalExamined && !aptxLlExamined);

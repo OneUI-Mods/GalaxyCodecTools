@@ -13,6 +13,43 @@ import org.junit.Test
 import java.lang.reflect.Executable
 
 class A2dpSymbolsTest {
+    private class LegacyService {
+        fun isCurrentPeerCodec(device: BluetoothDevice, type: Int) = false
+    }
+
+    @Test fun legacyPeerCheckUsesTwoArgumentsOnlyWhenTheThirdIsAbsent() {
+        val resolver = A2dpSymbols(object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String): Class<*> = if (name == A2dpTarget.STATUS.className)
+                LegacyService::class.java else super.loadClass(name)
+        })
+        assertEquals(LegacyService::class.java.getDeclaredMethod("isCurrentPeerCodec",
+            BluetoothDevice::class.java, Integer.TYPE), resolver.currentPeerCodec())
+    }
+
+    @Test fun peerRequestsAreScopedToTheServiceDeviceAndCallingThread() {
+        val request = PeerCodecRequest<String>()
+        val service = Any()
+        val device = Any()
+        fun current() = request.get(service, device)
+        assertEquals(null, current())
+        val failure = runCatching {
+            request.during(service, device, "outer") {
+                assertEquals("outer", current())
+                assertEquals(null, request.get(Any(), device))
+                assertEquals(null, request.get(service, Any()))
+                val other = java.util.concurrent.FutureTask { current() }
+                Thread(other).start()
+                assertEquals(null, other.get())
+                assertEquals("inner", request.during(service, device, "inner") { current() })
+                assertEquals(null, request.during(service, device, null) { current() })
+                assertEquals("outer", current())
+                error("純正処理の失敗")
+            }
+        }.exceptionOrNull()
+        assertEquals("純正処理の失敗", failure?.message)
+        assertEquals(null, current())
+    }
+
     private class NativeInterface {
         var mode = 1
         fun setOffloadMode(value: Int): Boolean {
@@ -43,6 +80,7 @@ class A2dpSymbolsTest {
         fun enableOptionalCodecs(device: BluetoothDevice) = Unit
         fun connectionStateChanged(device: BluetoothDevice, state: Int) = Unit
         fun isCurrentPeerCodec(device: BluetoothDevice, type: Int, config: BluetoothCodecConfig?) = config != null
+        fun isCurrentPeerCodec(device: BluetoothDevice, type: Int) = false
         fun getSupportCodec(device: BluetoothDevice, type: Int) = type
         fun isPeerSupportedCodec(device: BluetoothDevice, type: Int) = type == device.hashCode()
         fun setCodecConfigPreference(device: BluetoothDevice, config: BluetoothCodecConfig) = Unit

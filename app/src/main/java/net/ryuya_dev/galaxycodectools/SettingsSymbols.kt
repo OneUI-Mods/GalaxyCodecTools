@@ -238,6 +238,17 @@ internal class SettingsSymbols(
     }
 
     companion object {
+        // One UI 7 の一覧側にはコンストラクタがなく、実体は固定のラジオボタンを使う。
+        // 旧クラスが併存するだけの端末や、構成を確認できない版では通常の探索を続ける。
+        fun hasLegacyRadioDialog(loader: ClassLoader): Boolean = runCatching {
+            if (loader.loadClass(CONTROLLER).declaredConstructors.isNotEmpty()) return false
+            val controller = loader.loadClass(LEGACY_CONTROLLER)
+            val dialog = loader.loadClass("com.android.settings.development.bluetooth.BluetoothCodecDialogPreference")
+            controller.getDeclaredMethod("convertCfgToBtnIndex", Integer.TYPE).returnType == Integer.TYPE &&
+                controller.getDeclaredMethod("writeConfigurationValues", Integer.TYPE).returnType == Void.TYPE &&
+                dialog.getDeclaredMethod("getRadioButtonGroupId").returnType == Integer.TYPE
+        }.getOrDefault(false)
+
         private val controllers = if (android.os.Build.VERSION.SDK_INT >= 35)
             listOf(CONTROLLER, LEGACY_CONTROLLER) else listOf(LEGACY_CONTROLLER, CONTROLLER)
 

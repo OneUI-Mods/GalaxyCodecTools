@@ -8,6 +8,22 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DiagnosticReportBuilderTest {
+    @Test fun startRejectionAndLocalFailureRemainDistinctAndTransient() {
+        val fields = "rva_start_rej=0x123;avdt_start_rej_hits=2;rva_avdt_start_req=0x456;" +
+            "avdt_start_req_fail=3;avdt_last_start_req_rc=257"
+        val status = "state=installed;rva_offload_rsp=0x0;$fields"
+        val events = "1 10ms AVDT_START_REJ data=1\n2 11ms AVDT_START_REQ rc=257\n3 12ms AVDT_REJ null"
+        val snapshot = Snapshot(pid = 1, nativeStatus = status, nativeEvents = events)
+        assertEquals("state=installed", status.persistentStatus())
+        assertEquals("3 12ms AVDT_REJ null", events.persistentEvents())
+        assertEquals(listOf("avdt_start_rejected(hits=2)", "avdt_start_req_failed(fail=3,rc=257)"),
+            DiagnosticReportBuilder.diagnosisHints(CodecSettings(), snapshot))
+        val report = DiagnosticReportBuilder.build("test", 93, emptyMap(), CodecSettings(), snapshot, emptyList())
+        for (field in fields.split(';')) assertTrue(field in report.lines())
+        assertEquals(listOf("ok"), DiagnosticReportBuilder.diagnosisHints(CodecSettings(),
+            snapshot.copy(nativeStatus = "avdt_start_rej_hits=0;avdt_start_req_fail=0")))
+    }
+
     @Test fun softwareLhdcSeparatesFirmwareConsentReadinessAndEncodedFrames() {
         val settings = CodecSettings(unlockLhdcv5Beta = true)
         val snapshot = Snapshot(pid = 12, nativeStatus = "state=installed;gates=0x9;lhdcv5_sw_ready=1;" +

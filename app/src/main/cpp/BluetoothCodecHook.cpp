@@ -110,6 +110,10 @@ std::atomic<bool (*)(Info, uint8_t *)> originalHalConfig{};
 std::atomic<void (*)(void *, void *)> originalOffload{};
 std::atomic<void (*)(Info)> originalOffloadRsp{};
 std::atomic<bool (*)(const void *, Info, bool, bool)> originalA2dpStarted{};
+std::atomic<void (*)(void *, Info)> originalStartRejected{};
+std::atomic<uint16_t (*)(Info, uint8_t)> originalAvdtStartReq{};
+std::atomic<uint64_t> avdtStartRejHits{}, avdtStartReqFail{};
+std::atomic<uint16_t> avdtLastStartReqRc{};
 std::atomic<uint8_t (*)(void *, bool)> originalStartRequest{};
 std::atomic<bool (*)(void *, const void *)> originalUpdateConfig{};
 std::atomic<int (*)(void *)> originalStartSession{};
@@ -136,11 +140,12 @@ struct HalConfig {
   int sessionType{-1}, audioTag{-1}, codecType{-1}, specificTag{-1}, sampleRateHz{-1};
   bool operator==(const HalConfig &) const = default;
 
-  void readAudio(Info config, size_t tagOff) {
-    std::memcpy(&audioTag, config + tagOff, sizeof(audioTag));
+  void readAudio(Info config, const AptxAdaptiveTargets &layout) {
+    std::memcpy(&audioTag, config + layout.halAudioTagOff, sizeof(audioTag));
     if (audioTag != 1) return;
-    std::memcpy(&codecType, config + 8, sizeof(codecType));
-    std::memcpy(&specificTag, config + 0x60, sizeof(specificTag));
+    const auto codec = config + layout.halAudioCodecOff();
+    std::memcpy(&codecType, codec, sizeof(codecType));
+    std::memcpy(&specificTag, codec + 0x58, sizeof(specificTag));
   }
 };
 
@@ -551,7 +556,7 @@ void attemptLhdcv5SehSetupCodecPatch() {
 }
 
 bool needsLhdcv5SetCodecUserConfigPatch() {
-  return enabled() && !lhdcv5UserConfigExamined && (lhdcv5SwReady || aptxLlReady);
+  return enabled() && !lhdcv5UserConfigExamined && (lhdcv5SwEnabled() || llEnabled());
 }
 
 void attemptLhdcv5SetCodecUserConfigPatch() {
@@ -839,6 +844,25 @@ bool btifA2dpOnStartedHook(const void *peer, Info start, bool local, bool pendin
   return ok;
 }
 
+void btaAvStartRejectedHook(void *scb, Info data) {
+  if (playbackDiagnosticsEnabled()) {
+    // 純正関数は第 2 引数を参照しない。イベント共用体の種別を推測して読まない。
+    ++avdtStartRejHits;
+    recordEvent("AVDT_START_REJ", "data=%d", data != nullptr);
+  }
+  delegate(originalStartRejected, scb, data);
+}
+
+uint16_t avdtStartReqHook(Info handles, uint8_t count) {
+  const auto rc = delegate(originalAvdtStartReq, handles, count);
+  if (rc && playbackDiagnosticsEnabled()) {
+    avdtLastStartReqRc = rc;
+    ++avdtStartReqFail;
+    recordEvent("AVDT_START_REQ", "rc=%u", unsigned(rc));
+  }
+  return rc;
+}
+
 uint8_t a2dpTransportStartRequestHook(void *self, bool lowLatency) {
   const auto ack = delegate(originalStartRequest, self, lowLatency);
   if (playbackDiagnosticsEnabled()) {
@@ -857,9 +881,9 @@ bool halClientUpdateAudioConfigHook(void *self, const void *config) {
   {
     SbcXqHalRestore restore;
     if (observe && config && adaptive.halAudioTagOff >= 0x68) {
-      sent.readAudio(static_cast<Info>(config), adaptive.halAudioTagOff);
+      sent.readAudio(static_cast<Info>(config), adaptive);
       if (sbcEnabled && !sbcXqAutoFallback && sent.audioTag == 1 && sent.codecType == 1 && sent.specificTag == 0)
-        adjustSbcXqHal(const_cast<uint8_t *>(static_cast<Info>(config)) + 8, &restore);
+        adjustSbcXqHal(const_cast<uint8_t *>(static_cast<Info>(config)) + adaptive.halAudioCodecOff(), &restore);
     }
     ok = delegate(originalUpdateConfig, self, config);
   }
@@ -869,46 +893,60 @@ bool halClientUpdateAudioConfigHook(void *self, const void *config) {
   return ok;
 }
 
+Info readHalSession(void *self, HalConfig &sent, Info expected = nullptr) {
+  if (!self || !adaptive.hasLdacLayout()) return nullptr;
+  Info transport;
+  std::memcpy(&transport, static_cast<Info>(self) + adaptive.halTransportOff, sizeof(transport));
+  if (!transport || (expected && transport != expected)) return nullptr;
+  const auto audioBase = adaptive.halTransportAudioOff();
+  sent.sessionType = transport[audioBase - 8];
+  sent.readAudio(transport + audioBase, adaptive);
+  if (sent.audioTag == 1) {
+    sent.sampleRateHz = 0;
+    if (sent.specificTag == 4 || (sent.codecType == 1 && sent.specificTag == 0) ||
+        (sent.codecType == 5 && sent.specificTag == 2))
+      std::memcpy(&sent.sampleRateHz, transport + audioBase + adaptive.halAudioCodecOff() + 0x18, sizeof(sent.sampleRateHz));
+  }
+  return transport;
+}
+
+bool retryLdacSession(void *self, Info transport, const HalConfig &sent) {
+  // 拒否後に構成が切り替わっていたら、古いポインタにも新しいコーデックにも書き込まない。
+  HalConfig current;
+  if (!readHalSession(self, current, transport) || current != sent) return false;
+  const auto codecBase = adaptive.halTransportAudioOff() + adaptive.halAudioCodecOff();
+  auto &quality = const_cast<uint8_t *>(transport)[codecBase + 0x1d];
+  if (quality < 1 || quality > 3) return false;
+  // ビットレートを保ち品質を HIGH にして一度再試行する。失敗時には元の品質を復元する。
+  struct RestoreQuality {
+    uint8_t &quality;
+    const uint8_t original;
+    bool committed{};
+    ~RestoreQuality() { if (!committed) quality = original; }
+  } restore{quality, quality};
+  quality = 0;
+  if (delegate(originalStartSession, self) != 0) return false;
+  restore.committed = true;
+  ++ldacHalFallbackHits;
+  recordEvent("LDAC_HAL_FB", "q=%u->0", unsigned(restore.original));
+  return true;
+}
+
 int halClientStartSessionHook(void *self) {
   const bool observe = playbackDiagnosticsEnabled() ||
       (enabled() && (offloadLdac || effectiveSbcXqMode() != SbcXqMode::Off));
   HalConfig sent;
-  Info transport = nullptr;
-  if (observe && self && adaptive.halTransportOff && adaptive.halTransportAudioTagOff >= 0x70) {
-    std::memcpy(&transport, static_cast<Info>(self) + adaptive.halTransportOff, sizeof(transport));
-    if (transport) {
-      sent.sessionType = transport[0];
-      sent.readAudio(transport + 8, adaptive.halTransportAudioTagOff - 8);
-      if (sent.audioTag == 1) {
-        sent.sampleRateHz = 0;
-        if (sent.specificTag == 4 || (sent.codecType == 1 && sent.specificTag == 0) ||
-            (sent.codecType == 5 && sent.specificTag == 2 && adaptive.hasLdacLayout()))
-          std::memcpy(&sent.sampleRateHz, transport + 0x28, sizeof(sent.sampleRateHz));
-      }
-    }
-  }
+  const auto transport = observe ? readHalSession(self, sent) : nullptr;
   uint64_t llEpoch = 0;
   if (sent.codecType == 8 && sent.specificTag == 4 && adaptiveEnabled())
     shouldUseAptxAdaptiveLowLatency(sent.sampleRateHz, &llEpoch);
   int rc = delegate(originalStartSession, self);
   if (llEpoch && rc != 0 && rc != -16)
     triggerAptxAdaptiveLlFallback("hal_start", static_cast<uint8_t>(rc), llEpoch);
-  if (rc == -71 && enabled() && offloadLdac.load() && transport && adaptive.hasLdacLayout() &&
-      sent.sessionType == 2 && sent.audioTag == 1 && sent.codecType == 5 && sent.specificTag == 2) {
-    // 純正 HAL が拒否した場合だけ、ビットレートを保ち品質タグを HIGH にして一度再試行する。
-    auto *quality = const_cast<uint8_t *>(transport) + 0x2d;
-    const auto original = *quality;
-    if (original >= 1 && original <= 3) {
-      *quality = 0;
-      if (delegate(originalStartSession, self) == 0) {
-        rc = 0;
-        ++ldacHalFallbackHits;
-        recordEvent("LDAC_HAL_FB", "q=%u->0", unsigned(original));
-      } else {
-        *quality = original;
-      }
-    }
-  }
+  if (rc == -71 && enabled() && offloadLdac.load() && transport &&
+      sent.sessionType == 2 && sent.audioTag == 1 && sent.codecType == 5 && sent.specificTag == 2 &&
+      retryLdacSession(self, transport, sent))
+    rc = 0;
   // 開始済みのセッションへの再呼び出しは失敗に含めない。
   if (observe && halStartSession.record(rc, rc != 0 && rc != -16, sent))
     recordEvent("HAL_START_SES", "rc=%d ses=%d atag=%d ctype=%d stag=%d hz=%d", rc,
@@ -1630,6 +1668,8 @@ bool installVendorHooks(Transaction &tx, const AptxAdaptiveTargets &t, bool with
 void installPlaybackDiagnostics(const AptxAdaptiveTargets &t, const Transaction &tx) noexcept {
   installDiagnostic("btaAvOffloadRsp", t.btaAvOffloadRsp, btaAvOffloadRspHook, originalOffloadRsp, tx);
   installDiagnostic("btifA2dpOnStarted", t.btifA2dpOnStarted, btifA2dpOnStartedHook, originalA2dpStarted, tx);
+  installDiagnostic("btaAvStartRejected", t.btaAvStartRejected, btaAvStartRejectedHook, originalStartRejected, tx);
+  installDiagnostic("avdtStartReq", t.avdtStartReq, avdtStartReqHook, originalAvdtStartReq, tx);
   installDiagnostic("a2dpTransportStartRequest", t.a2dpTransportStartRequest,
                     a2dpTransportStartRequestHook, originalStartRequest, tx);
   installDiagnostic("halClientUpdateAudioConfig", t.halClientUpdateAudioConfig,
@@ -2243,6 +2283,8 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "rva_sbc_setcfg=0x%llx;rva_sbc_enc_init=0x%llx;"
       "rva_offload_rsp=0x%llx;rva_a2dp_started=0x%llx;rva_hal_start_req=0x%llx;"
       "rva_hal_upd_cfg=0x%llx;rva_hal_start_ses=0x%llx;"
+      "rva_start_rej=0x%llx;avdt_start_rej_hits=%" PRIu64 ";rva_avdt_start_req=0x%llx;"
+      "avdt_start_req_fail=%" PRIu64 ";avdt_last_start_req_rc=%u;"
       "rva_pkt_ts=0x%llx;rva_vendor_enc=0x%llx;"
       "lhdcv5_sw_enc_init_hits=%" PRIu64 ";lhdcv5_sw_send_hits=%" PRIu64 ";"
       "lhdcv5_sw_ts_hits=%" PRIu64 ";lhdcv5_sw_hdr_hits=%" PRIu64 ";"
@@ -2344,6 +2386,8 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       rva(originalOffloadRsp ? ad.btaAvOffloadRsp : 0), rva(originalA2dpStarted ? ad.btifA2dpOnStarted : 0),
       rva(originalStartRequest ? ad.a2dpTransportStartRequest : 0),
       rva(originalUpdateConfig ? ad.halClientUpdateAudioConfig : 0), rva(originalStartSession ? ad.halClientStartSession : 0),
+      rva(originalStartRejected ? ad.btaAvStartRejected : 0), avdtStartRejHits.load(),
+      rva(originalAvdtStartReq ? ad.avdtStartReq : 0), avdtStartReqFail.load(), unsigned(avdtLastStartReqRc.load()),
       rva(originalPacketTimestamp ? ad.a2dpGetPacketTimestamp : 0), rva(originalEncoder ? ad.vendorGetEncoderInterface : 0),
       sw.encoderInitHits, sw.sendHits, lhdcv5SwTsHits.load(), sw.headerHits,
       sw.lastMtu, sw.lastError, aptxLlTsHits.load(),

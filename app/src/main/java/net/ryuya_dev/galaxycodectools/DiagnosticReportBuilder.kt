@@ -84,6 +84,10 @@ internal object DiagnosticReportBuilder {
         if (hits("offload_rsp_fail") > 0)
             add("offload_vsc_rejected(fail=${hits("offload_rsp_fail")},st=${status["offload_rsp_last_status"] ?: "?"}," +
                 "sub=${status["offload_rsp_last_subop"] ?: "?"})")
+        if (hits("avdt_start_rej_hits") > 0)
+            add("avdt_start_rejected(hits=${hits("avdt_start_rej_hits")})")
+        if (hits("avdt_start_req_fail") > 0)
+            add("avdt_start_req_failed(fail=${hits("avdt_start_req_fail")},rc=${status["avdt_last_start_req_rc"] ?: "?"})")
         if (hits("a2dp_started_fail") > 0)
             add("avdtp_start_failed(fail=${hits("a2dp_started_fail")},st=${status["a2dp_started_last_status"] ?: "?"})")
         if (hits("aptx_ad_hal_hits") > 0 && hits("aptx_ad_offload_hits") == 0L) {

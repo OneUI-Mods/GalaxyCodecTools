@@ -33,6 +33,27 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 private typealias Config = BluetoothCodecConfig
+
+/** 旧版の同期呼び出し中だけ要求を共有し、入れ子の呼び出しでは外側の要求を復元する。 */
+internal class PeerCodecRequest<T : Any> {
+    private class Request<T>(val service: Any?, val device: Any?, val config: T?)
+    private val current = ThreadLocal<Request<T>>()
+
+    fun get(service: Any?, device: Any?): T? = current.get()?.takeIf {
+        it.service === service && it.device == device
+    }?.config
+
+    fun <R> during(service: Any?, device: Any?, config: T?, proceed: () -> R): R {
+        val previous = current.get()
+        current.set(Request(service, device, config))
+        return try {
+            proceed()
+        } finally {
+            if (previous == null) current.remove() else current.set(previous)
+        }
+    }
+}
+
 private val fields = mapOf(
     0 to "Sbc", 1 to "Aac", 2 to "Aptx", 3 to "AptxHd", 4 to "Ldac",
     6 to "Opus", 7 to "Lhdcv5", 8 to "Ssc",
@@ -514,6 +535,8 @@ internal class A2dpHooks(
     private val explicitSbcGuard = ExplicitSbcGuard<BluetoothDevice>()
     private val optionalCodecSync = OptionalCodecSync()
     private val preferenceMethod = resolver.codecPreference()
+    private val currentPeerMethod = resolver.currentPeerCodec()
+    private val legacyRequest = if (currentPeerMethod?.parameterCount == 2) PeerCodecRequest<Config>() else null
     private val supportCodecMethod = resolver.supportCodec()
     private val nativePreferenceMethod = resolver.nativeCodecPreference()
     @Volatile private var nativeInterfaceRef = WeakReference<Any>(null)
@@ -1345,15 +1368,18 @@ internal class A2dpHooks(
                 sameAdaptiveCodecSpecific(current.codecSpecific4, requested.codecSpecific4)
             }
         }
-        val method = resolver.currentPeerCodec() ?: return
+        val method = currentPeerMethod ?: return
         val feeding = resolver.similarCodecFeedingParameters() ?: return
         if (specific == null) return
         val installed = register("codec.A2dpService.isCurrentPeerCodec", method) { chain, result ->
             if (result != true || !settings.masterEnabled) return@register result
             // 接続状態の通知では要求がなく、現行コーデックの照会も行わない。
-            val requested = chain.args[2] as? Config ?: return@register result
             val device = chain.args[0] as? BluetoothDevice ?: return@register result
             val type = chain.args[1] as? Int ?: return@register result
+            val requested = if (legacyRequest != null) {
+                legacyRequest.get(chain.thisObject, device)?.takeIf { index(it) == type }
+            } else chain.args[2] as? Config
+            if (requested == null) return@register result
             val status = bindings[A2dpTarget.STATUS]?.method?.invoke(chain.thisObject, device) as? BluetoothCodecStatus
             val current = status?.codecConfig ?: return@register result
             if (index(current) != type || !shouldOverrideCurrentPeerCodec(
@@ -1430,7 +1456,12 @@ internal class A2dpHooks(
                 if (retired) return@registerAround chain.proceed()
                 val replacement = runCatching { recordPreference(chain, method) }
                     .onFailure { context.hookError(id, it) }.getOrNull()
-                if (replacement == null) chain.proceed() else chain.proceed(arrayOf(chain.args[0], replacement))
+                fun proceed() = if (replacement == null) chain.proceed()
+                    else chain.proceed(arrayOf(chain.args[0], replacement))
+                if (legacyRequest == null) return@registerAround proceed()
+                // 純正の 2 引数版には、正規化後に実際に渡された設定を対応付ける。
+                val device = chain.args[0] as? BluetoothDevice ?: activeDevice(chain.thisObject).getOrNull()
+                legacyRequest.during(chain.thisObject, device, replacement ?: chain.args[1] as? Config, ::proceed)
             }
             if (registered) {
                 deoptimizeCallers("deopt.A2dpService.setCodecConfigPreference", resolver.codecPreferenceCallers())

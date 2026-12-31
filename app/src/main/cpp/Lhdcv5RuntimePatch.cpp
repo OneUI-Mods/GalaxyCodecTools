@@ -295,16 +295,21 @@ Lhdcv5EnqueueDualAudioPatch findLhdcv5EnqueueDualAudioPatch(const Image &im) {
   for (auto code : im.executable) {
     for (auto pc = code.start; code.contains(pc, 8); pc += 4) {
       if (word(pc) != 0x79400c08) continue;
-      const auto op = word(pc + 4);
+      // 退避やログのアドレス計算が間に入る版でも、同じ w8 のビット検査だけを採用する。
+      auto test = pc + 4;
+      for (; test - pc <= 12 * 4 && code.contains(test, 4); test += 4)
+        if (!preservesRegister(word(test), 8)) break;
+      if (test - pc > 12 * 4 || !code.contains(test, 4)) continue;
+      const auto op = word(test);
       if ((op & 0xfff8001f) != 0x37400008) continue;
-      const auto target = branchTarget(pc + 4, op);
+      const auto target = branchTarget(test, op);
       if (!code.contains(target, 4) ||
-          !reference(im, code, pc - 0x40, pc - 8, "btif_a2dp_source_enqueue_callback") ||
+          !reference(im, code, pc - 0x40, test - 8, "btif_a2dp_source_enqueue_callback") ||
           !reference(im, code, target, target + 0x40, "btif_a2dp_source_enqueue_callback_2nd")) continue;
       for (auto p = target; p <= target + 0x50 && code.contains(p, 4); p += 4) {
         if (word(p) != 0x12177908) continue;
         if (plan.instruction.pc) return {.conflict = true};
-        plan.instruction = {pc + 4, op, nop};
+        plan.instruction = {test, op, nop};
         break;
       }
     }

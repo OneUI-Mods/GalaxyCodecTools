@@ -47,7 +47,7 @@ struct Targets {
   std::array<Address, 3> isCodecOffloadingEnabled{};
   size_t isCodecOffloadingEnabledCount{};
   bool isCodecOffloadingEnabledConflict{};
-  // HAL 変換と一体化した入口は重複検出用に残し、単独の判定関数としては使わない。
+  // HAL 変換と一体化した入口は単独の判定関数として登録しない。
   bool offloadCheckInHalConfig{};
   bool hasSbcOffloadGate() const {
     return !isCodecOffloadingEnabledConflict && !offloadCheckInHalConfig && isCodecOffloadingEnabledCount > 0;
@@ -104,6 +104,8 @@ struct Targets {
 };
 
 bool isBluetooth(std::string_view name);
+// 分岐を含まない短い命令列で、指定した汎用レジスタの値を追跡する。
+bool preservesRegister(uint32_t op, unsigned reg);
 Image findImage();
 Address findLeAudioContextOverride(const Image &image);
 Address findLeAudioEncodingMetadata(const Image &image);
@@ -125,9 +127,19 @@ struct AptxAdaptiveTargets {
   Address btmVendorSpecificCommand{};
   // 再生経路の診断と LDAC の再試行用。必須フックの件数とマスクには含めない。
   Address btaAvOffloadRsp{}, btifA2dpOnStarted{}, a2dpTransportStartRequest{};
+  Address btaAvStartRejected{}, avdtStartReq{};
   Address halClientUpdateAudioConfig{}, halClientStartSession{};
+  bool halSehAidl{};
   uint32_t halTransportOff{}, halAudioTagOff{}, halTransportAudioTagOff{};
-  bool hasLdacLayout() const { return halTransportOff > 0 && halTransportAudioTagOff == 0x78; }
+  uint32_t halTransportAudioOff() const {
+    return halTransportAudioTagOff > halAudioTagOff ? halTransportAudioTagOff - halAudioTagOff : 0;
+  }
+  // SEH の共用体は先頭から、通常の AIDL は 8 バイト後からコーデック構成を格納する。
+  uint32_t halAudioCodecOff() const { return halSehAidl ? 0 : 8; }
+  bool hasLdacLayout() const {
+    return halTransportOff && halAudioTagOff >= 0x68 && halAudioTagOff <= 0x90 &&
+        (halTransportAudioOff() == 8 || halTransportAudioOff() == 16);
+  }
   uint32_t aptxAdFoundMask{}, aptxAdConflictMask{};
   static constexpr uint32_t halConfigBit = 1u << 13;
   bool hasHalConfig() const { return a2dpCodecToHalConfig && !(aptxAdConflictMask & halConfigBit); }

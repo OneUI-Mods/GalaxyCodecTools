@@ -140,6 +140,8 @@ internal class A2dpSymbols(private val loader: ClassLoader) {
 
     fun currentPeerCodec() = optionalMethod(A2dpTarget.STATUS.className, "isCurrentPeerCodec",
         java.lang.Boolean.TYPE, BluetoothDevice::class.java, Integer.TYPE, BluetoothCodecConfig::class.java)
+        ?: optionalMethod(A2dpTarget.STATUS.className, "isCurrentPeerCodec",
+            java.lang.Boolean.TYPE, BluetoothDevice::class.java, Integer.TYPE)
 
     fun currentPeerCodecCallers(): List<Executable> = listOfNotNull(codecPreference())
 

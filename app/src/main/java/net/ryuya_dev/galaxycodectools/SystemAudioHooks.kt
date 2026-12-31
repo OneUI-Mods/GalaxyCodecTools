@@ -80,10 +80,10 @@ internal class SystemAudioSymbols(private val loader: ClassLoader) {
         }.sortedWith(compareBy({ it.parameterCount }, { it.parameterTypes.joinToString { type -> type.name } }))
         if (available.isEmpty()) return null
         val scheduled = brokerMethod("hasScheduledA2dpConnection", java.lang.Boolean.TYPE,
-            BluetoothDevice::class.java, Integer.TYPE) ?: return null
+            BluetoothDevice::class.java, Integer.TYPE)
         available.forEach { it.isAccessible = true }
-        scheduled.isAccessible = true
-        A2dpRecovery(available, scheduled, loader.loadClass(BT_HELPER), btCodecHelper)
+        scheduled?.isAccessible = true
+        A2dpRecovery(available, scheduled, loader.loadClass(BROKER), loader.loadClass(BT_HELPER), btCodecHelper)
     }.getOrNull()
 
     fun sendMessage(): Method? {
@@ -213,10 +213,11 @@ private fun Class<*>.instanceField(name: String) = getDeclaredField(name).apply 
 private fun Class<*>.instanceField(name: String, expected: Class<*>) =
     instanceField(name).also { check(it.type == expected) }
 
-/** 解決できないメンバーがあれば、既存のミュート制御と独立に再登録だけを無効にする。 */
+/** 必須メンバーを解決できない場合は、既存のミュート制御と独立に再登録だけを無効にする。 */
 internal class A2dpRecovery(
     val availableMethods: List<Method>,
-    private val hasScheduled: Method,
+    private val hasScheduled: Method?,
+    broker: Class<*>,
     helper: Class<*>,
     private val btCodecHelper: BtHelperOffloadCodec? = null,
 ) {
@@ -230,9 +231,13 @@ internal class A2dpRecovery(
         check(Map::class.java.isAssignableFrom(it.type))
     }
     private val devicesLock = inventory.instanceField("mDevicesLock", Any::class.java)
-    private val brokerField = inventory.instanceField("mDeviceBroker", hasScheduled.declaringClass)
-    private val helperField = hasScheduled.declaringClass.instanceField("mBtHelper", helper)
-    private val offloadField = helper.instanceField("mIsBtOffloadEnabled", Integer.TYPE)
+    private val brokerField = inventory.instanceField("mDeviceBroker", broker)
+    private val helperField = broker.instanceField("mBtHelper", helper)
+    private val offloadField = try {
+        helper.instanceField("mIsBtOffloadEnabled", Integer.TYPE)
+    } catch (_: NoSuchFieldException) {
+        null
+    }
     // 設定変更からの呼び出しでは、補える引数が通知元の文字列だけの形式までを使う。
     private val configTarget = availableMethods.firstOrNull {
         it.parameterCount == 2 || (it.parameterCount == 3 && it.parameterTypes[1] == String::class.java)
@@ -262,8 +267,8 @@ internal class A2dpRecovery(
         val initialOffloadFormat = runCatching { btCodecHelper?.resolveOffloadFormat(helper, device) }.getOrNull()
         synchronized(lock) {
             val resolved = A2dpRecoveryPolicy.resolveCodec(trigger, profile, output, state,
-                connected = devices[key] != null, hasScheduled = hasScheduled.invoke(broker, device, profile) as Boolean,
-                codec = codec, offloadEnabled = offloadField.getInt(helper),
+                connected = devices[key] != null, hasScheduled = hasScheduled?.invoke(broker, device, profile) == true,
+                codec = codec, offloadEnabled = offloadField?.getInt(helper) ?: 0,
                 initialOffloadFormat = initialOffloadFormat) ?: return false
             when {
                 // 初回登録の再試行では、端末固有の中間引数をそのまま引き継ぐ。

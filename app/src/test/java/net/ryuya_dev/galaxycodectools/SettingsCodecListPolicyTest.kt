@@ -5,6 +5,35 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class SettingsCodecListPolicyTest {
+    // コンストラクタの消えた一覧クラスをインターフェースで再現する。
+    private interface ListStub
+    private class LegacyController {
+        fun convertCfgToBtnIndex(type: Int) = type
+        fun writeConfigurationValues(index: Int) = Unit
+    }
+    private class RadioDialog {
+        fun getRadioButtonGroupId() = 1
+    }
+
+    @Test fun skipsOnlyTheConstructorlessListWithVerifiedRadioDialog() {
+        fun detect(list: Class<*>, controller: Class<*>, dialog: Class<*>?) =
+            SettingsSymbols.hasLegacyRadioDialog(object : ClassLoader(javaClass.classLoader) {
+                override fun loadClass(name: String) = when (name.substringAfterLast('.')) {
+                    "BluetoothCodecListPreferenceController" -> list
+                    "BluetoothCodecDialogPreferenceController" -> controller
+                    "BluetoothCodecDialogPreference" -> dialog ?: throw ClassNotFoundException(name)
+                    else -> super.loadClass(name)
+                }
+            })
+        val stub = ListStub::class.java
+        val legacy = LegacyController::class.java
+        val radio = RadioDialog::class.java
+        assertEquals(true, detect(stub, legacy, radio))
+        assertEquals(false, detect(Any::class.java, legacy, radio))
+        assertEquals(false, detect(stub, Any::class.java, radio))
+        assertEquals(false, detect(stub, legacy, null))
+    }
+
     @Test fun lhdcNameFallbackFollowsTheFirmwareGeneration() {
         for (name in listOf("LHDC V5", "LHDCv5", "lhdc-V5", " LHDC  V5 ")) {
             assertEquals(11, SettingsCodecListPolicy.codecIndex(-1, name, lhdcV5Sw = true))

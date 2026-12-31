@@ -147,6 +147,17 @@ void checkSbcSetCodecConfig() {
       assert(t.foundMask == core.foundMask && t.conflictMask == core.conflictMask);
     };
     expect(true);
+    if (base % 16 == 0) {
+      // 同じ番号のベクトルレジスタに読み込んでも基準の汎用レジスタは変化しない。
+      const auto vectorLoad = 0x3dc00000u | ((base / 16) << 10) | (reg << 5) | reg;
+      f.code[lastArray + 1] = vectorLoad;
+      expect(true);
+      f.code[lastArray + 1] = vectorLoad | (31u << 5);
+      expect(false);
+      f.code[lastArray + 1] = vectorLoad ^ (1u << 22);
+      expect(false);
+      f.code[lastArray + 1] = add(base);
+    }
     f.code[first] |= 1u << 16;
     expect(false);
     f.code[first] ^= 1u << 16;
@@ -420,6 +431,23 @@ void checkLeAudioContextOverride() {
   f.code[head + 1] = nop;
   f.code[head + 2] = 0xa9bf7bfd;
   expect(start + 8);
+  // One UI 8.5 の通話判定は退避命令より前にある。隣の関数のフィールドは使わない。
+  f.used = head;
+  f.emit(0xd503245f);
+  f.emit(readCall);
+  f.emit(writeVoip);
+  f.emit(0xf800865e);
+  f.emit(paciasp);
+  f.emit(0xd100c3ff);
+  emitName(0);
+  expect(start);
+  f.code[head] = nop;
+  expect(start);
+  f.code[head] = 0xd4200020;
+  expect(start + 4);
+  f.code[head + 2] = ret;
+  expect(0);
+  f.code[head + 2] = writeVoip;
   f.emit(ret);
   f.emit(paciasp);
   f.emit(readCall);
@@ -915,10 +943,11 @@ void checkAidl16() {
   f.reference("IsCodecOffloadingEnabled");
   const auto merged = f.scan();
   assert(!merged.hasSbcOffloadGate() && merged.offloadCheckInHalConfig);
-  assert(merged.isCodecOffloadingEnabled[0] == start && !merged.conflictMask);
+  assert(!merged.isCodecOffloadingEnabled[0] && !merged.isCodecOffloadingEnabledCount && !merged.conflictMask);
   const auto ad = resolveAptxAdaptive(f.image(), merged);
-  assert(ad.a2dpCodecToHalConfig == start && !ad.hasHalConfig());
-  assert(ad.aptxAdConflictMask == AptxAdaptiveTargets::halConfigBit);
+  assert(ad.a2dpCodecToHalConfig == start && ad.hasHalConfig() && !ad.aptxAdConflictMask);
+  const auto reserved = resolveAptxAdaptive(f.image(), {.isCodecOffloadingEnabled = {start}});
+  assert(!reserved.hasHalConfig() && reserved.aptxAdConflictMask == AptxAdaptiveTargets::halConfigBit);
   Fixture separate;
   separate.emit(paciasp);
   separate.reference("IsCodecOffloadingEnabled");
@@ -927,6 +956,13 @@ void checkAidl16() {
   assert(separate.scan().hasSbcOffloadGate());
   separate.reference("IsCodecOffloadingEnabled");
   assert(!separate.scan().hasSbcOffloadGate());
+  assert(separate.scan().isCodecOffloadingEnabledCount == 1);
+  Fixture reversed;
+  reversed.emit(paciasp);
+  reversed.reference("IsCodecOffloadingEnabled");
+  reversed.reference("Unknown AAC channel_mode={}");
+  const auto inlineFirst = reversed.scan();
+  assert(inlineFirst.offloadCheckInHalConfig && !inlineFirst.isCodecOffloadingEnabledCount);
 }
 
 void checkPlaybackDiagnostics() {
@@ -940,6 +976,9 @@ void checkPlaybackDiagnostics() {
   };
   const auto response = function({"VS_HCI_START_A2DP_MEDIA successful", "Offload failed for subopcode= {}"});
   const auto started = function({"## ON A2DP STARTED ## peer {} p_av_start:{}"});
+  const auto rejected = function({"bta_av_start_rejected"});
+  const auto avdt = function({"AVDT_StartReq"});
+  function({"AVDT_StartReq failed for peer {} result:{}"});
   const auto pending = "unable to start stream: already pending";
   const auto busy = "unable to start stream: busy with pending command {}";
   function({pending, busy});
@@ -967,6 +1006,7 @@ void checkPlaybackDiagnostics() {
   for (bool delayed : {false, true}) {
     const auto t = resolveAptxAdaptive(f.image(), {}, delayed);
     assert(t.btaAvOffloadRsp == response && t.btifA2dpOnStarted == started);
+    assert(t.btaAvStartRejected == rejected && t.avdtStartReq == avdt);
     assert(t.a2dpTransportStartRequest == request && t.halClientUpdateAudioConfig == update);
     assert(t.halClientStartSession == session && !t.aptxAdConflictMask && !t.aptxAdFoundMask);
     assert(t.halTransportOff == 0x3c70 && t.halAudioTagOff == 0x78 && t.halTransportAudioTagOff == 0x80);
@@ -977,8 +1017,7 @@ void checkPlaybackDiagnostics() {
     assert(!t.halTransportOff && !t.halAudioTagOff && !t.halTransportAudioTagOff);
     f.code[index] ^= 1u << 10;
   }
-  // LDAC の品質タグを書き換えられるのは、実機で確認した配置だけ。
-  assert(!resolveAptxAdaptive(f.image(), {}).hasLdacLayout());
+  assert(resolveAptxAdaptive(f.image(), {}).hasLdacLayout());
   f.code[configLoad] -= 2u << 10;
   f.code[transportLoad + 2] -= 2u << 10;
   const Targets legacy{.create = 1, .inlineAptxHdPatch = 2, .inlineLc3Patch = 3,
@@ -1002,6 +1041,13 @@ void checkPlaybackDiagnostics() {
   assert(ambiguous.halClientStartSession == session);
   const auto reserved = resolveAptxAdaptive(f.image(), {.btaAvCoDisableCurrentCodec = response}, true);
   assert(!reserved.btaAvOffloadRsp && reserved.halClientStartSession == session && !reserved.aptxAdConflictMask);
+  const auto blocked = resolveAptxAdaptive(f.image(), {.create = rejected, .avdtSetconfigRsp = avdt});
+  assert(!blocked.avdtStartReq && !blocked.btaAvStartRejected);
+  const auto overlap = resolveAptxAdaptive(f.image(), {.sbcSetCodecConfig = rejected, .leAudioContextOverride = avdt});
+  assert(!overlap.avdtStartReq && !overlap.btaAvStartRejected && !overlap.aptxAdConflictMask);
+  function({"bta_av_start_rejected", "AVDT_StartReq"});
+  const auto conflict = resolveAptxAdaptive(f.image(), {});
+  assert(!conflict.avdtStartReq && !conflict.btaAvStartRejected && !conflict.aptxAdConflictMask);
 }
 
 void checkOneUi8PlaybackDiagnostics() {
@@ -1040,6 +1086,116 @@ void checkOneUi8PlaybackDiagnostics() {
   const auto conflict = resolveAptxAdaptive(f.image(), {});
   assert(!conflict.a2dpTransportStartRequest && !conflict.aptxAdConflictMask);
   assert(conflict.halClientUpdateAudioConfig == update && conflict.halClientStartSession == session);
+}
+
+void checkHalFamilies() {
+  constexpr auto aosp = "packages/modules/Bluetooth/system/audio_hal_interface/aidl/a2dp/client_interface_aidl.cc";
+  constexpr auto common = "packages/modules/Bluetooth/system/audio_hal_interface/aidl/client_interface_aidl.cc";
+  constexpr auto seh = "packages/modules/Bluetooth/system/audio_hal_interface/seh_aidl/a2dp/client_interface_aidl.cc";
+  constexpr auto commonSeh = "packages/modules/Bluetooth/system/audio_hal_interface/seh_aidl/client_interface_aidl.cc";
+  for (const bool legacy : {false, true}) {
+    Fixture f;
+    const auto scan = [&] { return resolveAptxAdaptive(f.image(), {}); };
+    auto client = [&](const char *file, const char *tag, bool session) {
+      const auto start = f.next();
+      f.emit(paciasp);
+      f.reference(file);
+      f.reference(tag);
+      f.reference(session ? "StartSession" : "UpdateAudioConfig");
+      f.reference(session ? "session started already" : "BluetoothAudioHal session has not started");
+      return start;
+    };
+    auto request = [&](const char *file, const char *tag) {
+      const auto start = f.next();
+      f.emit(paciasp);
+      f.reference(file);
+      f.reference(tag);
+      f.reference("StartRequest");
+      f.reference(legacy ? "A2DP_CTRL_CMD_START in progress" : "unable to start stream: already pending");
+      f.reference(legacy ? "busy in pending_cmd={}" : "unable to start stream: busy with pending command {}");
+      return start;
+    };
+    request("aidl", "BTAudioA2dpAIDL");
+    const auto plainUpdate = client(legacy ? common : aosp, "BTAudioClientAIDL", false);
+    f.emit(0xf9403808);
+    f.emit(0xaa0103f5);
+    f.emit(0x910003f4);
+    f.emit(0x39402108);
+    f.emit(0xb94072ac);
+    const auto plainSession = client(legacy ? common : aosp, "BTAudioClientAIDL", true);
+    f.emit(0xaa0003f3);
+    f.emit(0xf9403a68);
+    f.emit(0xb9408109);
+    const auto plain = scan();
+    assert(plain.halClientUpdateAudioConfig == plainUpdate && plain.halClientStartSession == plainSession);
+    assert(!plain.halSehAidl && plain.halTransportOff == 0x70 && plain.halAudioTagOff == 0x70);
+    assert(plain.hasLdacLayout() && plain.halTransportAudioOff() == 16);
+    const auto transport = request(legacy ?
+        "packages/modules/Bluetooth/system/audio_hal_interface/seh_aidl/a2dp_encoding_aidl.cc" :
+        "packages/modules/Bluetooth/system/audio_hal_interface/seh_aidl/a2dp/a2dp_encoding_aidl.cc",
+        legacy ? "BTAudioA2dpAIDL" : "BTAudioA2dpSehAIDL");
+    const auto file = legacy ? commonSeh : seh;
+    const auto tag = legacy ? "BTAudioClientAIDL" : "BTAudioClientSehAIDL";
+    if (!legacy) {
+      client(commonSeh, tag, false);
+      client(commonSeh, tag, true);
+    }
+    const auto update = client(file, tag, false);
+    f.emit(0xf9403400);
+    const auto gap = f.used;
+    for (int i = 0; i < 5; ++i) f.emit(0xd503201f);
+    f.emit(0x39402008);
+    f.emit(0xb940682c);
+    const auto partial = scan();
+    assert(partial.halClientUpdateAudioConfig == update && !partial.hasLdacLayout());
+    const auto start = client(file, tag, true);
+    f.emit(0xaa0003f3);
+    if (legacy) {
+      f.emit(0x34000068); // エラー時の復帰を飛び越えて正常経路へ進む。
+      f.emit(0xa9414ff4);
+      f.emit(0xd65f03c0);
+    }
+    f.emit(legacy ? 0xf8468268 : 0xf9403668);
+    f.emit(0xb9407909);
+    const auto selected = scan();
+    assert(selected.halSehAidl && selected.a2dpTransportStartRequest == transport);
+    assert(selected.halClientUpdateAudioConfig == update && selected.halClientStartSession == start);
+    assert(selected.hasLdacLayout() && selected.halTransportOff == 0x68 && selected.halAudioTagOff == 0x68);
+    assert(selected.halTransportAudioTagOff == 0x78 && !selected.aptxAdConflictMask);
+    for (auto clobber : {0x52800000u, 0xaa0103e0u, 0xa94003e1u, 0x14000001u, 0x34000009u, 0x39400009u,
+                         0xf8228020u, 0xd53bd041u}) {
+      f.code[gap] = clobber;
+      assert(!scan().hasLdacLayout());
+    }
+    // オフセット 0 の別候補を、後続の有効な候補で上書きしない。
+    f.code[gap - 1] = 0xf9400008;
+    f.code[gap] = 0x39402109;
+    f.code[gap + 1] = 0xf9403400;
+    assert(!scan().hasLdacLayout());
+    f.code[gap - 1] = 0xf9403400;
+    f.code[gap + 1] = 0xd503201f;
+    f.code[gap] = 0xd503201f;
+    std::swap(f.code[gap + 5], f.code[gap + 6]);
+    assert(!scan().hasLdacLayout());
+    std::swap(f.code[gap + 5], f.code[gap + 6]);
+    client(file, tag, true);
+    const auto ambiguous = scan();
+    assert(!ambiguous.halClientStartSession && !ambiguous.hasLdacLayout() && !ambiguous.aptxAdConflictMask);
+  }
+  Fixture f;
+  f.emit(paciasp);
+  f.reference("bta_av_start_rejected");
+  f.reference("AVDT_StartReq");
+  const auto duplicate = resolveAptxAdaptive(f.image(), {});
+  assert(!duplicate.btaAvStartRejected && !duplicate.avdtStartReq);
+  const auto session = f.next();
+  f.emit(paciasp);
+  f.reference(commonSeh);
+  f.reference("BTAudioClientSehAIDL");
+  f.reference("StartSession");
+  f.reference("session started already");
+  const auto commonOnly = resolveAptxAdaptive(f.image(), {});
+  assert(commonOnly.halSehAidl && commonOnly.halClientStartSession == session && !commonOnly.hasLdacLayout());
 }
 
 void checkScheduledHal() {
@@ -2324,6 +2480,7 @@ int main() {
   checkScheduledHal();
   checkPlaybackDiagnostics();
   checkOneUi8PlaybackDiagnostics();
+  checkHalFamilies();
   checkSourceRegistration();
   checkSourceSepBranches();
   checkSourceRegistrationFailures();
