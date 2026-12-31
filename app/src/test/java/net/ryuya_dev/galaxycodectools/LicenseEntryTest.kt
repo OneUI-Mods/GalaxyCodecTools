@@ -7,6 +7,23 @@ import org.junit.Test
 import java.io.File
 
 class LicenseEntryTest {
+    @Test fun aospEncoderHasSearchableAttributionAndFullLicense() {
+        val entry = licenseCatalog("") { File("src/main/assets", it).readText() }.single { it.matches("lhdcv5") }
+        assertEquals("AOSP LHDC v5 Encoder (Rust)", entry.title)
+        assertEquals("Apache License 2.0", entry.license)
+        assertTrue(entry.matches("android open source project") && entry.matches("Rust"))
+        assertTrue(entry.read().contains("Copyright (C) 2025 The Android Open Source Project"))
+        assertTrue(entry.read().contains("END OF TERMS AND CONDITIONS"))
+        assertTrue(File("src/main/cpp/third_party/lhdcv5/NOTICE").readText().contains(entry.note))
+    }
+
+    @Test fun kissFftNoticeIsIncludedVerbatim() {
+        val fft = licenseCatalog("") { File("src/main/assets", it).readText() }.single { it.matches("Borgerding") }
+        assertEquals("BSD-3-Clause", fft.license)
+        val source = File("src/main/cpp/third_party/lhdcv5/src/kiss_fft.rs").readText()
+        assertEquals(source.substringAfter("/*").substringBefore("*/").trim(), fft.read().trim())
+    }
+
     @Test fun searchMatchesLibrariesAndCreditNotesWithoutReadingBodies() {
         val read = { error("検索時に本文を読み込んでいます") }
         val library = licenseCatalog("") { read() }.single { it.id == "org.luckypray:dexkit" }

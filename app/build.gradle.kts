@@ -34,8 +34,8 @@ android {
         applicationId = "net.ryuya_dev.galaxycodectools"
         minSdk = 34
         targetSdk = 37
-        versionCode = 87
-        versionName = "0.3.46"
+        versionCode = 88
+        versionName = "0.3.47"
         buildConfigField("String", "COMPANION_MODULE_ID", "\"${companionProperties.getProperty("id")}\"")
         buildConfigField("String", "COMPANION_VERSION_NAME", "\"${companionProperties.getProperty("version")}\"")
         buildConfigField("int", "COMPANION_VERSION_CODE", companionProperties.getProperty("versionCode").toInt().toString())
@@ -157,4 +157,25 @@ dependencies {
     compileOnly("io.github.libxposed:api:102.0.0")
     implementation("io.github.libxposed:service:102.0.0")
     testImplementation("junit:junit:4.13.2")
+}
+
+val rustOutput = layout.buildDirectory.dir("rust")
+val buildLhdcv5Encoder = tasks.register<Exec>("buildLhdcv5Encoder") {
+    val source = file("src/main/cpp/third_party/lhdcv5")
+    val cargoBin = File(System.getProperty("user.home"), ".cargo/bin")
+    val path = System.getenv("PATH").orEmpty().split(File.pathSeparator).filter(String::isNotBlank)
+    val search = (path + cargoBin.absolutePath).distinct()
+    val cargo = search.map { File(it, "cargo") }.firstOrNull { it.canExecute() && it.isFile }
+        ?: error("Cargo が見つかりません。Rust と aarch64-linux-android ターゲットを追加してください。")
+    workingDir(source)
+    environment("PATH", search.joinToString(File.pathSeparator))
+    inputs.files(source.resolve("Cargo.toml"), source.resolve("Cargo.lock"), source.resolve(".cargo/config.toml"))
+    inputs.files(fileTree(source.resolve("src")) { include("**/*.rs") })
+    outputs.file(rustOutput.map { it.file("aarch64-linux-android/release/liblhdcv5_encoder_rust.a") })
+    commandLine(cargo, "build", "--release", "--offline", "--locked", "--target", "aarch64-linux-android",
+        "--target-dir", rustOutput.get().asFile)
+}
+
+tasks.configureEach {
+    if (name.startsWith("configureCMake") || name.startsWith("buildCMake")) dependsOn(buildLhdcv5Encoder)
 }

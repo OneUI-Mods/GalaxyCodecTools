@@ -1,12 +1,12 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(codec_tests LANGUAGES CXX)
+project(codec_tests LANGUAGES C CXX)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 # ホスト側でのみ実行する。Android アプリにはテスト用コードを含めない。
 enable_testing()
 find_package(JNI REQUIRED)
 set(native_dir ../../main/cpp)
-foreach(test IN ITEMS AptxAdaptiveCodecTest AptxLlCodecTest AvdtTransientRetryTest ElfScannerTest Lhdcv5RuntimePatchTest
+foreach(test IN ITEMS AptxAdaptiveCodecTest AptxLlCodecTest Lhdcv5SoftwareCodecTest AvdtTransientRetryTest ElfScannerTest Lhdcv5RuntimePatchTest
         SbcXqCodecTest SinkCodecTest AacLatmParserTest AacSinkDecoderTest)
     add_executable(${test} ${test}.cpp)
     target_include_directories(${test} PRIVATE ${native_dir})
@@ -29,3 +29,23 @@ target_include_directories(AacSinkDecoderTest PRIVATE fakes)
 if(GCT_S26_JNI)
     add_test(NAME Lhdcv5SnapdragonTest COMMAND Lhdcv5RuntimePatchTest "${GCT_S26_JNI}")
 endif()
+
+# 実際のエンコーダーを使い、生成物をテストのビルドディレクトリに閉じ込める。
+find_program(CARGO cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+set(lhdc_dir "${CMAKE_CURRENT_SOURCE_DIR}/${native_dir}/third_party/lhdcv5")
+set(rust_archive "${CMAKE_BINARY_DIR}/rust/release/liblhdcv5_encoder_rust.a")
+file(GLOB_RECURSE rust_sources CONFIGURE_DEPENDS "${lhdc_dir}/src/*.rs")
+add_custom_command(OUTPUT "${rust_archive}"
+    COMMAND "${CARGO}" build --offline --release --locked --target-dir "${CMAKE_BINARY_DIR}/rust"
+    WORKING_DIRECTORY "${lhdc_dir}"
+    DEPENDS ${rust_sources} "${lhdc_dir}/Cargo.toml" "${lhdc_dir}/Cargo.lock" "${lhdc_dir}/.cargo/config.toml"
+    VERBATIM)
+add_custom_target(lhdc_rust DEPENDS "${rust_archive}")
+add_library(lhdc_sw STATIC ${native_dir}/Lhdcv5SoftwareCodec.cpp ${lhdc_dir}/src/lhdcv5BT_enc.c)
+add_dependencies(lhdc_sw lhdc_rust)
+target_include_directories(lhdc_sw PRIVATE ${lhdc_dir}/include)
+target_compile_features(lhdc_sw PRIVATE cxx_std_20)
+target_compile_options(lhdc_sw PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>")
+target_link_libraries(lhdc_sw PUBLIC "${rust_archive}" ${CMAKE_DL_LIBS})
+target_link_libraries(SinkCodecTest PRIVATE lhdc_sw)
+target_link_libraries(Lhdcv5SoftwareCodecTest PRIVATE lhdc_sw)

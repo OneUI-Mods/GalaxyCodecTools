@@ -215,6 +215,11 @@
     <string name="adaptive_hits">aptX Adaptive · izin verilen %1$s · HAL yapılandırma %2$s · offload başlangıç %3$s</string>
     <string name="lossless_hits">aptX Adaptive 44,1 kHz · HAL yapılandırmaları %1$s · Son hız %2$s Hz (QHS kapalı, standart BR/EDR)</string>
     <string name="unlock_hd">Desteklenen cihazlarda 24 bit ses oynatın.</string>
+    <string name="lhdc_beta">LHDC v5 (Beta)</string>
+    <string name="lhdc_missing">Bu cihazın donanım yazılımında yerleşik LHDC v5 desteği yok. Yerleşik destek One UI 9.0 ve sonraki sürümlerde sunulur.</string>
+    <string name="lhdc_beta_warning">Bu cihazda yerleşik LHDC v5 kodlayıcısı olmadığı için ses, uygulamayla birlikte gelen açık kaynaklı AOSP kodlayıcısıyla yazılımsal olarak kodlanır.\n\nBu beta özellik henüz gerçek bir cihazda denenmedi. Ses kesilebilir, pil tüketimi artabilir ve Bluetooth bağlantısı kararsız hâle gelebilir. Bazı alıcılar uyumlu olmayabilir.\n\nEtkinleştirdikten sonra Bluetooth’u kapatıp tekrar açın veya cihazı yeniden başlatın.</string>
+    <string name="lhdc_beta_enable">Etkinleştir</string>
+    <string name="lhdc_beta_diagnostics">LHDC v5 (Beta) · %1$s · %2$s Hz · %3$s kare kodlandı</string>
     <string name="unlock_lhdc">Yerleşik yazılım kodlayıcıyı kullanın.</string>
     <string name="lhdc_bitrate_title">LHDC v5 bit hızı</string>
     <string name="lhdc_bitrate_hint">Alıcı gerçek bit hızını sınırlayabilir.</string>

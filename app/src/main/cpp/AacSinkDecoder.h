@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AacLatmParser.h"
+#include "BtHdr.h"
 #include <cstddef>
 #include <cstdint>
 
@@ -13,14 +14,6 @@ struct AacSinkDiagSnapshot {
 
 AacSinkDiagSnapshot aacSinkDiagSnapshot() noexcept;
 
-struct BtHdr {
-  uint16_t event;
-  uint16_t len;
-  uint16_t offset;
-  uint16_t layer_specific;
-  uint8_t data[];
-};
-
 using DecodedDataCallback = void (*)(uint8_t *, uint32_t);
 struct A2dpDecoderInterface {
   bool (*decoder_init)(DecodedDataCallback);
@@ -31,7 +24,6 @@ struct A2dpDecoderInterface {
   void (*decoder_configure)(const uint8_t *);
 };
 
-static_assert(offsetof(BtHdr, data) == 8);
 static_assert(sizeof(A2dpDecoderInterface) == 48);
 
 const A2dpDecoderInterface *aacSinkDecoderInterface() noexcept;

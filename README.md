@@ -2,7 +2,7 @@
 
 **日本語** | [English](README.en.md) | [한국어](docs/README.ko.md) | [简体中文](docs/README.zh-CN.md) | [繁體中文](docs/README.zh-TW.md) | [Русский](docs/README.ru.md) | [Português (BR)](docs/README.pt-BR.md) | [Bahasa Indonesia](docs/README.id.md) | [Türkçe](docs/README.tr.md) | [Español](docs/README.es.md)
 
-**最新版 `v0.3.42`**
+**最新版 `v0.3.47`**
 
 Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Bluetooth オーディオコーデックを解放・拡張するためのアプリ（Vector モジュール）です。  
 **aptX HD / aptX Adaptive / aptX Lossless / LHDC v5 / Opus / SBC XQ** の利用や、Galaxy を **Bluetooth スピーカー（受信側）** として使うことができます。
@@ -13,7 +13,9 @@ Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Blue
 
 - **制限されている送信コーデックを解放**: `aptX HD` / `LHDC v5` / `Opus` を有効にし、純正の `SBC / AAC / aptX / LDAC / SSC` とあわせて利用可能にします。
 - **「オーディオ制御」タブ（アプリ内ライブ切替）**: 開発者向けオプションを行き来せずに、接続中の A2DP コーデック・サンプルレート・ビット深度・チャンネルモード・LDAC 音質・LHDC v5 ビットレート・SBC XQ・低遅延モード（LL / ULL）、および LE Audio の機器別オン／オフ・再生プロファイル／出力構成・ゲームモードをアプリ内でリアルタイムに確認・変更できます（OS 設定とも双方向同期）。
-- **LHDC v5 拡張（Android 17 / One UI 9 ランタイムパッチ＆ビットレート選択）**:
+- **LHDC v5 拡張**
+  - One UI 7.0 / 8.0 / 8.5 など純正 LHDC v5 がない環境では、**LHDC v5 (Beta)** でアプリ内蔵の AOSP Rust エンコーダーを試せます。既定はオフです。警告を確認して有効にした後、Bluetooth を一度オフにしてからオンにするか、端末を再起動してください。
+  - Beta は非可逆のソフトウェア処理で、実機での再生は未検証です。音途切れ、電池消費の増加、動作の不安定化が起きる場合があります。純正 LHDC v5 を搭載した端末では Beta は動作しません。
   - Android 17 / One UI 9 環境の Samsung 内蔵 LHDC v5 エンコーダーで発生する再生不能・異常終了に対し、ARM64 命令パターン検証に基づく安全なランタイムパッチ（オーバーフロー検査・SEH コーデック設定・デュアルオーディオキュー補正）を自動適用します。
   - 「オーディオ制御」タブから **自動（Auto） / 500 kbps / 900 kbps / 1000 kbps** のビットレートを選択できます（接続先の制限により実効値が下回る場合があります）。
 - **SBC XQ 拡張（Dual Channel・最大 EDR 3M 上限）**:
@@ -51,7 +53,7 @@ Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Blue
 | **aptX Lossless** | ✅ | — | 専用 | Companion ＋ QHS オン（通常は再起動不要でライブ適用） | **44.1 kHz 専用**。5/6 GHz Wi-Fi（または Wi-Fi オフ）と対応イヤホンが必要 |
 | **aptX Adaptive** | ✅ | — | 専用 | Companion（通常は再起動不要でライブ適用） | 44.1 / 48 / 96 kHz（24-bit）。低遅延（LL/ULL）は 48 kHz 専用 |
 | **aptX HD** | ✅ | — | ✅ | アプリのみ | SW / HW オフロード両対応 |
-| **LHDC v5** | ✅ | — | — | アプリのみ | 内蔵エンコーダーを解放。Android 17 / One UI 9 ランタイムパッチ＆ビットレート選択（Auto / 500 / 900 / 1000 kbps）対応 |
+| **LHDC v5** | ✅ | — | — | アプリのみ | One UI 9 以降は純正、7.0 / 8.0 / 8.5 は内蔵ソフトウェア版（Beta）。自動 / 500 / 900 / 1000 kbps |
 | **Opus (A2DP)** | ✅ | ✅ | — | アプリのみ | 送受信どちらも対応 |
 | **LDAC** | ✅（純正） | — | ✅（任意） | アプリのみ（※） | ※全音質でのオフロードは Companion 導入を推奨（初期設定オフ） |
 | **AAC** | ✅（純正） | ✅ | ✅ | アプリのみ | iPhone / Mac からの高音質受信に対応 |
@@ -134,6 +136,8 @@ Snapdragon 搭載の Samsung Galaxy で、純正では制限されている Blue
 - **非対応項目**: TWS+（旧左右独立 2 リンク）、モノラル専用機器、aptX Adaptive の SW エンコード／A2DP Sink 受信、LC3Q（ADSP デコーダーのみで送信エンコード非対応）。
 
 ### ビルド・テスト
+Rust と Cargo が必要です。初回に `rustup target add aarch64-linux-android` で Android 用の標準ライブラリを用意してください。Gradle が CMake の前に外部クレートなしでエンコーダーをオフラインビルドします。出典とライセンスは [NOTICE](app/src/main/cpp/third_party/lhdcv5/NOTICE) に記載しています。
+
 APK ビルド時に Android NDK で Companion モジュールを生成して内蔵します。単体 ZIP は `bash companion/build_companion.sh` で `artifacts/` に出力できます。  
 署名付きビルドには環境変数 `GALAXY_CODEC_SIGNING_PROPERTIES` にリポジトリ外の署名プロパティファイルを指定してください。
 
@@ -141,7 +145,13 @@ APK ビルド時に Android NDK で Companion モジュールを生成して内�
 ./gradlew -Pkotlin.incremental=false :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
 ```
 
-C++ 単体テスト（`AptxAdaptiveCodecTest` / `AptxLlCodecTest` / `SbcXqCodecTest` / `Lhdcv5RuntimePatchTest` / `AvdtTransientRetryTest` / `ElfScannerTest` / `SinkCodecTest` / `AacLatmParserTest` / `AacSinkDecoderTest`）は `app/src/test/cpp` にあります。
+C++ 単体テスト（`AptxAdaptiveCodecTest` / `AptxLlCodecTest` / `AptxLlLegacyTest` / `Lhdcv5SoftwareCodecTest` / `SbcXqCodecTest` / `Lhdcv5RuntimePatchTest` / `AvdtTransientRetryTest` / `ElfScannerTest` / `SinkCodecTest` / `AacLatmParserTest` / `AacSinkDecoderTest`）は `app/src/test/cpp` にあります。`Lhdcv5SoftwareCodecTest` ではホスト用の Rust ライブラリをリンクし、正弦波の PCM から A2DP パケットを生成して検査します。
+
+```bash
+cmake -S app/src/test/cpp -B app/build/host-tests
+cmake --build app/build/host-tests
+ctest --test-dir app/build/host-tests --output-on-failure
+```
 
 </details>
 

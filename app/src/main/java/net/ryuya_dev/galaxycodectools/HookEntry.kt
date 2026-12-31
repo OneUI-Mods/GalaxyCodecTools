@@ -106,6 +106,9 @@ internal class NativeBridge(val loader: ClassLoader) {
             Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
             Boolean::class.javaPrimitiveType, Int::class.javaPrimitiveType)
     } else null
+    private val configureLhdcv5Beta = runCatching {
+        bindings.getMethod("configureLhdcv5Beta", Boolean::class.javaPrimitiveType)
+    }.getOrNull()
     private val configureAptxLl = runCatching {
         bindings.getMethod("configureAptxLl", Boolean::class.javaPrimitiveType)
     }.getOrNull()
@@ -180,6 +183,8 @@ internal class NativeBridge(val loader: ClassLoader) {
         setSbcXqMode(if (s.sbcXqActive) s.sbcXqMode else SbcXqMode.OFF)
         runCatching { configureAdaptive?.invoke(null, s.masterEnabled && s.unlockAptxAdaptive) }
             .onFailure { hookWarning("configureAptxAdaptive", it) }
+        runCatching { configureLhdcv5Beta?.invoke(null, s.masterEnabled && s.unlockLhdcv5Beta) }
+            .onFailure { hookWarning("configureLhdcv5Beta", it) }
         runCatching { configureAptxLl?.invoke(null, s.masterEnabled && s.unlockAptxLl) }
             .onFailure { hookWarning("configureAptxLl", it) }
         runCatching { configureLowLatency?.invoke(null, s.lowLatencyEnabled) }

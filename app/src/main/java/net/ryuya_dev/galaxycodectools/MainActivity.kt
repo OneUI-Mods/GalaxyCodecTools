@@ -64,6 +64,24 @@ internal fun needsBluetoothToggleForAptxLl(settings: CodecSettings, report: Snap
     report.updatedAt > 0 && settings.masterEnabled && settings.unlockAptxLl &&
         report.status["aptx_ll_ready"] == "1" && 10 !in CodecEvidence.from(report).supported
 
+// 初回報告までは OS 世代で仮表示し、探索後はファームウェアの実測値を優先する。
+internal fun Snapshot.lhdcv5Ui(sdk: Int): Lhdcv5Ui {
+    val measured = CodecPolicy.measuredLhdcv5Gate(nativeStatus)
+    val stock = measured ?: (sdk >= 37)
+    val sink = status["sink_sbc_idx"]?.toIntOrNull()?.takeIf { it >= 0 }
+    // Android 15 にも Sink SBC が 12 の機種がある。番号だけで対応とは判定しない。
+    val unavailable = measured != null && (status["rva_loop_patch"] == "0x0" || (sink != null && sink < 12))
+    return Lhdcv5Ui(stock, !stock && sdk >= 36 && !unavailable)
+}
+
+internal data class Lhdcv5Ui(val stock: Boolean, val betaAvailable: Boolean) {
+    fun enabled(settings: CodecSettings) =
+        if (stock) settings.unlockLhdcv5 else betaAvailable && settings.unlockLhdcv5Beta
+
+    fun confirmBeta(settings: CodecSettings) =
+        if (betaAvailable && settings.masterEnabled) settings.copy(unlockLhdcv5Beta = true) else settings
+}
+
 private val Snapshot.crashGuardActive get() =
     status["state"] == "crash_guard" || settingsState == "crash_guard" || systemState == "crash_guard"
 
@@ -75,7 +93,8 @@ internal val LiveAudioState.inlineA2dpSetting: A2dpSetting?
         // 旧世代の端末では番号 7 は SSC、番号 5 は LC3 の場合がある。
         return when {
             current.index == 0 -> A2dpSetting.SBC_XQ
-            current.index == 7 && !current.name.contains("SSC", ignoreCase = true) -> A2dpSetting.LHDC_BITRATE
+            current.index == 11 || (current.index == 7 && !current.name.contains("SSC", ignoreCase = true) &&
+                SettingsCodecListPolicy.codecIndex(current.extendedId, current.name) != 8) -> A2dpSetting.LHDC_BITRATE
             current.index == 5 && !current.name.contains("LC3", ignoreCase = true) -> A2dpSetting.LATENCY
             else -> null
         }
@@ -421,8 +440,28 @@ class MainActivity : AppCompatActivity() {
         unlock.divider()
         val qhs = unlock.toggle(getString(R.string.qhs_switch), R.string.qhs_summary, false)
         unlock.divider()
-        unlock.toggle("LHDC v5", R.string.unlock_lhdc, settings.unlockLhdcv5, singleLineHint = true) {
+        val stockLhdc = unlock.childColumn()
+        stockLhdc.toggle("LHDC v5", R.string.unlock_lhdc, settings.unlockLhdcv5, singleLineHint = true) {
             save(settings.copy(unlockLhdcv5 = it))
+        }
+        val betaLhdc = unlock.childColumn()
+        val betaSwitch = betaLhdc.toggle(getString(R.string.lhdc_beta), R.string.lhdc_missing, settings.unlockLhdcv5Beta)
+        val unavailable = betaLhdc.label(getString(R.string.status_unsupported))
+        betaSwitch.setOnCheckedChangeListener { button, on ->
+            if (on == settings.unlockLhdcv5Beta) return@setOnCheckedChangeListener
+            if (!on) {
+                save(settings.copy(unlockLhdcv5Beta = false))
+                return@setOnCheckedChangeListener
+            }
+            // 戻る操作やダイアログ外のタップでも、確定前に設定が変わらないようにする。
+            button.isChecked = false
+            MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.lhdc_beta)
+                .setMessage(R.string.lhdc_beta_warning)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.lhdc_beta_enable) { _, _ ->
+                    save(store.snapshot().lhdcv5Ui(Build.VERSION.SDK_INT).confirmBeta(settings))
+                }.show()
         }
         unlock.divider()
         unlock.toggle("Opus (A2DP)", R.string.unlock_opus, settings.unlockOpus, singleLineHint = true) {
@@ -585,6 +624,12 @@ class MainActivity : AppCompatActivity() {
             updateLeAudio(available)
             updateCalls(available)
             updateCodecs(available)
+            val lhdcUi = report.lhdcv5Ui(Build.VERSION.SDK_INT)
+            stockLhdc.isVisible = lhdcUi.stock
+            betaLhdc.isVisible = !lhdcUi.stock
+            unavailable.isVisible = !lhdcUi.betaAvailable
+            betaSwitch.isChecked = settings.unlockLhdcv5Beta
+            betaSwitch.isEnabled = available && (lhdcUi.betaAvailable || settings.unlockLhdcv5Beta)
             updateTuning(available)
             updatePriority(available, qualcommBluetooth)
             updateSink(available)
@@ -870,8 +915,9 @@ class MainActivity : AppCompatActivity() {
                 fun editable(section: LinearLayout) = current.masterEnabled && (section !== active || liveEnabled)
                 sbcModes.bind(SbcXqMode.entries, current.sbcXqMode, editable(sbc))
                 sbcSummary.setText(sbcXqOption(current.sbcXqMode).second)
-                lhdc.isVisible = active === lhdc || current.unlockLhdcv5
-                bitrates.bind(LhdcBitrate.entries, current.lhdcBitrate, editable(lhdc) && current.unlockLhdcv5)
+                val lhdcEnabled = report.lhdcv5Ui(Build.VERSION.SDK_INT).enabled(current)
+                lhdc.isVisible = active === lhdc || lhdcEnabled
+                bitrates.bind(LhdcBitrate.entries, current.lhdcBitrate, editable(lhdc) && lhdcEnabled)
                 lowLatency.isChecked = current.lowLatencyMode
                 ultraPanel.isVisible = current.lowLatencyMode
                 ultraLowLatency.isChecked = qualcommBluetooth && current.ultraLowLatencyMode
@@ -1289,17 +1335,27 @@ class MainActivity : AppCompatActivity() {
             entries.count { it.category == Category.STOCK_ENHANCEABLE }, entries.count { it.category == Category.UNSUPPORTED }),
             M.style.TextAppearance_Material3_TitleSmall, androidx.appcompat.R.attr.colorPrimary)
         val note = content.label("")
+        var updateLhdc: (Boolean) -> Unit = {}
         val panels = entries.associateWith { entry ->
             val panel = card()
             val header = panel.row()
             header.label(domainLabel(entry.domain), M.style.TextAppearance_Material3_LabelLarge,
                 androidx.appcompat.R.attr.colorPrimary).layoutParams = LayoutParams(0, -2, 1f)
             val badge = header.label("")
-            panel.label(entry.name, M.style.TextAppearance_Material3_TitleLarge, M.attr.colorOnSurface)
-                .isAccessibilityHeading = true
+            val title = panel.label(entry.name, M.style.TextAppearance_Material3_TitleLarge, M.attr.colorOnSurface)
+            title.isAccessibilityHeading = true
             val specs = entry.specs { getString(R.string.bitrate_limit, it) }
-            panel.label(specs, M.style.TextAppearance_Material3_BodyMedium, androidx.appcompat.R.attr.colorPrimary)
-            panel.section(R.string.stock_label, entry.stock)
+            val details = panel.label(specs, M.style.TextAppearance_Material3_BodyMedium, androidx.appcompat.R.attr.colorPrimary)
+            val stock = panel.section(R.string.stock_label, entry.stock)
+            if (entry.index == 7 && entry.domain == CodecDomain.A2DP) {
+                val betaSpecs = entry.copy(bitrate = "ABR / 500 / 900 / 1000", sampleRate = "44.1 / 48 / 96 / 192",
+                    depth = "16 / 24").specs { getString(R.string.bitrate_limit, it) }
+                updateLhdc = { native ->
+                    title.text = if (native) entry.name else getString(R.string.lhdc_beta)
+                    stock.setText(if (native) entry.stock else R.string.lhdc_missing)
+                    details.text = if (native) specs else betaSpecs
+                }
+            }
             panel.section(if (entry.category == Category.UNSUPPORTED) R.string.reason else R.string.change_label, entry.change)
             (panel.parent as View) to badge
         }
@@ -1320,6 +1376,7 @@ class MainActivity : AppCompatActivity() {
         }
         update = { report ->
             val props = report.deviceProperties()
+            updateLhdc(report.lhdcv5Ui(Build.VERSION.SDK_INT).stock)
             profiles.text = profileSummary(report, props)
             note.text = getString(if (CodecDomain.entries.all { CodecCatalog.waiting(it, report) })
                 R.string.no_data else R.string.evidence)
@@ -2040,6 +2097,16 @@ class MainActivity : AppCompatActivity() {
                 appendLine(getString(lossless, data["aptx_ad_lossless_hits"] ?: "—",
                     data["aptx_ad_rate"]?.takeUnless { it == "0" } ?: "—"))
                 appendLine("aptX HD  ${data["aptx_hd_hits"] ?: "—"}   LHDC v5  ${data["lhdcv5_hits"] ?: "—"}")
+                if (!report.lhdcv5Ui(Build.VERSION.SDK_INT).stock) {
+                    val state = when {
+                        !settings.masterEnabled || !settings.unlockLhdcv5Beta -> R.string.disabled
+                        !CodecPolicy.lhdcv5SoftwareReady(report.nativeStatus) -> R.string.missing
+                        11 !in report.a2dpEvidence.supported -> R.string.restart
+                        else -> R.string.installed
+                    }
+                    appendLine(getString(R.string.lhdc_beta_diagnostics, getString(state),
+                        data["lhdcv5_sw_rate"] ?: "—", data["lhdcv5_sw_frames"] ?: "—"))
+                }
                 appendLine("Opus  ${data["opus_hits"] ?: "—"}")
                 appendLine(getString(R.string.sink_aac_hits, data["sink_aac_hits"] ?: "—"))
                 appendLine(getString(R.string.sink_aac_decoder_hits, data["sink_aac_decoder_hits"] ?: "—"))
@@ -2148,9 +2215,9 @@ class MainActivity : AppCompatActivity() {
         addView(it, -2, -2)
     }
 
-    private fun LinearLayout.section(heading: Int, description: Int) {
+    private fun LinearLayout.section(heading: Int, description: Int): TextView {
         label(getString(heading), M.style.TextAppearance_Material3_LabelLarge, M.attr.colorOnSurface)
-        label(getString(description))
+        return label(getString(description))
     }
 
     private fun LinearLayout.reportText() = label("").apply {

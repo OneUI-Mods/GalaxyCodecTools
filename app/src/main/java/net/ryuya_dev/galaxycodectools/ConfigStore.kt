@@ -154,6 +154,7 @@ internal fun readCodecSettings(
     unlockAptxAdaptive = getBoolean("unlockAptxAdaptive", false),
     unlockAptxHd = getBoolean("unlockAptxHd", true),
     unlockLhdcv5 = getBoolean("unlockLhdcv5", true),
+    unlockLhdcv5Beta = getBoolean("unlockLhdcv5Beta", false),
     lhdcBitrate = LhdcBitrate.entries.find { it.name == lhdcBitrateName } ?: LhdcBitrate.AUTO,
     unlockOpus = getBoolean("unlockOpus", false),
     a2dpSinkMode = getBoolean("a2dpSinkMode", false),
@@ -190,6 +191,7 @@ internal fun CodecSettings.writeSettings(
     putBoolean("unlockAptxLl", unlockAptxLl)
     putBoolean("unlockAptxAdaptive", unlockAptxAdaptive)
     putBoolean("unlockLhdcv5", unlockLhdcv5)
+    putBoolean("unlockLhdcv5Beta", unlockLhdcv5Beta)
     putString(LHDC_BITRATE_KEY, lhdcBitrate.name)
     putBoolean("unlockOpus", unlockOpus)
     putBoolean("a2dpSinkMode", a2dpSinkMode)

@@ -1,0 +1,202 @@
+#include "Lhdcv5SoftwareCodec.h"
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+using namespace codec;
+namespace {
+constexpr AdaptiveLayout layout{0x1b8, 0x38, 0x58, 0x60, 0x98, 0xd0, 0x108, 0x178, 0x18c, 0x1a0,
+                                10, 4, 7, 8, 9, true};
+constexpr Lhdcv5Info source{13, 0, 0xff, 0x3a, 5, 0, 0, 0x35, 0x4c, 0x35, 6, 0x11, 0x40, 0};
+void construct(void *self, int index, uint64_t id, const std::string &name, int priority) {
+  assert(index == 11 && name == "LHDC V5" && id == 327307049727ULL && priority == 5002);
+  std::memcpy(static_cast<uint8_t *>(self) + layout.priorityOff, &priority, sizeof(priority));
+}
+const auto api = lhdcv5SwEncoder();
+unsigned rate{}, depth{}, quality{}, packets{}, samples{}, sequence{}, readCount{}, totalFrames{};
+bool underflow{}, stop{}, shortRead{}, reenter{};
+uint32_t readPcm(uint8_t *pcm, uint32_t len) {
+  if (underflow) return 0;
+  if (reenter) {
+    reenter = false;
+    api->send_frames(0);
+    assert(!packets);
+  }
+  assert(len == std::max(48000u, rate) / 200 * 2 * (depth / 8));
+  for (unsigned i = 0; i < len;) {
+    int value = int(std::sin(2 * 3.141592653589793 * 440 * readCount++ / rate) * (1 << (depth - 2)));
+    for (int channel = 0; channel < 2; ++channel) {
+      for (unsigned k = 0; k < depth; k += 8) pcm[i++] = uint8_t(value >> k);
+    }
+  }
+  return shortRead ? len / 2 : len;
+}
+
+bool enqueue(BtHdr *buf, size_t count, uint32_t bytes) {
+  assert(count == 1 && buf && buf->offset == 32 && buf->len > 2 && buf->event == 0);
+  unsigned timestamp;
+  std::memcpy(&timestamp, buf->data, 4);
+  assert(timestamp == samples);
+  const unsigned frames = (buf->layer_specific & 255) >> 2;
+  assert(frames && frames <= 4 && (buf->layer_specific >> 8) == (sequence++ & 255));
+  const auto block = std::max(48000u, rate) / 200;
+  samples += frames * block;
+  assert(bytes == block * frames * 2 * (depth / 8) / (shortRead ? 2 : 1));
+  const auto length = buf->len;
+  assert(buildLhdcv5Header(buf, buf->layer_specific));
+  assert(buf->offset == 30 && buf->len == length + 2 && buf->len <= api->get_effective_frame_size());
+  assert(!buildLhdcv5Header(buf, buf->layer_specific));
+  auto data = buf->data + buf->offset;
+  assert(data[0] == frames << 2 && data[1] == ((sequence - 1) & 255));
+  // Rust が出力した各フレームの先頭 10 ビットは片チャンネルのバイト数。
+  unsigned pos = 2;
+  for (unsigned i = 0; i < frames; ++i) {
+    assert(pos + 2 < buf->len);
+    const unsigned channelSize = data[pos] | ((data[pos + 1] & 3) << 8);
+    assert(channelSize > 8);
+    if (quality != 9) {
+      unsigned kbps = quality == 8 ? 1000 : quality == 7 ? 900 : quality == 5 ? 400 : rate == 44100 ? 480 : 500;
+      assert(channelSize == kbps * 50000 / ((rate == 44100 ? 73500 : 80000) * 2));
+    }
+    pos += 2 + channelSize * 2;
+  }
+  assert(pos == buf->len);
+  ++packets;
+  totalFrames += frames;
+  std::free(buf);
+  return !stop;
+}
+void exercise(void *obj, bool ll, uint16_t mtu) {
+  EncoderPeerParams peer{true, true, mtu};
+  samples = packets = sequence = readCount = 0;
+  api->encoder_init(&peer, obj, readPcm, enqueue);
+  assert(api->get_effective_frame_size() == mtu);
+  const auto interval = api->get_encoder_interval_ms();
+  assert(interval == (ll ? 10 : 20));
+  api->feeding_reset();
+  underflow = true;
+  api->send_frames(0);
+  assert(!packets);
+  underflow = false;
+  api->feeding_flush();
+  for (unsigned i = 1; i <= 14; ++i) {
+    api->set_transmit_queue_length(i % 3);
+    api->send_frames(i * interval * 1000);
+  }
+  assert(packets && samples && samples <= rate * interval * 14 / 1000);
+  api->feeding_reset();
+  stop = shortRead = true;
+  auto before = packets;
+  api->send_frames(0);
+  api->send_frames(20000);
+  assert(packets > before);
+  stop = shortRead = false;
+  api->encoder_cleanup();
+  api->encoder_cleanup();
+  assert(!api->get_effective_frame_size());
+}
+}
+
+int main() {
+  assert(lhdcv5SwSourceCaps() == source && isLhdcv5CapabilityInfo(source.data()));
+  assert(!isLhdcv5CodecInfo(nullptr) && !buildLhdcv5Header(nullptr, 4));
+  std::array<uintptr_t, 10> methods{};
+  auto obj = static_cast<uint8_t *>(createLhdcv5Software(5002, std::malloc,
+      reinterpret_cast<uintptr_t>(construct), reinterpret_cast<uintptr_t>(methods.data()), true, layout));
+  assert(obj);
+  const uintptr_t *table;
+  std::memcpy(&table, obj, sizeof(table));
+  auto setPeer = reinterpret_cast<bool (*)(void *, const uint8_t *)>(table[layout.setPeerSlot]);
+  auto setConfig = reinterpret_cast<uint8_t (*)(void *, const uint8_t *, bool, uint8_t *)>(table[layout.setConfigSlot]);
+  Lhdcv5Info out{};
+  assert(!setPeer(obj, nullptr) && setConfig(obj, source.data(), true, nullptr));
+  assert(setConfig(obj, source.data(), false, out.data()));
+  for (unsigned i = 0; i < 12; ++i) {
+    auto bad = source;
+    bad[i] = i < 9 ? bad[i] ^ 1 : 0;
+    assert(!setPeer(obj, bad.data()) && setConfig(obj, bad.data(), true, out.data()));
+  }
+  for (unsigned invalid : {1, 0x10, 0x12}) {
+    auto bad = source;
+    bad[11] = invalid;
+    assert(!setPeer(obj, bad.data()));
+  }
+  auto fallback = source;
+  fallback[9] = 0x24;
+  assert(!setConfig(obj, fallback.data(), true, out.data()));
+  assert(lhdcv5SampleRate(out.data()) == 44100 && lhdcv5BitsPerSample(out.data()) == 24);
+  assert(!out[12] && obj[layout.currentOff + 24] == 9);
+  for (auto pos : {12, 13}) {
+    auto invalid = out;
+    invalid[pos] = 0x80;
+    assert(setConfig(obj, invalid.data(), false, out.data()));
+  }
+  for (auto [hz, flag] : {std::pair{44100, 1}, {48000, 2}, {96000, 8}, {192000, 32}}) {
+    rate = hz;
+    for (auto bits : {16, 24}) for (auto q : {6, 7, 8, 9}) for (bool ll : {false, true}) {
+      depth = bits;
+      quality = q;
+      int fmt[]{flag, bits == 16 ? 1 : 2};
+      uint64_t params[]{0x8000u | quality, 0x5c000000u | unsigned(ll)};
+      std::memcpy(obj + layout.userOff + 8, fmt, sizeof(fmt));
+      std::memcpy(obj + layout.userOff + 24, params, sizeof(params));
+      assert(setPeer(obj, source.data()));
+      assert(!setConfig(obj, source.data(), true, out.data()));
+      assert(lhdcv5SampleRate(out.data()) == hz && lhdcv5BitsPerSample(out.data()) == bits);
+      assert(lhdcv5ChannelCount(out.data()) == 2 && out[12] == (ll ? 0x40 : 0));
+      assert(!std::memcmp(obj + layout.currentOff + 24, params, sizeof(params)));
+      assert(lhdcv5CodecTypeEquals(source.data(), out.data()) && !lhdcv5CodecEquals(source.data(), out.data()));
+      assert(!setConfig(obj, out.data(), false, out.data()));
+      exercise(obj, ll, 1000);
+    }
+  }
+  // 同一接続で再初期化せずにビットレートを切り替え、実フレームのサイズと連番を検査する。
+  EncoderPeerParams peer{true, true, 1000};
+  samples = packets = sequence = readCount = 0;
+  api->encoder_init(&peer, obj, readPcm, enqueue);
+  stop = reenter = true;
+  for (unsigned target : {6, 8, 7, 9, 6}) {
+    const uint64_t value = 0x8000 | target;
+    std::memcpy(obj + layout.userOff + 24, &value, sizeof(value));
+    assert(!setConfig(obj, source.data(), true, out.data()));
+    quality = target;
+    const unsigned before = packets;
+    api->set_transmit_queue_length(1);
+    api->send_frames(before * 10000);
+    assert(packets == before + 1);
+  }
+  api->encoder_cleanup();
+  stop = false;
+  auto restricted = source;
+  restricted[9] = 0x10;
+  restricted[10] = 0xd4;
+  restricted[12] = 0x80;
+  assert(setPeer(obj, restricted.data()));
+  uint64_t requested = 0x8008;
+  std::memcpy(obj + layout.userOff + 24, &requested, 8);
+  assert(!setConfig(obj, restricted.data(), true, out.data()));
+  assert(out[9] == 0x10 && out[10] == 0xd4 && !out[12] && obj[layout.currentOff + 24] == 5);
+  for (auto invalid : {0xc4, 0x14, 0xd2}) {
+    auto mismatch = out;
+    mismatch[10] = invalid;
+    assert(setConfig(obj, mismatch.data(), false, out.data()));
+  }
+  out[12] = 0x40;
+  assert(setConfig(obj, out.data(), false, out.data()));
+  rate = 48000;
+  depth = 16;
+  quality = 5;
+  exercise(obj, false, 660);
+  const auto diag = lhdcv5SwDiagSnapshot();
+  assert(diag.frames == totalFrames && diag.frames > 1000 && diag.setPeerFail && diag.setConfigFail);
+  assert(!diag.encoderFailures);
+  EncoderPeerParams tiny{false, false, 2};
+  api->encoder_init(&tiny, obj, readPcm, enqueue);
+  assert(!api->get_effective_frame_size());
+  std::free(obj);
+  std::printf("LHDC v5: %u frames\n", totalFrames);
+}

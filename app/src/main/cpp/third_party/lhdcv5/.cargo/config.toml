@@ -1,0 +1,6 @@
+# x86 では AOSP の指定を維持し、-fma を認識しない arm64 では LLVM の縮約を無効にする。
+[target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))']
+rustflags = ["-C", "target-feature=-fma"]
+
+[target.'cfg(target_arch = "aarch64")']
+rustflags = ["-C", "llvm-args=-fp-contract=off"]

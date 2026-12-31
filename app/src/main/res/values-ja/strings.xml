@@ -215,6 +215,11 @@
     <string name="adaptive_hits">aptX Adaptive · 許可 %1$s · HAL 設定 %2$s · オフロード開始 %3$s</string>
     <string name="lossless_hits">aptX Adaptive 44.1 kHz HAL 設定 %1$s 回 · 直近 %2$s Hz（QHS 無効・通常の BR/EDR）</string>
     <string name="unlock_hd">対応機器で 24 ビット音声を再生します。</string>
+    <string name="lhdc_beta">LHDC v5 (Beta)</string>
+    <string name="lhdc_missing">この端末のファームウェアには純正 LHDC v5 が含まれていません（One UI 9.0 以降で搭載）。</string>
+    <string name="lhdc_beta_warning">この端末には純正 LHDC v5 がないため、アプリに内蔵した AOSP のオープンソースエンコーダーで音声をソフトウェア処理します。\n\nこの Beta 機能は実機未検証です。音が途切れたり、電池の消費が増えたり、Bluetooth の動作が不安定になったりする可能性があります。接続先によっては使用できません。\n\n有効にした後は、Bluetooth を一度オフにしてからオンにするか、端末を再起動してください。</string>
+    <string name="lhdc_beta_enable">有効にする</string>
+    <string name="lhdc_beta_diagnostics">LHDC v5 (Beta) · %1$s · %2$s Hz · エンコード済み %3$s フレーム</string>
     <string name="unlock_lhdc">内蔵のソフトウェアエンコーダーを使います。</string>
     <string name="lhdc_bitrate_title">LHDC v5 のビットレート</string>
     <string name="lhdc_bitrate_hint">接続先によっては、実際のビットレートが設定値より低くなります。</string>

@@ -1470,7 +1470,7 @@ void checkAptxLlHooks() {
   configure(true);
   assert(!aptxLlReady && !count() && std::string_view(llFailStep.load()) == "loop_patch");
   targets.sinkSbcIndex = 11;
-  installAptxLlHooks({});
+  installSoftwareCodecHooks({});
   assert(!aptxLlReady && !count() && std::string_view(llFailStep.load()) == "resolve");
   for (failProtect = 1; failProtect <= 2; ++failProtect) {
     protects = 0;
@@ -1482,11 +1482,11 @@ void checkAptxLlHooks() {
   assert(!patchSourceLoop(image, targets, protect) && code == (targets.inlineSourceLoopOriginal ^ 1));
   code ^= 1;
   failAt = 17;
-  installAptxLlHooks(adaptive);
+  installSoftwareCodecHooks(adaptive);
   assert(!count() && !originalIndex && !originalVendorInitCodecConfig && llFailRc == -7);
   failAt = 0;
   image.executable[0] = {};
-  installAptxLlHooks(adaptive);
+  installSoftwareCodecHooks(adaptive);
   assert(!count() && !originalIndex && !aptxLlReady && !sourceLoopPatched);
   image.executable[0] = {pc, pc + 4};
   protects = 0;
@@ -1572,6 +1572,71 @@ void checkAptxLlHooks() {
     }
     assert(llEnabled() && count() == 19);
   }
+  // Beta 単独でも共通フックを登録する。旧世代の Sink SBC と純正 LHDC には触れない。
+  auto beta = [](bool enable) {
+    Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureLhdcv5Beta(nullptr, nullptr, enable);
+  };
+  clearVendorHooks();
+  hooked.fill(false);
+  configure(false);
+  aptxLlExamined = adaptiveExamined = aptxAdReady = aptxLlReady = unlockAptxAdaptive = false;
+  beta(true);
+  assert(!lhdcv5SwReady && !lhdcv5SwEnabled() && !count() && !supported(11));
+  targets.hasLhdcv5Gate = true;
+  targets.sinkSbcIndex = 13;
+  attemptPlaybackHooks();
+  assert(!adaptive.canInjectLhdcv5(targets) && !lhdcv5SwReady && !count());
+  // 純正搭載時はスキャナーの上限が 12 でも、aptX LL 用の実際の比較値を 11 に保つ。
+  targets.inlineSourceLoopReplacement = 0x7100327f;
+  image.executable[0] = {pc, pc + 4};
+  code = targets.inlineSourceLoopOriginal;
+  protects = 0;
+  sourceLoopPatched = false;
+  assert(patchSourceLoop(image, targets, protect) && code == 0x71002e7f);
+  targets.hasLhdcv5Gate = false;
+  targets.sinkSbcIndex = 12;
+  assert(adaptive.canInjectLhdcv5(targets));
+  code = targets.inlineSourceLoopOriginal;
+  protects = 0;
+  sourceLoopPatched = false;
+  assert(patchSourceLoop(image, targets, protect) && code == 0x7100327f);
+  attemptPlaybackHooks();
+  assert(count() == 15 && lhdcv5SwReady && lhdcv5SwEnabled() && !llEnabled());
+  assert(supported(11) && !supported(10) && !supported(7));
+  assert(!createCodec(10, 3501));
+  Lhdcv5Info sw{};
+  assert(vendorInitCodecConfigHook(11, sw.data()) && sw == lhdcv5SwSourceCaps());
+  auto format = sw;
+  format[9] = 4;
+  format[10] = 2;
+  auto bytes = format.data();
+  assert(sourceValid(bytes) && peerValid(bytes) && adjust(bytes) && usesRtp(false, bytes));
+  assert(vendorSourceCodecIndexHook(bytes) == 11 && bigDataBit(bytes) == 16384);
+  assert(trackRate(bytes) == 96000 && trackDepth(bytes) == 24 && trackChannels(bytes) == 2);
+  assert(std::string_view(codecName(bytes)) == "LHDC V5" && getEncoder(bytes) == lhdcv5SwEncoder());
+  assert(vendorCodecTypeEquals(sw.data(), bytes) && !a2dpCodecEqualsHook(sw.data(), bytes));
+  assert(!vendorCodecTypeEquals(bytes, info) && !a2dpCodecEqualsHook(info, bytes));
+  assert(!buildHeader(bytes, nullptr, 4));
+  adaptive.a2dpCodecConfigCtor = reinterpret_cast<Address>(+[](void *, int index, uint64_t id,
+                                                               const std::string &name, int priority) {
+    assert(index == 11 && id == lhdcv5SwCodecId && name == lhdcv5SwName && priority == 5002);
+  });
+  auto software = createCodec(11, 5002);
+  assert(software);
+  ::operator delete(software);
+  readStatus();
+  assert(status.find("lhdcv5_sw_ready=1;lhdcv5_sw_enabled=1;lhdcv5_sw_hits=1;") != status.npos);
+  assert(status.find("lhdcv5_sw_init_hits=1;lhdcv5_sw_enc_hits=1;") != status.npos);
+  assert(status.find("lhdcv5_sw_create_fail=0;") != status.npos);
+  configure(true);
+  assert(llEnabled() && lhdcv5SwEnabled() && count() == 15);
+  targets.hasLhdcv5Gate = true;
+  assert(!lhdcv5SwEnabled() && !swInfo(bytes));
+  targets.hasLhdcv5Gate = false;
+  beta(false);
+  assert(llEnabled() && !lhdcv5SwEnabled() && !createCodec(11, 5002));
+  lhdcv5SwReady = false;
+
 }
 
 void checkQtiCommands() {

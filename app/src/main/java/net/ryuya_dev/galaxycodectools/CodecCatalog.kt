@@ -53,7 +53,8 @@ internal data class CodecEvidence(
             }.toMap()
             val supported = pairs(snapshot.supportedCodecTypes).filter { (index, name) ->
                 (index != 5 || SettingsCodecListPolicy.codecIndex(-1, name) == 5) &&
-                    (index != 10 || SettingsCodecListPolicy.codecIndex(-1, name) == 10)
+                    (index != 10 || SettingsCodecListPolicy.codecIndex(-1, name) == 10) &&
+                    (index != 11 || (legacy && name.replace(" ", "").equals("LHDCV5", true)))
             }.map { it.first }.toSet()
             val priority = priorities(snapshot.prioritiesSummary)
             val offloaded = priorities(snapshot.offloadingSummary).filterValues { it > 0 }.keys
@@ -197,10 +198,14 @@ internal object CodecCatalog {
             !qhsActive -> return CodecState.DISABLED
             else -> 5
         }
-        val active = if (index == 8) listOf(8, 9) else listOf(index)
+        val active = when (index) {
+            7 -> listOf(7, 11)
+            8 -> listOf(8, 9)
+            else -> listOf(index)
+        }
         val matches = active.filter { it in evidence.supported && (evidence.priorities[it] ?: -1) > 0 }
         if (matches.isEmpty()) return CodecState.DISABLED
-        val adsp = index != 10 && matches.any { it in evidence.offloaded }
+        val adsp = index != 10 && matches.any { it != 11 && it in evidence.offloaded }
         if (index == 5 && !adsp) return CodecState.DISABLED
         return when (entry.category) {
             Category.UNLOCKABLE -> if (adsp) CodecState.UNLOCKED_ADSP else CodecState.UNLOCKED_SW

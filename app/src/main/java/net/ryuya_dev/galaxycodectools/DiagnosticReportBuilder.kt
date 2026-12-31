@@ -25,6 +25,7 @@ internal object DiagnosticReportBuilder {
             "unlockAptxHd" to unlockAptxHd,
             "unlockAptxAdaptive" to unlockAptxAdaptive,
             "unlockAptxLl" to unlockAptxLl,
+            "unlockLhdcv5Beta" to unlockLhdcv5Beta,
             "unlockLhdcv5" to unlockLhdcv5, "unlockOpus" to unlockOpus,
             LHDC_BITRATE_KEY to lhdcBitrate.name,
             "offloadAptxHd" to offloadAptxHd, "offloadAac" to offloadAac, "offloadLdac" to offloadLdac,
@@ -46,6 +47,12 @@ internal object DiagnosticReportBuilder {
             add("native_adaptive_not_ready(fail=${status["ad_fail_step"] ?: "none"})")
         if (enabled && status["aptx_ad_ready"] == "1" && 5 !in CodecEvidence.from(snapshot).supported)
             add("bt_toggle_required")
+        if (settings.masterEnabled && settings.unlockLhdcv5Beta &&
+            CodecPolicy.measuredLhdcv5Gate(snapshot.nativeStatus) == false) {
+            if (!CodecPolicy.lhdcv5SoftwareReady(snapshot.nativeStatus)) add("native_lhdcv5_sw_not_ready")
+            else if (11 !in snapshot.a2dpEvidence.supported) add("lhdcv5_sw_bt_toggle_required")
+            if (hits("lhdcv5_sw_enc_fail") > 0) add("lhdcv5_sw_encoder_failed")
+        }
         if (settings.masterEnabled && settings.unlockAptxLl) {
             if (status["aptx_ll_ready"] != "1")
                 add("native_aptx_ll_not_ready(fail=${status["ll_fail_step"] ?: "none"})")

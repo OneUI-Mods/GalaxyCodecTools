@@ -24,7 +24,7 @@ internal object SettingsCodecListPolicy {
     const val CODEC_ID_APTX_ADAPTIVE = 0xAD00D7FFL
     const val CODEC_ID_SONY_LDAC = 2852204031L
     private const val CODEC_ID_LDAC = -1442763265L
-    private const val CODEC_ID_LHDCV5 = 327307049727L
+    const val CODEC_ID_LHDCV5 = 327307049727L
     private const val CODEC_ID_OPUS = 16834815L
 
     private val legacy = mapOf(
@@ -33,6 +33,7 @@ internal object SettingsCodecListPolicy {
         10 to (CODEC_ID_APTX_LL to "aptX LL"),
         5 to (CODEC_ID_APTX_ADAPTIVE to "aptX Adaptive"),
         4 to (CODEC_ID_SONY_LDAC to "LDAC"), 6 to (CODEC_ID_OPUS to "Opus"),
+        11 to (CODEC_ID_LHDCV5 to "LHDC V5"),
         7 to (CODEC_ID_LHDCV5 to "LHDCv5"), 8 to (4345329151L to "SSC"),
     )
 
@@ -63,7 +64,8 @@ internal object SettingsCodecListPolicy {
     // LDAC の既知の表現だけを同一視し、ベンダー独自の上位ビットは残す。
     fun comparisonId(id: Long) = if (id == CODEC_ID_LDAC) CODEC_ID_SONY_LDAC else id
 
-    fun codecIndex(id: Long, name: String): Int {
+    fun codecIndex(id: Long, name: String, lhdcV5Sw: Boolean = false): Int {
+        if (id == CODEC_ID_LHDCV5) return if (lhdcV5Sw) 11 else 7
         if (comparisonId(id) == CODEC_ID_SONY_LDAC) return 4
         val normalized = name.uppercase().replace(" ", "")
         if (normalized == "APTX-ADAPTIVE" || normalized == "APTXADAPTIVE") return 5

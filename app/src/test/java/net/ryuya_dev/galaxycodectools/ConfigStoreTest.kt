@@ -6,6 +6,26 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConfigStoreTest {
+    @Test fun onlyTheBetaConsentIsPersistent() {
+        val data = android.os.Bundle()
+        val initial = settingsFrom(data)
+        assertFalse(initial.unlockLhdcv5Beta)
+        val saved = initial.copy(unlockLhdcv5Beta = true)
+        saved.copy(lhdcv5SwReady = true, lhdcv5Supported = false).writeSettings(
+            data::putBoolean, data::putString, data::putInt)
+        assertFalse(data.containsKey("lhdcv5SwReady"))
+        assertFalse(data.containsKey("lhdcv5Supported"))
+        assertEquals(saved, settingsFrom(data))
+        val status = "state=installed;gates=0x9;lhdcv5_sw_ready=1"
+        assertTrue(CodecPolicy.lhdcv5SoftwareReady(status))
+        assertFalse(CodecPolicy.lhdcv5SoftwareReady(status.replace("0x9", "0xf")))
+        assertFalse(CodecPolicy.lhdcv5SoftwareReady(status.replace("installed", "waiting_library")))
+        assertFalse(CodecPolicy.lhdcv5SoftwareReady(status + "0"))
+        assertTrue(CodecPolicy.lhdcv5SoftwareReady("$status;sink_sbc_idx=12"))
+        assertFalse(CodecPolicy.lhdcv5SoftwareReady("$status;sink_sbc_idx=11"))
+        assertFalse(CodecPolicy.lhdcv5SoftwareReady("$status;lhdcv5_sw_ready=0"))
+    }
+
     @Test fun lhdcBitrateSurvivesStorageProviderAndDiagnostics() {
         val data = android.os.Bundle()
         val defaults = settingsFrom(data)

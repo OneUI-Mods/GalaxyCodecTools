@@ -5,6 +5,25 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class SettingsCodecListPolicyTest {
+    @Test fun softwareLhdcNeedsConfirmationAndRuntimeReadiness() {
+        val flags = setOf("masterEnabled", "unlockLhdcv5Beta", "lhdcv5SwReady")
+        for (absent in flags) assertEquals(false, DialogCodecTypes.read((flags - absent)::contains).lhdcV5Sw)
+        assertEquals(false, DialogCodecTypes.read((flags + "lhdcv5Supported")::contains).lhdcV5Sw)
+        val types = DialogCodecTypes.read(flags::contains)
+        assertEquals(DialogCodecTypes(lhdcV5Sw = true), types)
+        assertEquals(types, DialogCodecTypes.restore(types.save()))
+        assertEquals(false, DialogCodecTypes.restore(booleanArrayOf(true, true)).lhdcV5Sw)
+        val option = 327307049727L to "LHDC V5"
+        assertEquals(option, SettingsCodecListPolicy.legacyOption(11))
+        assertEquals(11, SettingsCodecListPolicy.codecIndex(option.first, option.second, true))
+        assertEquals(7, SettingsCodecListPolicy.codecIndex(option.first, option.second, false))
+        val plan = SettingsCodecListPolicy.buildPlan(listOf(option, option), setOf(option.first), option,
+            true, true, "(Unsupported)")
+        assertEquals(listOf(true), plan.enabled)
+        assertEquals("327307049727", plan.activeValue)
+        assertEquals(listOf("LHDC V5"), plan.entries)
+    }
+
     private val standard = listOf(
         0L to "SBC", 2L to "AAC", 16797695L to "aptX", 604035071L to "aptX HD",
         2852204031L to "LDAC", 327307049727L to "LHDC v5", 16834815L to "Opus", 99L to "SSC",

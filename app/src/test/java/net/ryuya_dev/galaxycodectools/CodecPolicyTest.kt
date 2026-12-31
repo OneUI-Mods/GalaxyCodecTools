@@ -7,6 +7,42 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CodecPolicyTest {
+    @Test fun betaUsesAnIndependentSoftwareSlotAndSharesTheLhdcPriority() {
+        val beta = CodecSettings(lhdcv5Supported = false, unlockLhdcv5Beta = true)
+        assertEquals(7, beta.sscIndex)
+        assertTrue(CodecPolicy.unlock(beta, 11))
+        assertFalse(CodecPolicy.unlock(beta, 7))
+        assertEquals(5002, CodecPolicy.priority(beta, 11))
+        assertEquals(5002, CodecPolicy.priorities(beta).last())
+        for (preset in listOf(PriorityPreset.UNIVERSAL_HQ, PriorityPreset.LOW_LATENCY))
+            assertEquals(9002, CodecPolicy.priority(beta.copy(preset = preset), 11))
+        val custom = beta.copy(preset = PriorityPreset.CUSTOM, custom = mapOf(7 to 4711))
+        assertEquals(4711, CodecPolicy.priority(custom, 11))
+        assertEquals(51, CodecPolicy.priority(custom.copy(custom = mapOf(11 to 51)), 11))
+        for (ssc in 7..9) {
+            assertEquals(8012, CodecPolicy.priority(custom, ssc, 8012))
+            assertNull(CodecPolicy.offloadPriority(custom, ssc, 8012))
+        }
+        assertEquals(false, CodecPolicy.isOffloadAllowedForCodecIndex(beta, 11))
+        assertFalse(CodecPolicy.isOffloadSupportedCodec(beta, CodecPolicy.CODEC_APTX_ADAPTIVE, true, 11))
+        assertEquals(-1, CodecPolicy.offloadPriority(beta, 11, 5002))
+        assertNull(CodecPolicy.offloadPriority(beta, 11, -1))
+        assertEquals(CodecPolicy.CODEC_UNKNOWN, CodecPolicy.normalizeBigDataCodecId(11, 0, false))
+        assertEquals(0, CodecPolicy.normalizeBigDataCodecId(11, 0, true))
+        for (mode in LhdcBitrate.entries) {
+            val s = beta.copy(lhdcBitrate = mode)
+            assertEquals(if (mode == LhdcBitrate.AUTO) 0L else 0x8000L + mode.qualityIndex,
+                CodecPolicy.lhdcV5PreferenceSpecific1(s, 11, 0L))
+            assertEquals(0L, CodecPolicy.lhdcV5PreferenceSpecific1(s, 7, 0L))
+        }
+        for (s in listOf(beta.copy(masterEnabled = false), beta.copy(unlockLhdcv5Beta = false),
+            beta.copy(lhdcv5Supported = true, lhdcv5SwReady = true))) {
+            assertFalse(CodecPolicy.unlock(s, 11))
+            assertEquals(1234, CodecPolicy.priority(s, 11, 1234))
+            assertNull(CodecPolicy.offloadPriority(s, 11, 1234))
+        }
+    }
+
     private val adaptiveHal = mapOf(SnapdragonGuard.COMPANION to "1", SnapdragonGuard.QCOM_BT_SOC to "wcn")
 
     @Test fun sbcXqCompanionCannotEnableHardwareOffloadOrReconfigureTheEncoder() {

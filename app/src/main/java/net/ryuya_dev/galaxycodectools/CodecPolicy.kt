@@ -16,6 +16,7 @@ internal data class CodecSettings(
     val unlockAptxLl: Boolean = false,
     val unlockAptxHd: Boolean = true,
     val unlockLhdcv5: Boolean = true,
+    val unlockLhdcv5Beta: Boolean = false,
     val lhdcBitrate: LhdcBitrate = LhdcBitrate.AUTO,
     val unlockOpus: Boolean = false,
     val offloadAptxHd: Boolean = true,
@@ -35,6 +36,7 @@ internal data class CodecSettings(
     val leAudioMode: LeAudioMode = LeAudioMode.AUTO,
     // ネイティブの探索結果。ユーザー設定としては保存しない。
     val lhdcv5Supported: Boolean = true,
+    val lhdcv5SwReady: Boolean = false,
     val sbcXqOffloadSupported: Boolean = false,
     val sbcXqDynamicOffloadGate: Boolean = false,
     val hfpLc3Swb: Boolean = false,
@@ -51,6 +53,7 @@ internal data class CodecSettings(
     // Samsung の ADSP はモノラル以外を Joint Stereo に固定するため、Dual Channel は使えない。
     val sbcXqHardwareOffload get() = false
     val sbcXqSoftwareOnly get() = sbcXqActive
+    val lhdcv5Index get() = if (lhdcv5Supported) 7 else 11
     val sscIndex get() = if (lhdcv5Supported) 8 else 7
     val lowLatencyEnabled get() = masterEnabled && lowLatencyMode
     val ultraLowLatencyEnabled get() = lowLatencyEnabled && ultraLowLatencyMode
@@ -115,7 +118,7 @@ internal object CodecPolicy {
         if (specific1 and LHDCV5_QUALITY_TAG_MASK == LHDCV5_QUALITY_TAG) (specific1 and 0xffL).toInt() else null
 
     fun lhdcV5PreferenceSpecific1(s: CodecSettings, type: Int, current: Long): Long =
-        if (type == 7 && unlock(s, type) && s.lhdcBitrate != LhdcBitrate.AUTO &&
+        if (type == s.lhdcv5Index && unlock(s, type) && s.lhdcBitrate != LhdcBitrate.AUTO &&
             (current and LHDCV5_QUALITY_MASK == 0L || lhdcV5QualityIndex(current) == LhdcBitrate.AUTO.qualityIndex))
             lhdcV5QualitySpecific1(s.lhdcBitrate, current) else current
 
@@ -157,10 +160,22 @@ internal object CodecPolicy {
     // 1000000 は端末側の強制選択に予約されている。
     fun clamp(priority: Int) = priority.coerceIn(1, 999999)
 
-    fun hasLhdcv5Gate(status: String): Boolean {
-        val gates = status.split(';').singleOrNull { it.startsWith("gates=0x") } ?: return false
-        val mask = gates.substringAfter("0x").toUIntOrNull(16) ?: return false
+    // 探索開始前の gates=0x0 は非搭載の根拠にならない。
+    fun measuredLhdcv5Gate(status: String): Boolean? {
+        val gates = status.split(';').singleOrNull { it.startsWith("gates=0x") } ?: return null
+        val mask = gates.substringAfter("0x").toUIntOrNull(16)?.takeIf { it != 0u } ?: return null
         return mask and 2u != 0u
+    }
+
+    fun hasLhdcv5Gate(status: String) = measuredLhdcv5Gate(status) == true
+
+    fun lhdcv5SoftwareReady(status: String): Boolean {
+        if (measuredLhdcv5Gate(status) != false) return false
+        val fields = status.split(';')
+        val sink = fields.filter { it.startsWith("sink_sbc_idx=") }
+        if (sink.isNotEmpty() && (sink.singleOrNull()?.substringAfter('=')?.toIntOrNull() ?: -1) < 12) return false
+        return fields.singleOrNull { it.startsWith("lhdcv5_sw_ready=") } == "lhdcv5_sw_ready=1" &&
+            fields.singleOrNull { it.startsWith("state=") } in setOf("state=installed", "state=partial")
     }
 
     fun unlock(
@@ -171,6 +186,7 @@ internal object CodecPolicy {
         6 -> s.unlockOpus
         7 -> lhdcv5Supported && s.unlockLhdcv5
         10 -> s.unlockAptxLl
+        11 -> !lhdcv5Supported && s.unlockLhdcv5Beta
         else -> false
     }
 
@@ -178,6 +194,15 @@ internal object CodecPolicy {
         s: CodecSettings, index: Int, original: Int = stock[index] ?: 0,
         lhdcv5Supported: Boolean = s.lhdcv5Supported,
     ): Int {
+        if (index == 11 && unlock(s, index, lhdcv5Supported)) {
+            // 設定画面の LHDC v5 欄は世代をまたいで共用し、SSC の優先度には適用しない。
+            return when (s.preset) {
+                PriorityPreset.STOCK_ORDER -> defaults.getValue(7)
+                PriorityPreset.UNIVERSAL_HQ -> universal.getValue(7)
+                PriorityPreset.LOW_LATENCY -> lowLatency.getValue(7)
+                PriorityPreset.CUSTOM -> clamp(s.custom[11] ?: s.custom[7] ?: defaults.getValue(7))
+            }
+        }
         if (!lhdcv5Supported && index in 7..9) return original
         if (!s.masterEnabled || index == 9 || index !in stock) return original
         if ((index == 5 && !s.unlockAptxAdaptive) || (index == 10 && !s.unlockAptxLl)) return original
@@ -193,12 +218,13 @@ internal object CodecPolicy {
     }
 
     fun priorities(s: CodecSettings, source: Map<Int, Int> = stock) =
-        source.map { (type, original) -> priority(s, type, original) }
+        (if (unlock(s, 11) && 11 !in source) source + (11 to -1) else source)
+            .map { (type, original) -> priority(s, type, original) }
 
     // Samsung が未認識のコーデックに SBC の ID を渡すため、実際の設定から補正する。
     fun normalizeBigDataCodecId(codecIndex: Int, rawCodecId: Int, lhdcv5Supported: Boolean = true): Int {
         if (codecIndex == 5) return CODEC_APTX_ADAPTIVE
-        if (codecIndex == 10 || codecIndex == 6 || (codecIndex == 7 && lhdcv5Supported)) return CODEC_UNKNOWN
+        if (codecIndex == 10 || codecIndex == 6 || codecIndex == (if (lhdcv5Supported) 7 else 11)) return CODEC_UNKNOWN
         if (rawCodecId != CODEC_SBC && rawCodecId != CODEC_UNKNOWN) return rawCodecId
         return when (codecIndex) {
             1 -> CODEC_AAC
@@ -211,7 +237,7 @@ internal object CodecPolicy {
     fun isOffloadAllowedForCodecIndex(
         settings: CodecSettings, codecIndex: Int, lhdcv5Supported: Boolean = settings.lhdcv5Supported,
     ): Boolean? {
-        if (codecIndex == 10) return false
+        if (codecIndex == 10 || (codecIndex == 11 && unlock(settings, 11, lhdcv5Supported))) return false
         if (!lhdcv5Supported && codecIndex in 7..9) return null
         if (!settings.masterEnabled) return null
         return when (codecIndex) {
@@ -230,7 +256,7 @@ internal object CodecPolicy {
         s: CodecSettings, id: Int, original: Boolean, activeIndex: Int? = null,
         lhdcv5Supported: Boolean = s.lhdcv5Supported,
     ): Boolean {
-        if (activeIndex == 10) return false
+        if (activeIndex == 10 || (activeIndex == 11 && unlock(s, 11, lhdcv5Supported))) return false
         if (!lhdcv5Supported && activeIndex == 7) return original
         if (!s.masterEnabled) return original
         // 切り替え中に古いアクティブ設定が残っていても、未知の ID はオフロードしない。
@@ -272,6 +298,7 @@ internal object CodecPolicy {
 
     // null は純正のオブジェクトをそのまま使う。LDAC と有効な Adaptive は形式も同期する。
     fun offloadPriority(s: CodecSettings, type: Int, original: Int): Int? {
+        if (type == 11 && unlock(s, 11) && original != -1) return -1
         if (!s.masterEnabled || type !in stock || (!s.lhdcv5Supported && type in 7..9)) return null
         if (type == 0 && s.sbcXqSoftwareOnly && !s.sbcXqDynamicOffloadGate) return -1
         // 純正配列に送信番号 10 が含まれても、ソフトウェア専用のため登録しない。

@@ -215,6 +215,11 @@
     <string name="adaptive_hits">aptX Adaptive · diizinkan %1$s · konf. HAL %2$s · mulai offload %3$s</string>
     <string name="lossless_hits">aptX Adaptive 44,1 kHz · Konfigurasi HAL %1$s · Laju terakhir %2$s Hz (QHS nonaktif, BR/EDR standar)</string>
     <string name="unlock_hd">Putar audio 24-bit pada perangkat yang mendukung.</string>
+    <string name="lhdc_beta">LHDC v5 (Beta)</string>
+    <string name="lhdc_missing">Firmware perangkat ini tidak menyertakan LHDC v5 bawaan. Dukungan bawaan tersedia mulai One UI 9.0.</string>
+    <string name="lhdc_beta_warning">Karena firmware ini tidak memiliki encoder LHDC v5 bawaan, aplikasi menggunakan encoder sumber terbuka dari AOSP yang disertakan dalam aplikasi untuk mengodekan audio melalui perangkat lunak.\n\nFitur beta ini belum diuji pada perangkat fisik. Suara bisa terputus-putus, konsumsi baterai dapat meningkat, dan Bluetooth bisa menjadi tidak stabil. Beberapa perangkat penerima mungkin tidak kompatibel.\n\nSetelah mengaktifkan fitur ini, matikan lalu nyalakan kembali Bluetooth atau mulai ulang perangkat.</string>
+    <string name="lhdc_beta_enable">Aktifkan</string>
+    <string name="lhdc_beta_diagnostics">LHDC v5 (Beta) · %1$s · %2$s Hz · %3$s bingkai dikodekan</string>
     <string name="unlock_lhdc">Gunakan encoder perangkat lunak bawaan.</string>
     <string name="lhdc_bitrate_title">Bitrate LHDC v5</string>
     <string name="lhdc_bitrate_hint">Penerima mungkin membatasi bitrate sebenarnya.</string>

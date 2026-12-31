@@ -6,6 +6,34 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class LiveAudioControlTest {
+    @Test fun lhdcToggleUsesMeasuredFirmwareAndOnlyEnablesAfterConfirmation() {
+        fun ui(status: String, sdk: Int) = Snapshot(pid = 1, nativeStatus = status).lhdcv5Ui(sdk)
+        val initial = CodecSettings()
+        val beta = ui("", 36)
+        assertEquals(Lhdcv5Ui(false, true), beta)
+        assertEquals(beta, ui("state=waiting_library;gates=0x0;sink_sbc_idx=-1", 36))
+        assertEquals(beta, ui("gates=0x9;sink_sbc_idx=12", 37))
+        assertEquals(false, beta.enabled(initial))
+        val saved = beta.confirmBeta(initial)
+        assertEquals(initial.copy(unlockLhdcv5Beta = true), saved)
+        assertEquals(true, beta.enabled(saved))
+        val stock = ui("gates=0xf;sink_sbc_idx=13", 36)
+        assertEquals(stock, ui("gates=0x0", 37))
+        assertEquals(true, stock.enabled(initial))
+        assertEquals(false, stock.enabled(saved.copy(unlockLhdcv5 = false)))
+        assertEquals(initial, stock.confirmBeta(initial))
+        assertEquals(initial, ui("gates=0x9;sink_sbc_idx=11", 35).confirmBeta(initial))
+        assertEquals(initial, ui("gates=0x9;sink_sbc_idx=12", 35).confirmBeta(initial))
+        assertEquals(initial, ui("gates=0x9;sink_sbc_idx=11", 36).confirmBeta(initial))
+        assertEquals(initial, ui("gates=0x9;sink_sbc_idx=12;rva_loop_patch=0x0", 36).confirmBeta(initial))
+        val disabled = initial.copy(masterEnabled = false)
+        assertEquals(disabled, beta.confirmBeta(disabled))
+        assertEquals(A2dpSetting.LHDC_BITRATE, LiveAudioState(a2dpConnected = true,
+            a2dpCurrent = A2dpCodecEntry(11, "LHDC V5")).inlineA2dpSetting)
+        assertNull(LiveAudioState(a2dpConnected = true,
+            a2dpCurrent = A2dpCodecEntry(7, "Samsung Seamless Codec")).inlineA2dpSetting)
+    }
+
     private val current = A2dpCodecEntry(4, "LDAC", 2852204031L, 8, 4, 2,
         LDAC_QUALITY_ABR, Long.MAX_VALUE, Long.MIN_VALUE, 47L, 500)
     private val ldac = current.copy(sampleRate = 15, bitsPerSample = 7, channelMode = 3)

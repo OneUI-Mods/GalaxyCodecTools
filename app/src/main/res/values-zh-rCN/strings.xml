@@ -215,6 +215,11 @@
     <string name="adaptive_hits">aptX Adaptive · 允许 %1$s · HAL 配置 %2$s · 卸载启动 %3$s</string>
     <string name="lossless_hits">aptX Adaptive 44.1 kHz · HAL 配置 %1$s 次 · 最近采样率 %2$s Hz（QHS 已关闭，标准 BR/EDR）</string>
     <string name="unlock_hd">在支持的设备上播放 24-bit 音频。</string>
+    <string name="lhdc_beta">LHDC v5 (Beta)</string>
+    <string name="lhdc_missing">此设备的固件未内置原生 LHDC v5。One UI 9.0 及更高版本才提供原生支持。</string>
+    <string name="lhdc_beta_warning">此设备的固件没有原生 LHDC v5 编码器，因此将使用应用内置的 AOSP 开源编码器进行软件编码。\n\n这项 Beta 功能尚未在真机上测试，可能导致声音断续、耗电增加或蓝牙连接不稳定。部分接收设备可能不兼容。\n\n启用后，请关闭再重新打开蓝牙，或重启设备。</string>
+    <string name="lhdc_beta_enable">启用</string>
+    <string name="lhdc_beta_diagnostics">LHDC v5 (Beta) · %1$s · %2$s Hz · 已编码 %3$s 帧</string>
     <string name="unlock_lhdc">使用内置软件编码器。</string>
     <string name="lhdc_bitrate_title">LHDC v5 比特率</string>
     <string name="lhdc_bitrate_hint">受接收设备限制，实际比特率可能低于设定值。</string>

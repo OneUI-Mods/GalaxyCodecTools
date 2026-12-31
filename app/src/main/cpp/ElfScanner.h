@@ -124,6 +124,9 @@ struct AptxAdaptiveTargets {
   bool llComplete() const {
     return (aptxAdFoundMask & llRequired) == llRequired && !(aptxAdConflictMask & llRequired) && layout.valid();
   }
+  bool canInjectLhdcv5(const Targets &core) const {
+    return !core.hasLhdcv5Gate && llComplete() && core.sinkSbcIndex >= 12 && core.hasSourceLoopPatch();
+  }
   bool complete() const { return aptxAdFoundMask == required && !aptxAdConflictMask && layout.valid(); }
 };
 

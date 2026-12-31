@@ -650,11 +650,12 @@ void checkS26UltraPreferredMatch() {
   }
 }
 
-enum class InlinePath { Direct, Split, ClearSaved, Aligned };
+enum class InlinePath { Direct, Split, ClearSaved, Aligned, SavedMove };
 
 void checkInlineTree(InlinePath path, unsigned logOffset = 4) {
   const bool split = path == InlinePath::Split;
-  const bool clearSaved = path == InlinePath::ClearSaved;
+  const bool savedMove = path == InlinePath::SavedMove;
+  const bool clearSaved = path == InlinePath::ClearSaved || savedMove;
   const bool aligned = path == InlinePath::Aligned;
   Fixture f;
   const auto alloc = f.next();
@@ -708,9 +709,12 @@ void checkInlineTree(InlinePath path, unsigned logOffset = 4) {
   f.emit(0xd503201f);
   const auto loop = f.next();
   const auto loopAt = f.used;
+  const auto cmpAt = loopAt + (savedMove ? 2 : 3);
+  const auto cmp = reinterpret_cast<Address>(f.code + cmpAt);
   if (clearSaved || aligned) {
     f.emit(0x110006f7); // add w23, w23, #1
-    f.addressPair(alloc, 20);
+    if (savedMove) f.emit(0xaa1a03fb); // mov x27, x26
+    else f.addressPair(alloc, 20);
     f.emit(0x710022ff); // cmp w23, #8
     f.emit(0); // ループの出口は後で設定する。
   }
@@ -742,7 +746,7 @@ void checkInlineTree(InlinePath path, unsigned logOffset = 4) {
   if (clearSaved || aligned) {
     f.emit(0xb4000000 | ((((loop - f.next()) >> 2) & 0x7ffff) << 5)); // cbz x0, loop
     f.emit(tail(f.next(), loop));
-    f.code[loopAt + 4] = condition(loop + 16, f.next(), 0);
+    f.code[cmpAt + 1] = condition(cmp + 4, f.next(), 0);
     f.emit(0xd65f03c0);
   }
   auto t = f.scan();
@@ -792,8 +796,8 @@ void checkInlineTree(InlinePath path, unsigned logOffset = 4) {
     reject(argsAt + 1, call(callSite + 4, alloc));
   }
   if (clearSaved || aligned) {
-    assert(t.hasSourceLoopPatch() && t.inlineSourceLoopPatch == loop + 12);
-    assert(t.inlineSourceLoopOriginal == 0x710022ff && t.inlineSourceLoopReplacement == 0x71002eff);
+    assert(t.hasSourceLoopPatch() && t.inlineSourceLoopPatch == cmp);
+    assert(t.inlineSourceLoopOriginal == 0x710022ff && t.inlineSourceLoopReplacement == 0x710032ff);
     // MOV の直後や末尾の BL の手前で実行領域が終わる場合も、範囲外を読まない。
     for (auto length = logAt + 4; length <= argsAt + 1; ++length) {
       auto im = f.image();
@@ -801,11 +805,29 @@ void checkInlineTree(InlinePath path, unsigned logOffset = 4) {
       assert(!resolve(im).inlineGates());
     }
     // 補助ループだけが壊れた場合、コアの解決結果は維持する。
-    for (auto at : {loopAt, loopAt + 1, loopAt + 2, loopAt + 3, loopAt + 4, argsAt + 2, argsAt + 3}) {
-      f.code[at] ^= 1;
+    const auto rejectLoop = [&](size_t at, uint32_t op) {
+      const auto original = f.code[at];
+      f.code[at] = op;
       const auto bad = f.scan();
       assert(bad.inlineGates() && bad.create == create && !bad.hasSourceLoopPatch());
-      f.code[at] ^= 1;
+      f.code[at] = original;
+    };
+    for (auto at = loopAt; at <= cmpAt + 1; ++at)
+      rejectLoop(at, f.code[at] ^ 1);
+    for (auto at : {argsAt + 2, argsAt + 3}) rejectLoop(at, f.code[at] ^ 1);
+    if (savedMove) {
+      // W レジスタ、シフト付き ORR、保存範囲外、自己代入、カウンタの上書きを拒否する。
+      for (auto op : {0x2a1a03fbu, 0xaa1a07fbu, 0xaa1203fbu, 0xaa1d03fbu, 0xaa1a03f2u,
+                      0xaa1a03fdu, 0xaa1b03fbu, 0xaa1a03f7u, 0xd503201fu})
+        rejectLoop(loopAt + 1, op);
+      rejectLoop(cmpAt, 0x710022df); // cmp w22, #8
+      rejectLoop(cmpAt, 0x710026ff); // cmp w23, #9
+      rejectLoop(cmpAt + 1, condition(cmp + 4, callSite + 12, 0));
+      for (auto op : {0xaa1303fcu, 0xaa1c03f3u}) {
+        f.code[loopAt + 1] = op;
+        assert(f.scan().inlineSourceLoopPatch == cmp);
+      }
+      f.code[loopAt + 1] = 0xaa1a03fb;
     }
     const auto end = f.used;
     f.emit(0x11000673);
@@ -1084,7 +1106,7 @@ void checkSinkCtor(unsigned first = 13) {
   assert(unique.hasSourceLoopPatch() == (first > 10));
   if (first > 10) {
     assert(unique.inlineSourceLoopPatch == reinterpret_cast<Address>(f.code + loop + 1));
-    assert(unique.inlineSourceLoopOriginal == 0x7100267f && unique.inlineSourceLoopReplacement == 0x71002e7f);
+    assert(unique.inlineSourceLoopOriginal == 0x7100267f && unique.inlineSourceLoopReplacement == (first >= 12 ? 0x7100327fu : 0x71002e7fu));
     f.code[loop + 5] = 0x54ffffa1;
     const auto ambiguous = f.scan();
     assert(!ambiguous.hasSourceLoopPatch() && !ambiguous.inlineSourceLoopPatch && !ambiguous.conflictMask);
@@ -1245,14 +1267,170 @@ Address emitVendorInit(Fixture &f) {
   return start;
 }
 
-Address emitCodecEquals(Fixture &f, const char *label) {
+Address emitCodecEquals(Fixture &f, const char *label, Address vendor = 0) {
   const auto start = f.next();
   f.emit(paciasp);
   f.emit(0x39400808); // 第 1 引数から種別を読む。
   f.emit(0x3940082a); // 第 2 引数から種別を読む。
   f.reference(label);
-  f.emit(0xd65f03c0);
+  f.emit(vendor ? tail(f.next(), vendor) : 0xd65f03c0);
   return start;
+}
+
+void checkVendorTails() {
+  Fixture f;
+  const auto scan = [&] { return resolveAptxAdaptive(f.image(), {}); };
+  const auto helper = f.next();
+  f.emit(0xd503245f);
+  f.emit(movSize(3));
+  f.emit(0xd65f03c0);
+  const auto index = f.next();
+  f.emit(0xd503245f);
+  f.emit(0xb8403009); // ldur w9, [x0, #3]
+  f.emit(0x78407008); // ldurh w8, [x0, #7]
+  f.emit(0x71035d3f); // cmp w9, #0xd7
+  const auto skip = f.used;
+  f.emit(condition(f.next(), f.next() + 16, 1));
+  f.emit(0x7100911f); // cmp w8, #0x24
+  f.emit(condition(f.next(), f.next() + 8, 1));
+  const auto site = f.used;
+  f.emit(tail(f.next(), helper));
+  f.emit(movSize(20));
+  f.emit(0xd65f03c0);
+  f.emit(paciasp);
+  f.reference("A2DP_SourceCodecIndex");
+  f.reference("A2DP_GetEncoderInterface");
+  f.emit(tail(f.next(), index));
+  auto t = scan();
+  assert(t.vendorSourceCodecIndex == index && !t.vendorGetEncoderInterface);
+  const auto reject = [&](size_t at, uint32_t op) {
+    const auto saved = f.code[at];
+    f.code[at] = op;
+    assert(!scan().vendorSourceCodecIndex);
+    f.code[at] = saved;
+  };
+  reject(1, movSize(3) | 8); // w8 への代入
+  reject(1, movSize(4));
+  reject(2, 0xd503201f); // RET なし
+  reject(skip, f.code[skip] + 32); // 不一致時の分岐先が異なる。
+  reject(skip + 1, 0x7100913f); // 両方の ID を同じ w9 で比較している。
+  reject(site, f.code[site] | 0x80000000); // BL
+  reject(site, 0x14000001); // 関数内への B
+  const auto thunk = f.next();
+  f.emit(0xd503245f);
+  f.emit(tail(f.next(), helper));
+  reject(site, tail(reinterpret_cast<Address>(f.code + site), thunk)); // 2 段目は追わない。
+
+  const auto source = f.next();
+  f.emit(paciasp);
+  f.emit(0x71035d3f);
+  f.emit(0x7100911f);
+  f.emit(0xd65f03c0);
+  f.emit(paciasp);
+  f.reference("getCodecSpecificConfig");
+  f.emit(call(f.next(), source));
+  const auto rtp = [&] {
+    const auto entry = f.next();
+    f.emit(0xd503245f);
+    f.emit(0xb8403029); // ldur w9, [x1, #3]
+    f.emit(0x71013d3f);
+    f.emit(0x7100051f);
+    f.emit(0x71035d3f);
+    f.emit(0x7100911f);
+    f.emit(0x12000000); // and w0, w0, #1
+    f.emit(tail(f.next(), thunk));
+    f.emit(movSize(1));
+    f.emit(0xd65f03c0);
+    return entry;
+  };
+  const auto first = rtp();
+  assert(scan().vendorUsesRtpHeader == first);
+  const auto second = rtp();
+  t = scan();
+  assert(!t.vendorUsesRtpHeader && t.aptxAdConflictMask == (1u << 3));
+  // 型比較で確定した入口を RTP として二重に採用しない。
+  emitCodecEquals(f, "A2DP_CodecTypeEquals", first);
+  t = scan();
+  assert(t.vendorCodecEquals == first && t.vendorUsesRtpHeader == second && !t.aptxAdConflictMask);
+}
+
+void checkVendorFallbacks() {
+  Fixture f;
+  const auto scan = [&] { return resolveAptxAdaptive(f.image(), {}); };
+  const auto dispatcher = [&] {
+    const auto entry = f.next();
+    f.emit(0xd503245f);
+    f.emit(0x71035d3f);
+    f.emit(0x7100911f);
+    f.emit(0xd65f03c0);
+    return entry;
+  };
+  const auto full = dispatcher(), type = dispatcher(), other = dispatcher();
+  const auto equals = emitCodecEquals(f, "A2DP_CodecEquals", full);
+  assert(scan().vendorCodecEquals == full);
+  const auto fullTail = f.used - 1;
+  f.code[fullTail] |= 0x80000000;
+  f.emit(tail(f.next(), other));
+  auto t = scan();
+  assert(!t.vendorCodecEquals && t.aptxAdConflictMask == (1u << 4));
+  emitCodecEquals(f, "A2DP_CodecTypeEquals", type);
+  t = scan(); // フォールバック同士の競合は一意な型比較に影響しない。
+  assert(t.a2dpCodecEquals == equals && t.vendorCodecEquals == type && !t.aptxAdConflictMask);
+  f.code[fullTail] = 0xd503201f;
+  const auto end = f.used;
+  emitCodecEquals(f, "A2DP_CodecTypeEquals", other);
+  t = scan();
+  assert(!t.vendorCodecEquals && t.aptxAdConflictMask == (1u << 4));
+  f.used = end;
+
+  const auto log = f.next();
+  f.emit(paciasp);
+  f.emit(0x71035d3f); // コーデック ID の比較がない。
+  f.emit(0xd65f03c0);
+  const auto caller = [&](const char *label, Address target) {
+    f.emit(paciasp);
+    f.reference(label);
+    f.emit(call(f.next(), log));
+    f.emit(tail(f.next(), target));
+  };
+  caller("A2DP_CodecName", log);
+  caller("A2DP_CodecNameExtra", other);
+  assert(!scan().codecName);
+  const auto name = dispatcher(), rate = dispatcher(), depth = dispatcher(), channels = dispatcher();
+  caller("A2DP_CodecName", name);
+  f.code[f.used - 1] |= 0x80000000; // BL でも同じ呼び出し先を採用する。
+  f.emit(0xd65f03c0);
+  assert(scan().codecName == name);
+  caller("A2DP_CodecName", name);
+  caller("A2DP_GetTrackSampleRate", rate);
+  caller("A2DP_GetTrackBitsPerSample", depth);
+  caller("A2DP_GetTrackChannelCount", channels);
+  t = scan();
+  assert(t.codecName == name && t.getTrackSampleRate == rate && t.getTrackBitsPerSample == depth &&
+         t.getTrackChannelCount == channels && !t.aptxAdConflictMask);
+  const auto inlineName = [&] {
+    const auto entry = f.next();
+    f.emit(paciasp);
+    f.emit(movSize(0xd7ff) | 8);
+    f.emit(0x72a48008);
+    f.reference("aptX-HD", 0);
+    f.emit(0xd65f03c0);
+    return entry;
+  };
+  const auto beforeInline = f.used;
+  const auto primary = inlineName();
+  assert(scan().codecName == primary);
+  inlineName();
+  t = scan(); // 直接候補の競合はフォールバックで解消しない。
+  assert(!t.codecName && t.aptxAdConflictMask == (1u << 9));
+  f.used = beforeInline;
+  caller("A2DP_CodecName", other);
+  caller("A2DP_GetTrackSampleRate", other);
+  caller("A2DP_GetTrackBitsPerSample", other);
+  caller("A2DP_GetTrackChannelCount", other);
+  t = scan();
+  assert(!t.codecName && !t.getTrackSampleRate && !t.getTrackBitsPerSample && !t.getTrackChannelCount);
+  assert(t.aptxAdConflictMask == (15u << 9));
 }
 
 void checkAdaptiveSepAndEquals() {
@@ -1838,7 +2016,10 @@ void checkAdaptive() {
   f.code[zeroMove] = movSize(0) | 9;
   assert(scan().vendorUsesRtpHeader == dispatch[3]);
   f.code[zeroMove] = 0xd503201f;
+  assert(scan().vendorUsesRtpHeader == dispatch[3]);
+  f.code[sscTail] = 0xd503201f; // ゼロの代入も外部への末尾分岐もない。
   assert(!scan().vendorUsesRtpHeader);
+  f.code[sscTail] = sscBranch;
   f.code[zeroMove] = 0x2a1f03e8;
   f.code[oneMove] = 0x7100041f; // 1 との比較だけでは戻り値とみなさない。
   assert(!scan().vendorUsesRtpHeader);
@@ -1879,6 +2060,7 @@ int main() {
   checkInlineTree(InlinePath::Direct);
   checkInlineTree(InlinePath::Split);
   checkInlineTree(InlinePath::ClearSaved, 0x1c);
+  checkInlineTree(InlinePath::SavedMove, 0x1c);
   checkInlineTree(InlinePath::Aligned, 0x44);
   checkInlineTree(InlinePath::Aligned, 0x60);
   checkInlineTree(InlinePath::Aligned, 0x64);
@@ -1888,6 +2070,7 @@ int main() {
   checkPlaybackDiagnostics();
   checkSinkCtor();
   checkSinkCtor(11);
+  checkSinkCtor(12);
   checkSinkCtor(10);
   for (auto first : {0xd503245fu, 0xd50324dfu, 0xf800865eu, paciasp, 0xd10103ffu, 0xa9bf7bfdu}) {
     Fixture f;
@@ -2057,6 +2240,8 @@ int main() {
   checkDisableCurrentCodec();
   checkAvdtScan();
   checkAdaptiveBounds();
+  checkVendorTails();
+  checkVendorFallbacks();
   checkAdaptiveSepAndEquals();
   checkAdaptive();
 }

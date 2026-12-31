@@ -215,6 +215,11 @@
     <string name="adaptive_hits">aptX Adaptive · allowed %1$s · HAL config %2$s · offload start %3$s</string>
     <string name="lossless_hits">aptX Adaptive 44.1 kHz · HAL configurations %1$s · Last rate %2$s Hz (QHS off, standard BR/EDR)</string>
     <string name="unlock_hd">Play 24-bit audio on supported devices.</string>
+    <string name="lhdc_beta">LHDC v5 (Beta)</string>
+    <string name="lhdc_missing">This device’s firmware does not include LHDC v5. Native support starts with One UI 9.0.</string>
+    <string name="lhdc_beta_warning">This firmware has no native LHDC v5 encoder. The beta uses the open-source AOSP encoder bundled with the app to process audio in software.\n\nIt has not been tested on a physical device. Audio may cut out, battery use may increase, and Bluetooth may become unstable. Some receivers may not work.\n\nAfter enabling it, restart Bluetooth or restart your device.</string>
+    <string name="lhdc_beta_enable">Enable</string>
+    <string name="lhdc_beta_diagnostics">LHDC v5 (Beta) · %1$s · %2$s Hz · %3$s frames encoded</string>
     <string name="unlock_lhdc">Use the built-in software encoder.</string>
     <string name="lhdc_bitrate_title">LHDC v5 bitrate</string>
     <string name="lhdc_bitrate_hint">The receiver may limit the actual bitrate.</string>

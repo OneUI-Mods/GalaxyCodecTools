@@ -8,6 +8,25 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DiagnosticReportBuilderTest {
+    @Test fun softwareLhdcSeparatesFirmwareConsentReadinessAndEncodedFrames() {
+        val settings = CodecSettings(unlockLhdcv5Beta = true)
+        val snapshot = Snapshot(pid = 12, nativeStatus = "state=installed;gates=0x9;lhdcv5_sw_ready=1;" +
+            "lhdcv5_sw_frames=123;lhdcv5_sw_rate=48000;rva_offload_rsp=0x30",
+            supportedCodecTypes = "7=SSC,8=SSC UHQ,11=LHDC V5", prioritiesSummary = "7=8001,11=5002",
+            offloadingSummary = "7=8001,11=5002").forStorage(Snapshot(pid = 12))
+        val report = DiagnosticReportBuilder.build("test", 12, emptyMap(), settings, snapshot, emptyList())
+        assertTrue("unlockLhdcv5Beta=true" in report)
+        assertTrue("lhdcv5_sw_frames=123" in report && "lhdcv5_sw_rate=48000" in report)
+        assertEquals(setOf(8, 9, 11), snapshot.a2dpEvidence.supported)
+        val entry = CodecCatalog.entries.first { it.index == 7 }
+        assertEquals(CodecState.UNLOCKED_SW, CodecCatalog.state(entry, snapshot))
+        val pending = snapshot.copy(supportedCodecTypes = "7=SSC")
+        assertTrue("lhdcv5_sw_bt_toggle_required" in DiagnosticReportBuilder.diagnosisHints(settings, pending))
+        assertEquals(CodecState.DISABLED, CodecCatalog.state(entry, pending))
+        val stock = pending.copy(nativeStatus = "state=installed;gates=0xf")
+        assertFalse(DiagnosticReportBuilder.diagnosisHints(settings, stock).any { it.startsWith("lhdcv5_sw") })
+    }
+
     @Test fun sbcXqSettingsAndMeasurementsSurviveSnapshotStorage() {
         val settings = CodecSettings(sbcXqMode = SbcXqMode.XQ_551)
         val status = "sbc_xq_ready=1;sbc_xq_sw_ready=1;sbc_xq_mode=3;sbc_xq_target_bp=47;" +

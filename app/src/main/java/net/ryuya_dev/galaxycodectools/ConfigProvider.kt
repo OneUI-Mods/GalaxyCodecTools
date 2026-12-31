@@ -120,6 +120,8 @@ class ConfigProvider : ContentProvider() {
                 if (uid == Process.SYSTEM_UID && callingPackage == "com.android.settings") {
                     val report = store.snapshot()
                     val status = report.status
+                    CodecPolicy.measuredLhdcv5Gate(report.nativeStatus)?.let { putBoolean("lhdcv5Supported", it) }
+                    putBoolean("lhdcv5SwReady", CodecPolicy.lhdcv5SoftwareReady(report.nativeStatus))
                     putBoolean("aptxLlReady", status["aptx_ll_ready"] == "1" &&
                         status["state"] in setOf("installed", "partial"))
                     putBoolean("adaptiveReady", status["aptx_ad_ready"] == "1" &&

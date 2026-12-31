@@ -263,6 +263,13 @@ class LicensesActivity : AppCompatActivity() {
 }
 
 internal fun licenseCatalog(compileOnlyNote: String, readAsset: (String) -> String) = listOf(
+    LicenseEntry("aosp:lhdcv5", "AOSP LHDC v5 Encoder (Rust)", "Apache License 2.0",
+        note = "Copyright (C) 2025 The Android Open Source Project") {
+        "Copyright (C) 2025 The Android Open Source Project\n\n" + readAsset("apache.txt")
+    },
+    LicenseEntry("kiss_fft", "KISS FFT", "BSD-3-Clause", note = "Copyright (c) 2003-2010, Mark Borgerding") {
+        readAsset("kiss_fft.txt")
+    },
     LicenseEntry("androidx", "AndroidX", "Apache-2.0") { readAsset("apache.txt") },
     LicenseEntry("com.google.android.material:material", "Material Components", "Apache-2.0", "1.14.0") {
         readAsset("apache.txt")

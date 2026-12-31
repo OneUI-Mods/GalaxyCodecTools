@@ -516,7 +516,7 @@ internal class A2dpHooks(
                 val device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
                 when (intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)) {
                     BluetoothProfile.STATE_DISCONNECTED -> disconnected(device)
-                    BluetoothProfile.STATE_CONNECTED -> if (device != null && CodecPolicy.unlock(settings, 7)) {
+                    BluetoothProfile.STATE_CONNECTED -> if (device != null && CodecPolicy.unlock(settings, settings.lhdcv5Index)) {
                         a2dpService()?.let { applyCurrentLhdc(it, device, false) }
                     }
                 }
@@ -874,11 +874,11 @@ internal class A2dpHooks(
     private fun applySettings(next: CodecSettings, sbcXqRouteReady: Boolean = false) {
         val sbcXqChanged = sbcXqRouteReady && adapterOn && next.sbcXqChangedFrom(settings)
         val latencyChanged = settings.lowLatencyEnabled != next.lowLatencyEnabled
-        val bitrateEnabled = CodecPolicy.unlock(next, 7)
+        val bitrateEnabled = CodecPolicy.unlock(next, next.lhdcv5Index)
         val bitrateChanged = bitrateEnabled &&
-            (!CodecPolicy.unlock(settings, 7) || settings.lhdcBitrate != next.lhdcBitrate)
+            (!CodecPolicy.unlock(settings, settings.lhdcv5Index) || settings.lhdcBitrate != next.lhdcBitrate)
         if (!bitrateEnabled) lhdcBitrateAttempts.reset()
-        if (latencyChanged || !next.lhdcv5Supported) lhdcAttempts.reset()
+        if (latencyChanged || (!next.lhdcv5Supported && !bitrateEnabled)) lhdcAttempts.reset()
         // 再構成の通知から参照される Java 側のオフロード判定も、送信前に切り替える。
         settings = next
         if (!latencyChanged && !bitrateChanged && !sbcXqChanged) return
@@ -890,7 +890,7 @@ internal class A2dpHooks(
             val device = activeDevice(service).getOrThrow() ?: return
             if (sbcXqChanged) applyCurrentSbcXq(service, device, next)
             if (!latencyChanged && !bitrateChanged) return
-            if (next.lhdcv5Supported) applyCurrentLhdc(service, device, latencyChanged)
+            if (next.lhdcv5Supported || bitrateEnabled) applyCurrentLhdc(service, device, latencyChanged)
             if (!latencyChanged) return
             val method = allowLatency ?: return
             val adapter = requireNotNull(resolver.getAdapterService(service))
@@ -940,9 +940,12 @@ internal class A2dpHooks(
         val dynamicOffloadGate = hasSbcXqDynamicOffloadGate(status)
         val sbcXqRouteReady = canNegotiateSbcXq(summaries.offloading, dynamicOffloadGate)
         val hasLhdcv5 = CodecPolicy.hasLhdcv5Gate(status)
+        val swReady = CodecPolicy.lhdcv5SoftwareReady(status)
         // 認識できなかったネイティブ経路に Java 側から新しい設定を渡さない。
         val effectiveSettings = if (!status.contains("is_supported=1")) disabled else next.copy(
             lhdcv5Supported = hasLhdcv5,
+            lhdcv5SwReady = swReady,
+            unlockLhdcv5Beta = next.unlockLhdcv5Beta && swReady,
             unlockLhdcv5 = next.unlockLhdcv5 && hasLhdcv5,
             unlockAptxAdaptive = next.unlockAptxAdaptive && status.contains("aptx_ad_ready=1"),
             unlockAptxLl = next.unlockAptxLl && status.contains("aptx_ll_ready=1"),
@@ -964,6 +967,7 @@ internal class A2dpHooks(
         awaitingNative = next.masterEnabled && (!effectiveSettings.masterEnabled ||
             (next.unlockAptxAdaptive && !effectiveSettings.unlockAptxAdaptive) ||
             (next.unlockAptxLl && !effectiveSettings.unlockAptxLl) ||
+            (next.unlockLhdcv5Beta && !hasLhdcv5 && !swReady) ||
             (sbcXqRouteReady && requested.sbcXqActive && targetMode == SbcXqMode.OFF))
         if (!changed && settings == effectiveSettings && lastEffective != null) return true
         if (settings != effectiveSettings) reports.advance()
@@ -971,7 +975,8 @@ internal class A2dpHooks(
         if (!settings.masterEnabled || !settings.unlockAptxAdaptive) cancelRetry()
         pendingActivate.get()?.let {
             if (!settings.masterEnabled || (it.type == 5 && !settings.unlockAptxAdaptive) ||
-                (it.type == 10 && !settings.unlockAptxLl)) cancelActivation(it)
+                (it.type == 10 && !settings.unlockAptxLl) ||
+                (it.type == 11 && !CodecPolicy.unlock(settings, 11))) cancelActivation(it)
         }
         val ready = if (status.contains("aptx_ad_ready=1")) 1 else 0
         fun flag(request: Boolean, active: Boolean) = if (request == active) "$active" else "$active(requested=$request)"
@@ -984,6 +989,7 @@ internal class A2dpHooks(
                 "hd=${flag(requested.unlockAptxHd, masterEnabled && unlockAptxHd)}" +
                 "(offload=${flag(requested.offloadAptxHd, masterEnabled && unlockAptxHd && offloadAptxHd)}) " +
                 "lhdc=${flag(requested.unlockLhdcv5, masterEnabled && unlockLhdcv5)} " +
+                "lhdcBeta=${flag(requested.unlockLhdcv5Beta, masterEnabled && unlockLhdcv5Beta)} " +
                 "lhdcBitrate=$lhdcBitrate " +
                 "opus=${flag(requested.unlockOpus, masterEnabled && unlockOpus)} " +
                 "aacOffload=${flag(requested.offloadAac, masterEnabled && offloadAac)} " +
@@ -1149,6 +1155,7 @@ internal class A2dpHooks(
         if (Build.VERSION.SDK_INT >= 35) {
             val installed = CodecApi35.installAdaptiveFactories(module, resolver, "codec", ids,
                 { id, error -> context.hookError(id, error) }, hookedMethods = hookedMethods, reloadGate = reloadGate,
+                lhdcV5Sw = { !retired && CodecPolicy.unlock(settings, 11) },
                 aptxLlEnabled = {
                     val s = settings
                     !retired && s.masterEnabled && s.unlockAptxLl
@@ -1162,10 +1169,13 @@ internal class A2dpHooks(
         if (specific != null) {
             register("codec.BluetoothCodecConfig.sameCodecSpecificParameters", specific) { chain, result ->
                 val s = settings
-                if (result != true || !s.masterEnabled || !s.unlockAptxAdaptive) return@register result
+                if (result != true || !s.masterEnabled) return@register result
                 val current = chain.thisObject as? Config ?: return@register result
                 val requested = chain.args[0] as? Config ?: return@register result
-                if (index(current) != 5 || index(requested) != 5) return@register result
+                if (CodecPolicy.unlock(s, 11) && index(current) == 11 && index(requested) == 11)
+                    return@register current.codecSpecific1 == requested.codecSpecific1 &&
+                        current.codecSpecific2 == requested.codecSpecific2
+                if (!s.unlockAptxAdaptive || index(current) != 5 || index(requested) != 5) return@register result
                 sameAdaptiveCodecSpecific(current.codecSpecific4, requested.codecSpecific4)
             }
         }
@@ -1400,7 +1410,7 @@ internal class A2dpHooks(
             val codecId = chain.args[0] as Int
             val activeIndex = if (s.lhdcv5Supported && codecId == CodecPolicy.CODEC_UNKNOWN) null
                 else activeCodecIndex(chain.thisObject!!)
-            if (activeIndex != 10 && !s.unlockAptxAdaptive &&
+            if (activeIndex != 10 && !(activeIndex == 11 && CodecPolicy.unlock(s, 11)) && !s.unlockAptxAdaptive &&
                 (activeIndex == 5 || codecId == CodecPolicy.CODEC_APTX_ADAPTIVE))
                 return@hook result
             CodecPolicy.isOffloadSupportedCodec(s, codecId, result as Boolean, activeIndex)
@@ -1537,7 +1547,7 @@ internal class A2dpHooks(
 
     private fun lhdcConfig(config: Config, specific1: Long, specific2: Long): Config {
         val builder = BluetoothCodecConfig.Builder()
-        CodecCompat.setType(builder, 7, config, settings)
+        CodecCompat.setType(builder, index(config), config, settings)
         return builder.setSampleRate(config.sampleRate).setBitsPerSample(config.bitsPerSample)
             .setChannelMode(config.channelMode).setCodecPriority(config.codecPriority)
             .setCodecSpecific1(specific1).setCodecSpecific2(specific2)
@@ -1558,13 +1568,13 @@ internal class A2dpHooks(
     private fun applyLhdcBitrate(service: Any, device: BluetoothDevice, current: Config, latencyToggled: Boolean) {
         val s = settings
         if (retired || automaticLhdcRequest.get() != null) return
-        if (!s.lhdcv5Supported || index(current) != 7) {
+        if (index(current) != s.lhdcv5Index || (!s.lhdcv5Supported && !s.unlockLhdcv5Beta)) {
             lhdcAttempts.reset(device)
             lhdcBitrateAttempts.reset(device)
             return
         }
         // 同じ接続イベントで低遅延も変わる場合、古い構成からの二重要求で片方を消さない。
-        val specific1 = if (CodecPolicy.unlock(s, 7))
+        val specific1 = if (CodecPolicy.unlock(s, s.lhdcv5Index))
             lhdcBitrateAttempts.request(device, current.codecSpecific1, s.lhdcBitrate) else null
         val specific2 = if (latencyToggled || s.lowLatencyEnabled)
             lhdcAttempts.request(device, current.codecSpecific2, s.lowLatencyEnabled) else null
@@ -1573,7 +1583,8 @@ internal class A2dpHooks(
         // 自動適用を手動選択として扱うと、別の接続先がアクティブになることがある。
         automaticLhdcRequest.set(request)
         try {
-            val native = specific1 != null && requestNativeCodecPreference(service, device, request)
+            val native = (specific1 != null || CodecPolicy.unlock(s, 11)) &&
+                requestNativeCodecPreference(service, device, request)
             if (!native) {
                 val method = preferenceMethod ?: return
                 method.isAccessible = true
@@ -1629,7 +1640,7 @@ internal class A2dpHooks(
             }
         } else null
         val specific1 = CodecPolicy.lhdcV5PreferenceSpecific1(s, type, config.codecSpecific1)
-        val specific2 = if (s.lowLatencyEnabled && s.lhdcv5Supported && type == 7 &&
+        val specific2 = if (s.lowLatencyEnabled && type == s.lhdcv5Index && (s.lhdcv5Supported || s.unlockLhdcv5Beta) &&
             !CodecPolicy.hasLhdcV5LlTag(config.codecSpecific2))
             CodecPolicy.lhdcV5LowLatencySpecific2(config.codecSpecific2, true) else config.codecSpecific2
         val replacement = if (specific1 != config.codecSpecific1 || specific2 != config.codecSpecific2)
@@ -1752,7 +1763,7 @@ internal class A2dpHooks(
                 val config = (status.get(event) as? BluetoothCodecStatus)?.codecConfig
                 val type = config?.let(::index)
                 if (type != null && (type != 5 || settings.unlockAptxAdaptive) &&
-                    (type != 10 || settings.unlockAptxLl)) {
+                    (type != 10 || settings.unlockAptxLl) && (type != 11 || CodecPolicy.unlock(settings, 11))) {
                     val normalized = CodecPolicy.normalizeBigDataCodecId(type, original, settings.lhdcv5Supported)
                     if (original != normalized) value.setInt(event, normalized)
                 }
@@ -1847,7 +1858,7 @@ internal class A2dpHooks(
                     .onFailure { context.hookError("priority $type", it) }.getOrDefault(source)
             }
         }
-        for (type in intArrayOf(5, 10)) {
+        for (type in intArrayOf(5, 10, 11)) {
             if (!CodecPolicy.unlock(s, type) || result.any { it != null && index(it) == type }) continue
             val added = runCatching { build(type, CodecPolicy.priority(s, type, -1)) }
                 .onFailure { context.hookError("priority $type", it) }.getOrNull()

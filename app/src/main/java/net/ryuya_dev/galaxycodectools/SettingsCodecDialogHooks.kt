@@ -2,6 +2,7 @@ package net.ryuya_dev.galaxycodectools
 
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothA2dp
+import android.bluetooth.BluetoothCodecConfig
 import android.bluetooth.BluetoothCodecStatus
 import android.content.Context
 import android.content.DialogInterface
@@ -20,18 +21,21 @@ import java.lang.reflect.Modifier
 import java.util.WeakHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 
-internal data class DialogCodecTypes(val adaptive: Boolean = false, val aptxLl: Boolean = false) {
-    fun save() = booleanArrayOf(adaptive, aptxLl)
+internal data class DialogCodecTypes(
+    val adaptive: Boolean = false, val aptxLl: Boolean = false, val lhdcV5Sw: Boolean = false,
+) {
+    fun save() = booleanArrayOf(adaptive, aptxLl, lhdcV5Sw)
 
     companion object {
         fun restore(values: BooleanArray?) =
-            DialogCodecTypes(values?.getOrNull(0) == true, values?.getOrNull(1) == true)
+            DialogCodecTypes(values?.getOrNull(0) == true, values?.getOrNull(1) == true, values?.getOrNull(2) == true)
 
         fun read(enabled: (String) -> Boolean): DialogCodecTypes {
             if (!enabled("masterEnabled")) return DialogCodecTypes()
             return DialogCodecTypes(
                 enabled("unlockAptxAdaptive") && enabled("adaptiveReady"),
                 enabled("unlockAptxLl") && enabled("aptxLlReady"),
+                !enabled("lhdcv5Supported") && enabled("unlockLhdcv5Beta") && enabled("lhdcv5SwReady"),
             )
         }
     }
@@ -120,6 +124,7 @@ internal class SettingsCodecDialogHooks(
             val resolver = A2dpSymbols(loader)
             val installed = CodecApi35.installAdaptiveFactories(module, resolver, "codec.Settings", ids,
                 { id, error -> context.hookError(id, error) }, hookedMethods = hookedMethods, reloadGate = reloadGate,
+                lhdcV5Sw = { !retired && types.lhdcV5Sw },
                 aptxLlEnabled = { !retired && types.aptxLl }) { !retired && types.adaptive }
             if (installed) resolver.codecTypeCallers().forEach { caller ->
                 deoptimize("deopt.Settings.Builder.setCodecType", caller)
@@ -158,28 +163,31 @@ internal class SettingsCodecDialogHooks(
         // 純正表示に戻った場合や取得失敗時に、直前の選択可否を流用しない。
         synchronized(flags) { flags.remove(pref) }
         val settings = context.readConfiguration()
-        val (adaptive, aptxLl) = (settings?.let { DialogCodecTypes.read(it::getBoolean) } ?: DialogCodecTypes())
+        val (adaptive, aptxLl, lhdcV5Sw) = (settings?.let { DialogCodecTypes.read(it::getBoolean) } ?: DialogCodecTypes())
             .also { types = it }
         if (settings == null) return skip("updateState", "no_settings")
         if (!settings.getBoolean("masterEnabled")) return resumed("updateState")
         val a2dp = symbols.a2dp.get(controller) as? BluetoothA2dp ?: return skip("updateState", "no_a2dp")
         val status = symbols.status.invoke(controller) as BluetoothCodecStatus?
-        val local = status?.codecsLocalCapabilities.orEmpty().mapNotNull { CodecCompat.option(it, adaptive, aptxLl) }
+        val stockLhdc = settings.getBoolean("lhdcv5Supported", !lhdcV5Sw && Build.VERSION.SDK_INT >= 37)
+        fun option(config: BluetoothCodecConfig) = CodecCompat.option(config, adaptive, aptxLl, lhdcV5Sw, stockLhdc)
+        val local = status?.codecsLocalCapabilities.orEmpty().mapNotNull(::option)
         // 接続中の能力一覧から省かれた端末側のコーデックも末尾に補い、重複時は前者を優先する。
         val supported = runCatching { CodecCompat.supported(a2dp) }
             .onFailure { context.hookError("Settings.getSupportedCodecTypes", it) }.getOrDefault(emptyList())
         val selectable = status?.codecsSelectableCapabilities.orEmpty()
-            .mapNotNull { CodecCompat.option(it, adaptive, aptxLl)?.first }.toSet()
+            .mapNotNull { option(it)?.first }.toSet()
         val hd = status != null && symbols.hd.invoke(controller) == true
         val ui = symbols.uiContext(pref) ?: context
         // 繁体字中国語（zh-TW / zh-Hant）と簡体字中国語（zh-CN）を区別できるよう言語タグ全体を渡す。
         val language = ui.resources.configuration.locales[0]?.toLanguageTag()
         val plan = SettingsCodecListPolicy.buildPlan(
             localCodecs = local + supported.filterNot { (id, _) ->
-                !aptxLl && id == SettingsCodecListPolicy.CODEC_ID_APTX_LL
+                (!aptxLl && id == SettingsCodecListPolicy.CODEC_ID_APTX_LL) ||
+                    (!stockLhdc && !lhdcV5Sw && id == SettingsCodecListPolicy.CODEC_ID_LHDCV5)
             },
             selectableCodecIds = selectable,
-            activeCodec = status?.codecConfig?.let { CodecCompat.option(it, adaptive, aptxLl) },
+            activeCodec = status?.codecConfig?.let(::option),
             hdAudioEnabled = hd,
             deviceConnected = status != null,
             unsupportedSuffix = SettingsCodecListPolicy.unsupportedSuffix(language),
