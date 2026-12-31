@@ -217,7 +217,7 @@
     <string name="unlock_hd">Reproduz áudio de 24 bits em dispositivos compatíveis.</string>
     <string name="lhdc_beta">LHDC v5 (Beta)</string>
     <string name="lhdc_missing">O firmware deste dispositivo não inclui o LHDC v5 nativo. O suporte nativo está disponível a partir da One UI 9.0.</string>
-    <string name="lhdc_beta_warning">Como este firmware não inclui o LHDC v5 nativo, o app usa o codificador de código aberto do AOSP integrado ao app para codificar o áudio por software.\n\nEste recurso beta ainda não foi testado em dispositivos reais. Pode haver cortes no áudio, aumento do consumo de bateria e instabilidade no Bluetooth. Alguns receptores podem ser incompatíveis.\n\nApós a ativação, desligue e ligue o Bluetooth ou reinicie o dispositivo.</string>
+    <string name="lhdc_beta_warning">Como este firmware não inclui o LHDC v5 nativo, o app usa o codificador de código aberto do AOSP integrado ao app para codificar o áudio por software.\n\nEste é um recurso beta experimental. Pode haver cortes no áudio, aumento do consumo de bateria e instabilidade no Bluetooth. Alguns receptores podem ser incompatíveis.\n\nApós a ativação, desligue e ligue o Bluetooth ou reinicie o dispositivo.</string>
     <string name="lhdc_beta_enable">Ativar</string>
     <string name="lhdc_beta_diagnostics">LHDC v5 (Beta) · %1$s · %2$s Hz · %3$s quadros codificados</string>
     <string name="unlock_lhdc">Usa o codificador de software integrado.</string>
