@@ -83,23 +83,32 @@ internal class LhdcLatencyAttempts<D : Any> {
 }
 
 internal class LhdcBitrateAttempts<D : Any> {
-    private val targets = mutableMapOf<D, LhdcBitrate>()
+    private val targets = mutableMapOf<D, Pair<LhdcBitrate, Int>>()
 
     @Synchronized fun reset(device: D? = null) {
         if (device == null) targets.clear() else targets.remove(device)
     }
 
-    @Synchronized fun request(device: D, current: Long, target: LhdcBitrate): Long? {
+    @Synchronized fun request(
+        device: D,
+        current: Long,
+        target: LhdcBitrate,
+        currentSampleRate: Int = 0,
+        targetSampleRate: Int = currentSampleRate,
+    ): Long? {
+        val key = target to targetSampleRate
         val previous = targets[device]
-        if (previous == target) return null
+        if (previous == key) return null
         val quality = CodecPolicy.lhdcV5QualityIndex(current)
+        val rateMatches = currentSampleRate == targetSampleRate
         // 既定の自動設定では未指定のまま接続できる。固定値から自動に戻すときは明示的に送る。
-        if (quality == target.qualityIndex || (target == LhdcBitrate.AUTO && quality == null && previous == null)) {
+        if ((quality == target.qualityIndex && rateMatches) ||
+            (target == LhdcBitrate.AUTO && quality == null && previous == null && rateMatches)) {
             targets.remove(device)
             return null
         }
         // 上限が 400 kbps の機器が低い値を返しても、切断か目標変更まで再要求しない。
-        targets[device] = target
+        targets[device] = key
         return CodecPolicy.lhdcV5QualitySpecific1(target, current)
     }
 }
@@ -121,6 +130,31 @@ internal object CodecPolicy {
         if (type == s.lhdcv5Index && unlock(s, type) && s.lhdcBitrate != LhdcBitrate.AUTO &&
             (current and LHDCV5_QUALITY_MASK == 0L || lhdcV5QualityIndex(current) == LhdcBitrate.AUTO.qualityIndex))
             lhdcV5QualitySpecific1(s.lhdcBitrate, current) else current
+
+    // @Fexture69 さんの提案に感謝。接続中の通知で一度だけの要求を消費しない。
+    fun shouldApplyLhdcBitrate(toggled: Boolean, connectionState: Int?): Boolean =
+        toggled || connectionState == null || connectionState == 2
+
+    fun shouldRecheckLhdc(s: CodecSettings): Boolean {
+        if (!s.masterEnabled || !(s.lhdcv5Supported || s.unlockLhdcv5Beta)) return false
+        val wantBitrate = unlock(s, s.lhdcv5Index) && s.lhdcBitrate != LhdcBitrate.AUTO
+        val wantLatency = s.lowLatencyEnabled
+        return wantBitrate || wantLatency
+    }
+
+    private const val SAMPLE_RATE_44100 = 1
+    private const val SAMPLE_RATE_48000 = 2
+    private const val SAMPLE_RATE_96000 = 8
+
+    // 44.1/48 kHz では 900 kbps が上限のため、相手が対応する場合だけ 96 kHz を選ぶ。
+    fun lhdcV5TargetSampleRate(bitrate: LhdcBitrate, currentSampleRate: Int, selectableSampleRates: Int): Int {
+        if (bitrate != LhdcBitrate.HIGH_1000) return currentSampleRate
+        if ((currentSampleRate == SAMPLE_RATE_44100 || currentSampleRate == SAMPLE_RATE_48000) &&
+            (selectableSampleRates and SAMPLE_RATE_96000) != 0) {
+            return SAMPLE_RATE_96000
+        }
+        return currentSampleRate
+    }
 
     const val LHDCV5_LL_TAG = 0x5C000000L
     const val LHDCV5_LL_MASK = 0xFF000001L

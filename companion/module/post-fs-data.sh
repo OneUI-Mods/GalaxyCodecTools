@@ -40,6 +40,7 @@ prepare_hal() (
         exit 0
     }
 
+    # @Fexture69 さんの提案に感謝。置換先が消えていてもパッチ作成前に親を復元する。
     [ -f "$stock" ] || fallback
     vendor_fp=$(vendor_build_id)
     if "$patcher" audio-hal --is-patched "$stock" >/dev/null 2>&1; then
@@ -67,6 +68,7 @@ prepare_hal() (
         fi
         echo "HAL の先行マウントを検出したため純正ハッシュを維持します"
         if ! "$patcher" audio-hal --verify-only "$target" >/dev/null 2>&1; then
+            mkdir -p "${target%/*}" || fallback
             "$patcher" audio-hal "$stock" "$target" || fallback
         fi
     else
@@ -74,6 +76,7 @@ prepare_hal() (
         sha256sum "$stock" > "$MODDIR/stock.sha256.tmp" || fallback
         if ! cmp -s "$MODDIR/stock.sha256.tmp" "$MODDIR/stock.sha256" ||
            ! "$patcher" audio-hal --verify-only "$target" >/dev/null 2>&1; then
+            mkdir -p "${target%/*}" || fallback
             "$patcher" audio-hal "$stock" "$target" || fallback
         fi
         mv -f "$MODDIR/stock.sha256.tmp" "$MODDIR/stock.sha256" || fallback

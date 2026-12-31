@@ -301,8 +301,9 @@ internal object CompanionModuleInstaller {
                 echo GCT_LIVE_ONLY_ROOT
                 return 0
             fi
-            install_dir=$(mktemp -d /data/adb/.gct-install.XXXXXX 2>/dev/null) ||
-                install_dir=$(mktemp -d /data/local/tmp/gct-install.XXXXXX) || return 1
+            # @Fexture69 さんの提案に感謝。インストール用の ZIP は root 専用の領域だけに置く。
+            install_dir=$(mktemp -d /data/adb/gct_companion_install.XXXXXX) || return 1
+            chmod 0700 "$install_dir" || return 1
             cat "$source/companion.zip" > "$install_dir/companion.zip" &&
                 (umask 022; timeout -k 5 90 "$@" "$install_dir/companion.zip" >&2) || return 1
             echo GCT_PERSISTED
@@ -327,9 +328,6 @@ internal object CompanionModuleInstaller {
             trap cleanup EXIT
             trap 'exit 1' HUP INT TERM
             prepare_live() {
-                if [ -z "$GALAXY_CODEC_LIVE_DIR" ] && ! mkdir -p "$LIVE_DIR" 2>/dev/null; then
-                    LIVE_DIR=/data/local/tmp/galaxy_codec_tools_live
-                fi
                 # リンクと別ユーザー所有のディレクトリを拒否し、root 所有なら権限を揃える。
                 [ ! -L "$LIVE_DIR" ] && mkdir -p "$LIVE_DIR" &&
                     [ "$(stat -c '%u' "$LIVE_DIR")" = 0 ] && chmod 0700 "$LIVE_DIR" &&
@@ -360,7 +358,7 @@ internal object CompanionModuleInstaller {
         """.trimIndent()
     }
 
-    internal class Output(stream: InputStream, maxBytes: Int = 64 * 1024) {
+    internal class Output(private val stream: InputStream, maxBytes: Int = 64 * 1024) {
         var timedOut = false
             private set
         private val bytes = ByteArrayOutputStream()
@@ -383,15 +381,25 @@ internal object CompanionModuleInstaller {
             thread(isDaemon = true, name = "CompanionOutput") { reader.run() }
         }
 
+        fun close() {
+            reader.cancel(true)
+            runCatching { stream.close() }.getOrDefault(Unit)
+        }
+
         fun collect(timeoutMs: Long = 2000): String {
             try {
                 reader.get(timeoutMs, TimeUnit.MILLISECONDS)
             } catch (_: TimeoutException) {
                 // 子孫がパイプを保持していても、取得済みのマーカーと終了コードを使う。
                 timedOut = true
-                reader.cancel(true)
-            } catch (_: Exception) {
-                reader.cancel(true)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            } catch (_: java.util.concurrent.CancellationException) {
+                // 既に呼び出し側で閉じられている。
+            } catch (_: java.util.concurrent.ExecutionException) {
+                // 読み取り済みのマーカーだけを利用する。
+            } finally {
+                close()
             }
             return bytes.toString("UTF-8")
         }
@@ -405,10 +413,12 @@ internal object CompanionModuleInstaller {
         } catch (e: Exception) {
             return RootResult(false, e.toString(), rootDenied = true)
         }
+        var stdout: Output? = null
+        var stderr: Output? = null
         return try {
             process.outputStream.close()
-            val stdout = Output(process.inputStream, maxOutputBytes)
-            val stderr = Output(process.errorStream)
+            stdout = Output(process.inputStream, maxOutputBytes)
+            stderr = Output(process.errorStream)
             if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
                 // 一時ファイルを片付けるシェルの終了処理を待ってから、必要な場合だけ強制終了する。
                 process.destroy()
@@ -426,6 +436,9 @@ internal object CompanionModuleInstaller {
         } catch (e: Exception) {
             process.destroyForcibly()
             RootResult(false, e.toString())
+        } finally {
+            stdout?.close()
+            stderr?.close()
         }
     }
 }

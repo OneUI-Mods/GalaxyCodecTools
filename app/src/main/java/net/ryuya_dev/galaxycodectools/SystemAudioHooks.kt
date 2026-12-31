@@ -3,6 +3,7 @@ package net.ryuya_dev.galaxycodectools
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Message
@@ -255,7 +256,9 @@ internal class A2dpRecovery(
         val address = device.address ?: return false
         if (!BluetoothAdapter.checkBluetoothAddress(address)) return false
         val key = "0x80:$address"
-        val codec = if (failedMethod == null) args.getOrNull(1) as? Int ?: 0 else args.last() as Int
+        val codec = if (failedMethod == null) {
+            A2dpRecoveryPolicy.configChangeFormat(args.getOrNull(1) as? Int ?: 0)
+        } else args.lastOrNull() as? Int ?: return false
         val trigger = if (failedMethod == null) A2dpRecoveryPolicy.Trigger.CONFIG_CHANGE
             else A2dpRecoveryPolicy.Trigger.AVAILABILITY
         val lock = devicesLock.get(owner) ?: return false
@@ -291,6 +294,12 @@ internal class BtHelperOffloadCodec(loader: ClassLoader) {
     private val helper = loader.loadClass(BT_HELPER)
     private val config = helper.instanceField("mA2dpCodecConfig", loader.loadClass("android.bluetooth.BluetoothCodecConfig"))
     private val getCodecType = config.type.instanceGetter("getCodecType", Integer.TYPE)
+    private val extendedId = if (Build.VERSION.SDK_INT >= 35) runCatching {
+        val extended = config.type.getMethod("getExtendedCodecType").apply { isAccessible = true }
+        val id = extended.returnType.instanceGetter("getCodecId", java.lang.Long.TYPE)
+        val read: (Any) -> Long? = { current -> extended.invoke(current)?.let { id.invoke(it) as? Long } }
+        read
+    }.getOrNull() else null
     private val a2dpReader = runCatching { A2dpCodecReader(loader, helper, config.type) }.getOrNull()
     private val getBoolean = loader.loadClass("android.os.SystemProperties")
         .getMethod("getBoolean", String::class.java, java.lang.Boolean.TYPE).apply {
@@ -320,6 +329,8 @@ internal class BtHelperOffloadCodec(loader: ClassLoader) {
         val current = config.get(owner) ?: device?.let { a2dpReader?.read(owner, it) } ?: return null
         val codecType = getCodecType.invoke(current) as Int
         if (codecType != A2dpRecoveryPolicy.CODEC_TYPE_APTX_ADAPTIVE) return null
+        val id = runCatching { extendedId?.invoke(current) }.getOrNull()
+        if (!A2dpRecoveryPolicy.isAdaptiveCodec(codecType, Build.VERSION.SDK_INT, id)) return null
         return A2dpRecoveryPolicy.resolveInitialA2dpOffloadFormat(
             profile = A2dpRecoveryPolicy.A2DP_PROFILE, stockFormat = 0, codecType = codecType,
             offloadSupported = getBoolean.invoke(null, "ro.bluetooth.a2dp_offload.supported", false) as Boolean,
@@ -341,6 +352,9 @@ internal class RedirectedScoTracker {
     }
 
     fun target(token: Any): Any? = synchronized(lock) { redirectedScoClients[token] }
+
+    // 停止の受理と同時に取り出し、純正処理が失敗しても次の経路に持ち越さない。
+    fun take(token: Any): Any? = synchronized(lock) { redirectedScoClients.remove(token) }
 
     fun clear() = synchronized(lock) { redirectedScoClients.clear() }
 }
@@ -592,8 +606,8 @@ internal class CallAudioRoutes(private val loader: ClassLoader) {
             val callback = token.get(info) ?: return@stop null
             val requested = device.get(info) ?: return@stop null
             if (getType.invoke(requested) != CallAudioPolicy.DEVICE_TYPE_BLUETOOTH_SCO) return@stop null
-            // 純正が機器の一致を確認し、実際に経路を解除するまで記録を残す。
-            val target = tracker.target(callback) ?: return@stop null
+            // @Fexture69 さんの指摘に感謝。停止対象が一致したときだけ一度限りで消費する。
+            val target = tracker.take(callback) ?: return@stop null
             clone(info, target)
         }
     }
@@ -782,6 +796,7 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
     private val pendingUnmuteDeadline = ThreadLocal<Long>()
     private val sync = SystemAudioSync(::reportState) { master, fast, keep, disableMic ->
         settings = SystemAudioSettings(master, fast, keep, disableMic)
+        if (!settings.routingEnabled) redirectedSco.clear()
         refreshMicPreference()
     }
 
@@ -905,9 +920,12 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
             runCatching {
                 val redirect = routes.scoClientRouteRedirector()
                 register("system.AudioDeviceBroker.setCommunicationRouteForClient", method) { chain ->
-                    if (retired || !settings.routingEnabled) return@register chain.proceed()
-                    // SCO の開始失敗で直前のスピーカー経路に戻される前に、クライアントの要求を差し替える。
                     val args = chain.args
+                    if (retired || !settings.routingEnabled) {
+                        redirectedSco.update(args.firstOrNull(), null)
+                        return@register chain.proceed()
+                    }
+                    // SCO の開始失敗で直前のスピーカー経路に戻される前に、クライアントの要求を差し替える。
                     val target = runCatching {
                         redirect(requireNotNull(chain.thisObject), true, args[1], args[2])
                     }.onFailure { hookWarning("system.voipClient", it) }.getOrNull()
@@ -922,7 +940,10 @@ internal class SystemAudioHooks(private val module: HookEntry, val loader: Class
             runCatching {
                 val stop = routes.scoStopRequest(method.parameterTypes.single(), redirectedSco) ?: return@runCatching
                 register("system.AudioDeviceBroker.onSetCommunicationDeviceForClient", method) { chain ->
-                    if (retired || !settings.routingEnabled) return@register chain.proceed()
+                    if (retired || !settings.routingEnabled) {
+                        redirectedSco.clear()
+                        return@register chain.proceed()
+                    }
                     val cloned = runCatching { chain.args.firstOrNull()?.let(stop) }
                         .onFailure { hookWarning("system.voipStop", it) }.getOrNull()
                     if (cloned == null) chain.proceed() else chain.proceed(arrayOf(cloned))

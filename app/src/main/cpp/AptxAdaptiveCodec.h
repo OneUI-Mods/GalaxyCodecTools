@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace codec {
 // 純正の構造体には短い形式だけを格納し、AVDTP の送受信境界で変換する。
@@ -69,11 +70,20 @@ size_t buildQtiAptxAdaptiveOffloadStart(const uint8_t *stdCmd, size_t stdLen, ui
                                       size_t outCap, bool r22Enabled, uint64_t *llEpoch = nullptr);
 bool expandAptxAdaptiveAvdtTlv(uint8_t *start, uint8_t **endPtr, size_t maxTotalBytes, bool r22Enabled);
 
+// @Fexture69 さんの指摘に感謝。Itanium ABI の先頭への変位と型情報も元の表から引き継ぐ。
+constexpr size_t vtablePrefix = 2;
 struct AdaptiveLayout {
   size_t objectSize{}, stride{}, priorityOff{}, currentOff{}, capabilityOff{}, selectableOff{}, userOff{};
   size_t localOtaOff{}, peerCapsOff{}, peerConfigOff{};
   size_t vtableCount{}, setConfigSlot{}, setPeerSlot{}, initSlot{}, debugDumpSlot{};
   bool baseCtorHasCodecId{};
+
+  auto copyVtable(uintptr_t vtable) const {
+    std::array<uintptr_t, 16 + vtablePrefix> table{};
+    std::memcpy(table.data(), reinterpret_cast<const uintptr_t *>(vtable) - vtablePrefix,
+                (vtableCount + vtablePrefix) * sizeof(uintptr_t));
+    return table;
+  }
 
   bool operator==(const AdaptiveLayout &) const = default;
   bool valid() const {
@@ -110,7 +120,8 @@ const AdaptiveInfo &aptxAdaptiveSourceCaps();
 bool aptxAdaptiveCodecTypeEquals(const uint8_t *a, const uint8_t *b);
 bool aptxAdaptiveCodecEquals(const uint8_t *a, const uint8_t *b);
 int adaptiveSampleRate(const uint8_t *info);
-bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAllocator allocate);
+bool buildAptxAdaptiveHalConfig(const uint8_t *config, uint8_t *hal, AdaptiveAllocator allocate,
+                                bool r22Enabled = true);
 // setCodecConfig の戻り値は Android 14 では bool、Android 15 以降では tA2DP_STATUS。
 void *createAptxAdaptive(int priority, AdaptiveAllocator allocate, uintptr_t constructor,
                          uintptr_t vtable, bool setConfigReturnsStatus, const AdaptiveLayout &layout);

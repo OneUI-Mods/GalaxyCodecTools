@@ -163,11 +163,18 @@ case "$1" in
     sha256sum)
         if [ "$2" = "$GALAXY_CODEC_APM_STOCK" ]; then
             digest=$(sha256sum "$root/init_apm") || exit 1
+        elif [ "$2" = "${expected_hal:-$standard}" ]; then
+            digest=$(sha256sum "$root/init_stock") || exit 1
         else
             digest=$(sha256sum "$root/init_nvm") || exit 1
         fi
         printf '%s  %s\n' "${digest%% *}" "$2" ;;
     umount)
+        if [ "$2" = "${expected_hal:-$standard}" ]; then
+            echo umount >> "$root/binds"
+            cp "$root/underlying_hal" "$root/init_stock"
+            exit
+        fi
         if [ "$2" = "$GALAXY_CODEC_APM_STOCK" ]; then
             echo umount >> "$root/apm_mounts"
             cp "$root/underlying_apm" "$root/init_apm"
@@ -198,6 +205,8 @@ case "$1" in
         [ "$2 $3" = "-o bind" ] && [ "$5" = "${expected_hal:-$standard}" ] || exit 1
         echo bind >> "$root/binds"
         [ ! -f "$root/bind_failed" ] || exit 1
+        cp "$root/init_stock" "$root/underlying_hal"
+        [ ! -f "$root/bad_hal_mount" ] || exit 0
         cp "$4" "$root/init_stock" ;;
     cmp)
         if [ "$3" = "$GALAXY_CODEC_APM_STOCK" ]; then cmp -s "$root/init_apm" "$4"
@@ -234,6 +243,9 @@ check_state() {
     [ "$(cat "$props.debug.galaxycodectools.sbc_xq_hal")" = "${3:-$1}" ]
 }
 
+mkdir -p "$GALAXY_CODEC_PROC/1/ns" "$GALAXY_CODEC_PROC/self/ns"
+ln -s 'mnt:[12]' "$GALAXY_CODEC_PROC/1/ns/mnt"
+ln -s 'mnt:[12]' "$GALAXY_CODEC_PROC/self/ns/mnt"
 hash="$MODPATH/stock.sha256"
 build="$MODPATH/stock.build"
 echo stock:1 > "$standard"
@@ -260,6 +272,14 @@ check_state 1 pending_mount
 [ "$(cat "$hash")" = "$original" ]
 [ "$(cat "$target")" = patched:1 ]
 [ "$(cat "$stock")" = old:1 ]
+# 置換先の親ディレクトリも消失した場合は起動処理で復元する。
+rm "$target"
+rmdir "${target%/*}"
+run_module post-fs-data
+check_state 1 pending_mount
+[ "$(cat "$hash")" = "$original" ]
+[ "$(cat "$target")" = patched:1 ]
+[ "$(cat "$stock")" = old:1 ]
 cp "$target" "$stock"
 run_module post-fs-data
 [ "$(cat "$build")" = vendor1 ]
@@ -268,6 +288,16 @@ cmp "$stock" "$target"
 check_state 1 pending_mount
 run_module service
 check_state 1 active
+vendor_fp_mock=vendor2
+run_module service
+check_state 0 patch_failed
+vendor_fp_mock=vendor1
+rm "$GALAXY_CODEC_PROC/self/ns/mnt"
+ln -s 'mnt:[99]' "$GALAXY_CODEC_PROC/self/ns/mnt"
+run_module service
+check_state 0 mount_failed
+rm "$GALAXY_CODEC_PROC/self/ns/mnt"
+ln -s 'mnt:[12]' "$GALAXY_CODEC_PROC/self/ns/mnt"
 
 # 旧版から移行する場合は汚染されたハッシュだけを破棄する。
 rm "$build"
@@ -345,7 +375,7 @@ check_process() {
 }
 
 # メタモジュールなしでは名前空間を切り替えられても未マウントを救済しない。
-rm "$root/no_ns"
+rm "$root/no_ns" "$GALAXY_CODEC_PROC/self/ns/mnt"
 cp "$stock" "$root/init_stock"
 check_process 0 no_metamodule none
 cp "$target" "$stock"
@@ -382,6 +412,15 @@ rm -rf "$GALAXY_CODEC_PROC/101/map_files"
 check_process 1 active unreadable
 mock_process "$GALAXY_CODEC_PROC/101" "$root/missing/$library"
 check_process 1 active unreadable
+
+# 起動途中に純正ファイルが変わった場合はマウントせず、マウント後の照合失敗では解除する。
+echo stock:changed > "$root/init_stock"
+check_process 0 patch_failed none
+cp "$original" "$root/init_stock"
+touch "$root/bad_hal_mount"
+check_process 0 mount_failed none "" "$(printf 'bind\numount')"
+rm "$root/bad_hal_mount"
+cmp "$original" "$root/init_stock"
 
 # 自シェルだけが置換済みの場合は init 側の再マウント後に一度だけ再起動する。
 cp "$original" "$root/init_stock"

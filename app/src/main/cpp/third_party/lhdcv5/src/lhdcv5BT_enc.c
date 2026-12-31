@@ -478,8 +478,17 @@ int32_t lhdcv5BT_set_min_bitrate(HANDLE_LHDC_BT handle, uint32_t min_bitrate_inx
   return LHDC_FRET_SUCCESS;
 }
 
-// 自動モードのときだけ送信キューの長さを反映する。
+// @Fexture69 さんの設計に感謝。自動モードを維持して実際の段階だけを変更する。
+int32_t lhdcv5BT_set_auto_bitrate_index(HANDLE_LHDC_BT handle, uint32_t bitrate_inx) {
+  uint32_t mode = 0;
+  if (!handle) return LHDC_FRET_INVALID_HANDLE_CB;
+  if (bitrate_inx > LHDC_QUALITY_HIGH1) return LHDC_FRET_INVALID_INPUT_PARAM;
+  if (lhdcv5_enc_ffi_get_quality_mode(handle, &mode) != LHDC_FRET_SUCCESS ||
+      mode != LHDC_QUALITY_AUTO) return LHDC_FRET_ERROR;
+  return lhdcv5_enc_ffi_set_bitrate_index(handle, bitrate_inx, false);
+}
 
+// 自動モードのときだけ送信キューの長さを反映する。
 int32_t lhdcv5BT_adjust_bitrate(HANDLE_LHDC_BT handle, uint32_t queueLen) {
   int32_t func_ret = LHDC_FRET_ERROR;
   uint32_t quality_status = 0;

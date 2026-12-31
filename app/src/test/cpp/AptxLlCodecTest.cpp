@@ -129,16 +129,17 @@ void checkNegotiation(bool returnsStatus) {
   resetAptxLlDiag();
   auto verified = layout;
   verified.baseCtorHasCodecId = returnsStatus;
-  uintptr_t methods[10]{};
+  uintptr_t raw[12]{uintptr_t(-8), 0x1234};
   const auto constructor = returnsStatus ? reinterpret_cast<uintptr_t>(construct) :
                                           reinterpret_cast<uintptr_t>(constructLegacy);
   auto allocate = +[](size_t size) -> void * { return new uint8_t[size]; };
-  const auto vtable = reinterpret_cast<uintptr_t>(methods);
+  const auto vtable = reinterpret_cast<uintptr_t>(&raw[2]);
   assert(!createAptxLl(3501, allocate, constructor, vtable, returnsStatus, {}));
   auto obj = static_cast<uint8_t *>(createAptxLl(3501, allocate, constructor, vtable, returnsStatus, verified));
   assert(obj);
   const uintptr_t *table;
   std::memcpy(&table, obj, sizeof(table));
+  assert(table[-2] == raw[0] && table[-1] == raw[1]);
   assert(reinterpret_cast<bool (*)(void *)>(table[layout.initSlot])(obj));
   const auto setPeer = reinterpret_cast<bool (*)(void *, const uint8_t *)>(table[layout.setPeerSlot]);
   const auto setConfig = reinterpret_cast<uint8_t (*)(void *, const uint8_t *, bool, uint8_t *)>(table[layout.setConfigSlot]);

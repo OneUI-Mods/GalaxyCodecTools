@@ -5,6 +5,17 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class SettingsCodecListPolicyTest {
+    @Test fun disabledExtensionsAreExcludedWithoutHidingStockCodecs() {
+        for (active in listOf(false, true)) {
+            val types = DialogCodecTypes(active, active, active)
+            assertEquals(active, types.allows(SettingsCodecListPolicy.CODEC_ID_APTX_ADAPTIVE, false))
+            assertEquals(active, types.allows(SettingsCodecListPolicy.CODEC_ID_APTX_LL, false))
+            assertEquals(active, types.allows(SettingsCodecListPolicy.CODEC_ID_LHDCV5, false))
+            assertEquals(true, types.allows(SettingsCodecListPolicy.CODEC_ID_LHDCV5, true))
+            assertEquals(true, types.allows(0L, false))
+        }
+    }
+
     // コンストラクタの消えた一覧クラスをインターフェースで再現する。
     private interface ListStub
     private class LegacyController {

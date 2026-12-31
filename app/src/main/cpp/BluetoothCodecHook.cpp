@@ -448,6 +448,8 @@ bool osiPropGetBoolHook(const char *key, bool defaultValue) {
 void leAudioContextOverrideHook(void *self, const uint16_t *contexts) {
   const auto orig = loadOriginal(originalLeAudioContextOverride);
   if (!orig) return;
+  // マスター無効時の委譲漏れを指摘した @Fexture69 さんに感謝。
+  if (!masterEnabled.load(std::memory_order_relaxed)) return orig(self, contexts);
   if (!keepHighQualityInVoip.load() || !self || !contexts) return orig(self, contexts);
   // 純正の Override は端末側の録音入力 [0] を +0x0c、再生出力 [1] を +0x0a に格納する。
   const uint8_t inCall = *(static_cast<const uint8_t *>(self) + 0x0e);
@@ -462,6 +464,7 @@ void leAudioContextOverrideHook(void *self, const uint16_t *contexts) {
 void leAudioEncodingMetadataHook(void *self, const void *tracks) {
   const auto orig = loadOriginal(originalLeAudioEncodingMetadata);
   if (!orig) return;
+  if (!masterEnabled.load(std::memory_order_relaxed)) return orig(self, tracks);
   // トラックの解析は純正に任せ、更新後の通話状態とエンコード用の値だけを参照する。
   orig(self, tracks);
   if (!keepHighQualityInVoip.load(std::memory_order_relaxed) || !self) return;
@@ -524,13 +527,15 @@ std::atomic<const char *> lhdcv5UserConfigError{"none"};
 std::atomic<Address> lhdcv5UserConfigPc{};
 std::atomic<size_t> lhdcv5OvfFound{}, lhdcv5OvfPatched{};
 std::atomic<const char *> lhdcv5OvfError{"none"}, lhdcv5HalError{"none"}, lhdcv5EnqError{"none"};
-std::mutex lhdcv5EnqMutex;
+// @Fexture69 さんの指摘に感謝。同一ページの保護変更とフックの登録・解除を直列化する。
+// キュー用のロックも兼ね、他のパッチ処理を呼び出す前に必ず解放する。
+std::mutex codePatchMutex;
 bool lhdcv5EnqExamined{};
 
 void attemptLhdcv5EnqueuePatch() {
   if (!enabled() || !unlockLhdcv5 || !targets.hasLhdcv5Gate) return;
   // 送受信が重なった場合も、先に入った側の書き換えが終わるまで待つ。
-  std::lock_guard lock(lhdcv5EnqMutex);
+  std::lock_guard lock(codePatchMutex);
   if (lhdcv5EnqExamined) return;
   lhdcv5EnqExamined = true;
   const auto plan = findLhdcv5EnqueueDualAudioPatch(image);
@@ -548,6 +553,7 @@ bool needsLhdcv5SehSetupCodecPatch() {
 
 void attemptLhdcv5SehSetupCodecPatch() {
   if (!needsLhdcv5SehSetupCodecPatch() || lhdcv5HalExamined.exchange(true)) return;
+  std::lock_guard lock(codePatchMutex);
   const auto hal = findLhdcv5SehSetupCodecPatch(image);
   const auto halError = applyLhdcv5SehSetupCodecPatch(image, hal);
   lhdcv5HalError = halError ? halError : "none";
@@ -561,6 +567,7 @@ bool needsLhdcv5SetCodecUserConfigPatch() {
 
 void attemptLhdcv5SetCodecUserConfigPatch() {
   if (!needsLhdcv5SetCodecUserConfigPatch() || lhdcv5UserConfigExamined.exchange(true)) return;
+  std::lock_guard lock(codePatchMutex);
   const auto plan = findLhdcv5SetCodecUserConfigPatch(image);
   const auto error = applyLhdcv5SetCodecUserConfigPatch(image, plan);
   lhdcv5UserConfigPc = plan.instruction.pc;
@@ -571,16 +578,19 @@ void attemptLhdcv5SetCodecUserConfigPatch() {
 
 void attemptLhdcv5RuntimePatches() {
   if (!enabled() || !unlockLhdcv5 || !targets.hasLhdcv5Gate || lhdcv5Examined.exchange(true)) return;
-  const auto checks = findLhdcv5OverflowChecks(image);
-  const auto ovfError = applyLhdcv5OverflowPatch(image, checks);
-  lhdcv5OvfFound = checks.count;
-  lhdcv5OvfPatched = ovfError ? 0 : checks.count;
-  lhdcv5OvfError = ovfError ? ovfError : "none";
-  recordEvent("LHDCV5_OVF", "found=%zu patched=%zu err=%s", checks.count, lhdcv5OvfPatched.load(),
-              lhdcv5OvfError.load());
+  {
+    std::lock_guard lock(codePatchMutex);
+    const auto checks = findLhdcv5OverflowChecks(image);
+    const auto ovfError = applyLhdcv5OverflowPatch(image, checks);
+    lhdcv5OvfFound = checks.count;
+    lhdcv5OvfPatched = ovfError ? 0 : checks.count;
+    lhdcv5OvfError = ovfError ? ovfError : "none";
+    recordEvent("LHDCV5_OVF", "found=%zu patched=%zu err=%s", checks.count, lhdcv5OvfPatched.load(),
+                lhdcv5OvfError.load());
+  }
   // 通常は LHDC v5 の設定交渉まで Dual Audio の分岐を残す。
   if (originalAvdtBld.load() || originalAvdtPrs.load()) {
-    std::lock_guard lock(lhdcv5EnqMutex);
+    std::lock_guard lock(codePatchMutex);
     if (!lhdcv5EnqExamined) {
       lhdcv5EnqError = "deferred";
       recordEvent("LHDCV5_ENQ", "deferred");
@@ -1340,7 +1350,8 @@ bool a2dpCodecToHalConfigHook(Info config, uint8_t *hal) {
     int type;
     std::memcpy(&type, config + 0x20, sizeof(type));
     if (type == 5) {
-      if (!buildAptxAdaptiveHalConfig(config, hal, reinterpret_cast<Alloc>(adaptive.aptxAlloc)))
+      if (!buildAptxAdaptiveHalConfig(config, hal, reinterpret_cast<Alloc>(adaptive.aptxAlloc),
+                                      adaptiveR22Enabled()))
         return false;
       ++aptxAdHalHits;
       int sampleRateHz;
@@ -1448,10 +1459,12 @@ void *createCodec(int index, int priority) noexcept {
   const bool useAdaptive = index == 5 && adaptiveEnabled();
   const bool useLl = index == aptxLlCodecIndex && llEnabled();
   const bool useLhdc = index == lhdcv5SwCodecIndex && lhdcv5SwEnabled();
-  // 単独で有効にした場合も、追加した未使用の番号を純正の生成処理へ流さない。
-  if (sourceLoopPatched && !targets.hasLhdcv5Gate && targets.sinkSbcIndex >= 12 &&
-      ((index == aptxLlCodecIndex && !useLl) || (index == lhdcv5SwCodecIndex && !useLhdc)))
-    return nullptr;
+  // @Fexture69 さんの提案に感謝。拡張した範囲の空き番号だけを除外し、受信側は純正に任せる。
+  if (sourceLoopPatched && !useLl && !useLhdc) {
+    const int originalLimit = int((targets.inlineSourceLoopOriginal >> 10) & 0xfff);
+    const int limit = targets.hasLhdcv5Gate ? 11 : int(targets.sourceLoopLimit());
+    if (index >= originalLimit && index < limit) return nullptr;
+  }
   bool constructingAac = false;
   try {
     // インラインの拒否分岐を通過した場合も、無効な番号を純正の生成処理に渡さない。
@@ -1575,6 +1588,7 @@ struct Transaction {
     if (count == std::size(installed)) return false;
     void *backup = nullptr;
     auto entry = reinterpret_cast<void *>(address);
+    std::lock_guard lock(codePatchMutex);
     rc = backend.install(entry, reinterpret_cast<void *>(replacement), &backup);
     if (rc != 0) return false;
     installed[count++] = entry;
@@ -1583,6 +1597,8 @@ struct Transaction {
       return false;
     }
     original.store(reinterpret_cast<G>(backup));
+    // 共有しない入口も、解除に成功したときだけ退避先を破棄する。
+    shared[count - 1] = {&original, [](void *slot) { static_cast<std::atomic<G> *>(slot)->store(nullptr); }};
     return true;
   }
 
@@ -1596,10 +1612,7 @@ struct Transaction {
       rc = -1;
       return false;
     }
-    if (!add(name, address, hook, original)) return false;
-    // この登録を解除したときだけ、後続の機能が古い退避先を再利用しないようにする。
-    shared[count - 1] = {&original, [](void *slot) { static_cast<std::atomic<F> *>(slot)->store(nullptr); }};
-    return true;
+    return add(name, address, hook, original);
   }
 
   template<class F> bool share(const char *name, Address address, Address core, F hook, std::atomic<F> &original) {
@@ -1619,6 +1632,7 @@ struct Transaction {
     while (count) {
       auto entry = installed[--count];
       try {
+        std::lock_guard lock(codePatchMutex);
         if (backend.remove(entry) == 0 && shared[count].clear)
           shared[count].clear(shared[count].slot);
       } catch (...) {
@@ -1749,6 +1763,7 @@ struct SourceInstruction {
 };
 
 bool patchSourceLoop(const Image &im, const Targets &t, Protect protect = mprotect) noexcept {
+  std::lock_guard lock(codePatchMutex);
   if (sourceLoopPatched) return true;
   sourceLoopPatchError = "invalid_target";
   const auto pageSize = sysconf(_SC_PAGESIZE);
@@ -1904,6 +1919,7 @@ void attemptPlaybackHooks() noexcept {
 
 // 二つの分岐を同じ保護範囲で処理し、途中で失敗した場合は両方とも元に戻す。
 bool patchInlineGates(const Image &im, const Targets &t, Protect protect = mprotect) noexcept {
+  std::lock_guard lock(codePatchMutex);
   inlinePatchError = "invalid_target";
   const auto hd = t.inlineAptxHdPatch, lc3 = t.inlineLc3Patch;
   const auto first = std::min(hd, lc3), last = std::max(hd, lc3);
@@ -2095,7 +2111,10 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure(
   masterEnabled = master;
   refreshAvdtAbortTarget();
   if (master && (!examined || (ldac && !ldacExamined) || (lhdc && targets.hasLhdcv5Gate && !lhdcv5Examined) ||
-                 needsSoftwareCodecHooks() || needsLhdcv5SehSetupCodecPatch() || needsLhdcv5SetCodecUserConfigPatch()))
+                 (unlockAptxAdaptive && !adaptiveExamined) || needsSoftwareCodecHooks() ||
+                 (sbcXqMode != SbcXqMode::Off && !sbcXqHooksReady()) ||
+                 (!standardExamined && adaptiveDiagSnapshot().llRequested) ||
+                 needsLhdcv5SehSetupCodecPatch() || needsLhdcv5SetCodecUserConfigPatch()))
     requestInstall();
 }
 

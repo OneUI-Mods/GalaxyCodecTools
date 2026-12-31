@@ -293,11 +293,11 @@ void resetPeer() {
 
 void checkAvdtClassification() {
   using Kind = AdaptiveAvdtRejKind;
-  for (auto sig : {0, 2, 5, 7, 8, 12}) {
+  for (auto sig : {0, 2, 7, 8, 9, 12}) {
     assert(classifyAptxAdaptiveAvdtRej(0xc1, 7, sig, 1) == Kind::Ignore);
     assert(classifyAptxAdaptiveAvdtRej(0x81, 1, sig, 0) == Kind::Ignore);
   }
-  for (auto sig : {3, 6, 9}) {
+  for (auto sig : {3, 5, 6}) {
     assert(classifyAptxAdaptiveAvdtRej(0x0f, 1, sig, 1) == Kind::Ignore);
     for (auto err : {0x12, 0x13, 0x14, 0x31})
       for (auto param : {0, 1, 7})
@@ -328,7 +328,7 @@ void checkPeerSepAbort() {
 }
 
 void checkTransientRetry() {
-  for (auto sig : {3, 9}) {
+  for (auto sig : {3, 5}) {
     for (auto err : {0x12, 0x13, 0x14, 0x31, 0x18, 0x81}) {
       resetAptxAdaptiveNegotiation();
       assert(!noteAptxAdaptiveAvdtResult(true, err, 1, sig, 4, 100));
@@ -381,7 +381,7 @@ void checkTransientRetry() {
   assert(consumeAptxAdaptiveTransientRetry(5501));
   assert(adaptiveDiagSnapshot().transientRetryHits == initial.transientRetryHits + 4);
   assert(reject(5502) == 1);
-  assert(noteAptxAdaptiveAvdtResult(true, 0xc1, 1, 9, 1, 5503) == 2);
+  assert(noteAptxAdaptiveAvdtResult(true, 0xc1, 1, 5, 1, 5503) == 2);
   assert(!consumeAptxAdaptiveTransientRetry(5503));
   assert(reject(5504) == 2);
   resetAptxAdaptiveNegotiation();
@@ -390,7 +390,7 @@ void checkTransientRetry() {
     assert(!reject(now));
     assert(consumeAptxAdaptiveTransientRetry(now));
   }
-  assert(noteAptxAdaptiveAvdtResult(true, 0x81, 1, 9, 1, 5509) == 1);
+  assert(noteAptxAdaptiveAvdtResult(true, 0x81, 1, 5, 1, 5509) == 1);
   assert(!consumeAptxAdaptiveTransientRetry(5509));
   assert(adaptiveDiagSnapshot().transientRetryHits == initial.transientRetryHits + 7);
   resetAptxAdaptiveNegotiation();
@@ -637,7 +637,7 @@ void checkCompatibility(uint8_t *obj) {
 void checkNegotiation(uint8_t *obj, const uintptr_t *original, uint8_t success, uint8_t error) {
   const auto baseline = adaptiveDiagSnapshot();
   auto table = load<const uintptr_t *>(obj);
-  for (int i : {0, 1, 2, 3, 4, 6, 7}) assert(table[i] == original[i]);
+  for (int i : {-2, -1, 0, 1, 2, 3, 4, 6, 7}) assert(table[i] == original[i]);
   auto set = reinterpret_cast<uint8_t (*)(void *, const uint8_t *, bool, uint8_t *)>(table[5]);
   auto peer = reinterpret_cast<bool (*)(void *, const uint8_t *)>(table[8]);
   assert(reinterpret_cast<bool (*)(void *)>(table[9])(obj));
@@ -850,7 +850,7 @@ void checkQtiWire(uint8_t *obj) {
   assert(build() == 66 && out == expected);
   for (auto rate : {0x10, 0x20, 0x80, 0xa0}) {
     wire[9] = rate;
-    capture(7, 1500);
+    capture(5, 1500);
     assert(build() == 66 && out[9] == (rate == 0x10 ? 2 : 8) && out[31] == rate);
   }
   cmd[23] = 0xf3;
@@ -877,7 +877,8 @@ void checkQtiWire(uint8_t *obj) {
 }
 
 void checkVtables() {
-  uintptr_t original[11]{};
+  uintptr_t raw[13]{uintptr_t(-8), 0x1234};
+  auto original = &raw[2];
   for (int i = 0; i < 11; ++i) original[i] = i + 1;
   auto create = [&](bool returnsStatus) {
     return static_cast<uint8_t *>(createAptxAdaptive(4201, allocate,
@@ -892,6 +893,18 @@ void checkVtables() {
   for (auto obj : {status, legacy})
     for (auto offset : {8, 12, 16}) assert(!load<int>(obj + verified.selectableOff + offset));
   checkNegotiation(status, original, 0, 0xc1);
+  const uint8_t compact[]{10, 0, 0xff, 0xd7, 0, 0, 0, 0xad, 0, 0x10, 8};
+  const uint8_t invalid[]{0};
+  assert(!aptxAdaptiveCodecEquals(nullptr, compact) && !aptxAdaptiveCodecEquals(compact, invalid));
+  assert(adaptiveSampleRate(nullptr) == -1 && adaptiveSampleRate(invalid) == -1);
+  auto table = load<const uintptr_t *>(status);
+  auto peer = reinterpret_cast<bool (*)(void *, const uint8_t *)>(table[verified.setPeerSlot]);
+  auto set = reinterpret_cast<uint8_t (*)(void *, const uint8_t *, bool, uint8_t *)>(table[verified.setConfigSlot]);
+  AdaptiveInfo expected{}, result{};
+  std::copy_n(compact, sizeof(compact), expected.begin());
+  assert(peer(status, compact) && load<AdaptiveInfo>(status + verified.peerCapsOff) == expected);
+  assert(!set(status, compact, false, result.data()));
+  assert(load<AdaptiveInfo>(status + verified.peerConfigOff) == expected);
   checkLowLatency(status);
   checkQtiWire(status);
   checkCompatibility(status);
@@ -945,6 +958,13 @@ void checkHal(Ttp ttp, int expectedChannel) {
     if (hz != 44100) expected[1] = 0x07;
     assert(!std::memcmp(expected.data(), data, expected.size()));
     ::operator delete(data);
+    if (hz == 44100) {
+      hal.fill(0);
+      assert(buildAptxAdaptiveHalConfig(config.data(), hal.data(), allocate, false));
+      data = load<uint8_t *>(p + 0x40);
+      assert(data[1] == 0x03);
+      ::operator delete(data);
+    }
   }
 }
 }

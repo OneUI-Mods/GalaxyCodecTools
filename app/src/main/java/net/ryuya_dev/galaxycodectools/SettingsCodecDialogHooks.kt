@@ -26,6 +26,14 @@ internal data class DialogCodecTypes(
 ) {
     fun save() = booleanArrayOf(adaptive, aptxLl, lhdcV5Sw)
 
+    // @Fexture69 さんの指摘に感謝。純正の能力一覧と補完用の一覧に同じ条件を適用する。
+    fun allows(id: Long, stockLhdc: Boolean): Boolean = when (id) {
+        SettingsCodecListPolicy.CODEC_ID_APTX_ADAPTIVE -> adaptive
+        SettingsCodecListPolicy.CODEC_ID_APTX_LL -> aptxLl
+        SettingsCodecListPolicy.CODEC_ID_LHDCV5 -> stockLhdc || lhdcV5Sw
+        else -> true
+    }
+
     companion object {
         fun restore(values: BooleanArray?) =
             DialogCodecTypes(values?.getOrNull(0) == true, values?.getOrNull(1) == true, values?.getOrNull(2) == true)
@@ -173,8 +181,9 @@ internal class SettingsCodecDialogHooks(
         // 純正表示に戻った場合や取得失敗時に、直前の選択可否を流用しない。
         synchronized(flags) { flags.remove(pref) }
         val settings = context.readConfiguration()
-        val (adaptive, aptxLl, lhdcV5Sw) = (settings?.let { DialogCodecTypes.read(it::getBoolean) } ?: DialogCodecTypes())
-            .also { types = it }
+        val dialogTypes = settings?.let { DialogCodecTypes.read(it::getBoolean) } ?: DialogCodecTypes()
+        types = dialogTypes
+        val (adaptive, aptxLl, lhdcV5Sw) = dialogTypes
         if (settings == null) return skip("updateState", "no_settings")
         if (!settings.getBoolean("masterEnabled")) return resumed("updateState")
         val a2dp = symbols.a2dp.get(controller) as? BluetoothA2dp ?: return skip("updateState", "no_a2dp")
@@ -192,10 +201,7 @@ internal class SettingsCodecDialogHooks(
         // 繁体字中国語（zh-TW / zh-Hant）と簡体字中国語（zh-CN）を区別できるよう言語タグ全体を渡す。
         val language = ui.resources.configuration.locales[0]?.toLanguageTag()
         val plan = SettingsCodecListPolicy.buildPlan(
-            localCodecs = local + supported.filterNot { (id, _) ->
-                (!aptxLl && id == SettingsCodecListPolicy.CODEC_ID_APTX_LL) ||
-                    (!stockLhdc && !lhdcV5Sw && id == SettingsCodecListPolicy.CODEC_ID_LHDCV5)
-            },
+            localCodecs = (local + supported).filter { (id, _) -> dialogTypes.allows(id, stockLhdc) },
             selectableCodecIds = selectable,
             activeCodec = status?.codecConfig?.let(::option),
             hdAudioEnabled = hd,

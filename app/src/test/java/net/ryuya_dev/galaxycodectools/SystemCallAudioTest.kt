@@ -354,7 +354,9 @@ class SystemCallAudioTest {
         assertNotSame(request, cloned)
         assertEquals(request.copy(mDevice = target), cloned)
         assertSame(sco, request.mDevice)
-        assertSame(target, tracker.target(token))
+        assertNull(tracker.target(token))
+        assertNull(stop(request))
+        tracker.update(token, target)
         tracker.clear()
         assertNull(stop(request))
     }

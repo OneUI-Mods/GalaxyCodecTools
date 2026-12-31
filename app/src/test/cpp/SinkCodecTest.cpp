@@ -69,6 +69,15 @@ void construct(void *self, int priority) {
 constexpr std::array<uint8_t, 10> opus{9, 0, 0xff, 0xe0, 0, 0, 0, 1, 0, 0x92};
 static_assert(isOpusSinkCodecInfo(opus.data()));
 static_assert(!isOpusSinkCodecInfo(nullptr));
+static_assert([] {
+  auto info = opus;
+  for (unsigned bits : {0x12, 0x82, 0x90}) {
+    info[9] = bits;
+    if (isOpusSinkCodecInfo(info.data())) return false;
+  }
+  info[9] = 0x89;
+  return isOpusSinkCodecInfo(info.data());
+}());
 
 unsigned calls{};
 const uint8_t *lastInfo{};
@@ -145,10 +154,10 @@ void checkInlineHooks() {
   assert(hdHits == hits + 1 && createCodec(7, 33) == code && lastIndex == 7);
   // Android 16 の短い仮想関数表とオブジェクトを実際に使用して交渉する。
   const auto adHits = aptxAdHits.load();
-  uintptr_t methods[10]{};
+  uintptr_t raw[12]{uintptr_t(-8), 0x1234};
   adaptive.layout = {0x1b8, 0x38, 0x58, 0x60, 0x98, 0xd0, 0x108,
                      0x178, 0x18c, 0x1a0, 10, 4, 7, 8, 9, true};
-  adaptive.aptxHdVtable = reinterpret_cast<Address>(methods);
+  adaptive.aptxHdVtable = reinterpret_cast<Address>(&raw[2]);
   adaptive.aptxAlloc = reinterpret_cast<Address>(+[](size_t bytes) {
     assert(bytes == 0x1b8);
     return ::operator new(bytes);
@@ -565,7 +574,7 @@ void checkAdaptiveDisableCurrentCodec(const AdaptiveInfo &info) {
   avdtMsgBldCfgHook(&end, info.data());
   assert(currentCodec().adaptive());
   const uint8_t busy[]{0x13, 1, 4, 10, 3}, resource[]{0x81, 1, 4, 10, 3};
-  const uint8_t openRejected[]{0x31, 0, 5, 10, 6}, unsupported[]{0xc1, 7, 6, 10, 9};
+  const uint8_t openRejected[]{0x31, 0, 5, 10, 6}, unsupported[]{0xc1, 7, 6, 10, 5};
   expectStock();
   // OPEN 拒否の直後は同じ SEP への即時再試行を要求しない。
   avdtSetconfigRspHook(nullptr, nullptr);
@@ -784,6 +793,12 @@ void checkLeAudioContextOverride() {
   contexts[0] = 2;
   leAudioContextOverrideHook(manager, contexts);
   assert(!copied && sink == 2 && source == 0x10 && calls == 10 && leVoipCtxHits == 3);
+  masterEnabled = false;
+  configure(nullptr, nullptr, JNI_TRUE);
+  leAudioContextOverrideHook(manager, contexts);
+  assert(!copied && sink == 2 && calls == 11 && leVoipCtxHits == 3);
+  masterEnabled = true;
+  configure(nullptr, nullptr, JNI_FALSE);
   readStatus();
   assert(status.find(";le_voip_ctx_ready=1;le_voip_ctx_hits=3;rva_le_voip_ctx=0x200;") != status.npos);
 }
@@ -841,6 +856,9 @@ void checkLeAudioEncodingMetadata() {
   keepHighQualityInVoip = true;
   leAudioEncodingMetadataHook(nullptr, &updated);
   assert(calls == 2 && !leVoipCtxHits);
+  masterEnabled = false;
+  expect(2, 2, 1, 0);
+  masterEnabled = true;
   for (auto call : {1, 255}) {
     updated.inCall = call;
     expect(2, 2, 1, 0);
@@ -1476,10 +1494,16 @@ void checkAdaptiveHooks() {
   configureLdac(true);
   // Adaptive が無効でも標準オフロードの入口を単独で登録し、後で再利用する。
   originalVsc = nullptr;
+  masterEnabled = false;
   Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureLowLatency(nullptr, nullptr, true);
+  assert(!originalVsc && !standardExamined);
+  configureLdac(true);
   assert(!count && optionalCalls == 2 && originalVsc.load() && !adaptiveExamined);
   Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureLowLatency(nullptr, nullptr, false);
+  masterEnabled = false;
   Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxAdaptive(nullptr, nullptr, true);
+  assert(!adaptiveExamined && !aptxAdReady);
+  configureLdac(true);
   assert(count == 17 && optionalCalls == 2 && aptxAdReady);
   configureLdac(false);
   checkAdaptiveDelegation(info);
@@ -1529,7 +1553,7 @@ void checkAdaptiveHooks() {
   assert(status.find("rva_avdt_prs=0x11;rva_avdt_bld=0x12;rva_avdt_rej=0x13;rva_avdt_rsp=0x14;") != status.npos);
   assert(status.find("aptx_ad_peer_losc=0;aptx_ad_peer_raw=;aptx_ad_tx_raw=;aptx_ll_ready=0;") != status.npos);
   assert(status.find("rva_btm_vsc=0x1a;") != status.npos);
-  assert(status.ends_with("aptx_ad_hal_ch_mode=0;aptx_ad_hal_features=0xf000007"));
+  assert(status.ends_with("aptx_ad_hal_ch_mode=0;aptx_ad_hal_features=0xf000003"));
   checkStartDiagnostics();
   checkPlaybackHooks();
   checkLdacFallback();
@@ -1780,8 +1804,8 @@ void checkAptxLlHooks() {
     slots[i] = i == 6 ? pc : 0;
   }
   assert(getEncoder(info));
-  uintptr_t methods[10]{};
-  adaptive.aptxHdVtable = reinterpret_cast<Address>(methods);
+  uintptr_t raw[12]{uintptr_t(-8), 0x1234};
+  adaptive.aptxHdVtable = reinterpret_cast<Address>(&raw[2]);
   adaptive.aptxAlloc = reinterpret_cast<Address>(+[](size_t n) { return ::operator new(n); });
   adaptive.a2dpCodecConfigCtor = reinterpret_cast<Address>(+[](void *, int index, uint64_t id,
                                                                const std::string &name, int priority) {
@@ -1796,7 +1820,10 @@ void checkAptxLlHooks() {
   assert(status.find("lhdcv5_usercfg_ok=0;lhdcv5_usercfg_err=not_found;rva_usercfg_patch=0x0;") != status.npos);
   assert(status.find("aptx_ll_new_caps=") < status.find("rva_offload_rsp="));
   configure(false);
+  lastIndex = -1;
   assert(!supported(10) && !createCodec(10, 3501) && supported(5) && !llInfo(info));
+  assert(!createCodec(9, 0) && lastIndex == -1);
+  assert(!createCodec(11, 0) && lastIndex == 11);
   // Adaptive が先の場合や同時に有効にした場合も、登録回数は一つの入口につき一回。
   for (bool together : {false, true}) {
     clearVendorHooks();
@@ -2435,7 +2462,7 @@ void checkSbcXqHooks() {
   assert(installVendorHooks(tx, adaptive, true));
   assert(tx.count == 16 && tx.reused == 1);
   tx.rollback();
-  assert(originalHalConfig.load());
+  assert(originalHalConfig.load() && !originalOffload.load() && !originalIndex.load());
 
   uint8_t self[0x1e0]{}, peer[]{6, 0, 0, 0x3f, 0xff, 2, 53}, result[7]{};
   auto *ota = self + 0x1a0;
@@ -2563,7 +2590,7 @@ void checkSbcXqHooks() {
     assert(lastTxCodec == 0);
   };
   const uint8_t unsupported[]{0x29, 7, 3, 4, 3}, sepInUse[]{0x13, 7, 3, 4, 3};
-  const uint8_t badState[]{0x31, 7, 3, 4, 9}, noError[]{0, 7, 3, 4, 3};
+  const uint8_t badState[]{0x31, 7, 3, 4, 5}, noError[]{0, 7, 3, 4, 3};
   const uint8_t transportRej[]{0x81, 1, 3, 4, 3}, openRej[]{0x29, 7, 3, 4, 6};
   send();
   avdtSetconfigRejHook(nullptr, unsupported);
@@ -2933,7 +2960,7 @@ int main() {
 
   const auto before = calls;
   assert(sinkCodecSupported(opus.data()) == 0);
-  const uint8_t extended[]{10, 0x0f, 0xff, 0xe0, 0, 0, 0, 1, 0, 1, 0};
+  const uint8_t extended[]{10, 0x0f, 0xff, 0xe0, 0, 0, 0, 1, 0, 0x89, 0};
   assert(sinkCodecSupported(extended) == 0);
   assert(calls == before && sinkCodecHits == 2 && sinkOpusHits == 0);
 

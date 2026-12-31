@@ -2030,7 +2030,8 @@ void checkPacketTimestamp() {
 
 void checkAdaptive() {
   Fixture f;
-  std::array<Address, 11> slots{};
+  std::array<Address, 13> raw{};
+  auto slots = &raw[2];
   const auto alloc = f.next();
   f.emit(paciasp);
   f.emit(0xd65f03c0);
@@ -2054,7 +2055,7 @@ void checkAdaptive() {
   f.emit(0x529affe2);
   f.emit(0x72a48002);
   f.emit(call(f.next(), parent));
-  f.addressPair(reinterpret_cast<Address>(slots.data()), 8);
+  f.addressPair(reinterpret_cast<Address>(slots), 8);
   f.emit(0xf9000268);
   f.emit(0xd65f03c0);
   const auto source = f.next();
@@ -2235,13 +2236,16 @@ void checkAdaptive() {
   const auto rsp = f.next();
   f.emit(paciasp);
   f.reference("avdt_scb_hdl_setconfig_rsp");
-  slots.fill(parent);
+  raw.fill(parent);
   Image image = f.image();
-  image.readable[0] = {reinterpret_cast<Address>(slots.data()), reinterpret_cast<Address>(slots.data() + 11)};
+  image.readable[0] = {reinterpret_cast<Address>(raw.data()), reinterpret_cast<Address>(slots + 11)};
   const auto core = resolve(image);
   assert(core.hasLc3Gate && core.supported && core.create);
   const auto scan = [&] { return resolveAptxAdaptive(image, core); };
   auto t = scan();
+  image.readable[0].start += sizeof(Address);
+  assert(!scan().aptxHdVtable);
+  image.readable[0].start -= sizeof(Address);
   assert(t.complete() && t.aptxAdFoundMask == 0xfffff && !t.aptxAdConflictMask);
   // インライン判定の旧世代では、HAL と AVDTP の入口がなくても送信側を探索する。
   auto legacyCore = core;
@@ -2293,7 +2297,7 @@ void checkAdaptive() {
   assert(t.vendorInitCodecConfig == vendorInit && t.a2dpCodecEquals == equals);
   assert(t.vendorCodecEquals == dispatch[4]);
   assert(t.aptxAlloc == alloc && t.aptxHdCtor == ctor && t.a2dpCodecConfigCtor == parent);
-  assert(t.aptxHdVtable == reinterpret_cast<Address>(slots.data()));
+  assert(t.aptxHdVtable == reinterpret_cast<Address>(slots));
   assert(t.layout.valid() && t.layout.baseCtorHasCodecId && t.layout.objectSize == 0x1e0);
   assert(t.layout.stride == 0x40 && t.layout.localOtaOff == 0x1a0 && t.layout.initSlot == 9);
   assert(t.layout.setConfigSlot == 5 && t.layout.setPeerSlot == 8 && t.layout.debugDumpSlot == 10);

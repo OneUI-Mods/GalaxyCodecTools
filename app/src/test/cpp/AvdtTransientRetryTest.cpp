@@ -35,15 +35,16 @@ void checkCodecIds() {
 }
 
 void checkRejections() {
+  static_assert(!isGenericTransientAvdtRej(0x31, 0, 9, 1));
   static_assert(isGenericTransientAvdtRej(0x81, 1, 3, 0));
   static_assert(isGenericTransientAvdtRej(0x12, 0, 3, 1));
   static_assert(isGenericTransientAvdtRej(0x13, 0, 3, 1));
-  static_assert(isGenericTransientAvdtRej(0x14, 0, 9, 1));
-  static_assert(isGenericTransientAvdtRej(0x31, 0, 9, 1));
+  static_assert(isGenericTransientAvdtRej(0x14, 0, 5, 1));
+  static_assert(isGenericTransientAvdtRej(0x31, 0, 5, 1));
   static_assert(!isGenericTransientAvdtRej(0x81, 0, 3, 1));
   static_assert(!isGenericTransientAvdtRej(0x81, 7, 3, 1));
   static_assert(!isGenericTransientAvdtRej(0x13, 7, 3, 1));
-  static_assert(!isGenericTransientAvdtRej(0x31, 7, 9, 1));
+  static_assert(!isGenericTransientAvdtRej(0x31, 7, 5, 1));
   static_assert(!isGenericTransientAvdtRej(0x81, 1, 6, 1));
   static_assert(!isGenericTransientAvdtRej(0x05, 1, 3, 1));
   static_assert(!isGenericTransientAvdtRej(0x13, 1, 0, 0));
@@ -66,9 +67,9 @@ void checkRetryLimit() {
   assert(retry.noteRejection(aacId, 0x81, 1, 3, 4, 5000));
   assert(!retry.consume(aacId, 5000));
   assert(!retry.consume(aacId, 5001));
-  assert(retry.noteRejection(aacId, 0x31, 0, 9, 5, 5001));
+  assert(retry.noteRejection(aacId, 0x31, 0, 5, 5, 5001));
   assert(retry.consume(aacId, 5001, &result));
-  assert(result.count == 1 && result.errCode == 0x31 && result.errParam == 0 && result.sigId == 9);
+  assert(result.count == 1 && result.errCode == 0x31 && result.errParam == 0 && result.sigId == 5);
 }
 
 void checkPendingRejection() {

@@ -97,6 +97,24 @@ class A2dpRecoveryPolicyTest {
         assertNull(resolve(Trigger.CONFIG_CHANGE, codec = 0, offloadEnabled = 0, initialOffloadFormat = sbc))
     }
 
+    @Test fun configEventNumbersAndInvalidFormatsAreIgnored() {
+        for (raw in listOf(Int.MIN_VALUE, -1, 0, 1, 5, 2048, 0x00ffffff))
+            assertEquals(0, A2dpRecoveryPolicy.configChangeFormat(raw))
+        for (raw in listOf(offload, sbc, 0x04000000))
+            assertEquals(raw, A2dpRecoveryPolicy.configChangeFormat(raw))
+    }
+
+    @Test fun extendedIdIsRequiredWhenAdaptiveAndLc3ShareAnIndex() {
+        val adaptive = SettingsCodecListPolicy.CODEC_ID_APTX_ADAPTIVE
+        assertEquals(true, A2dpRecoveryPolicy.isAdaptiveCodec(5, 34, null))
+        for (sdk in listOf(35, 36, 37)) {
+            assertEquals(true, A2dpRecoveryPolicy.isAdaptiveCodec(5, sdk, adaptive))
+            assertEquals(false, A2dpRecoveryPolicy.isAdaptiveCodec(5, sdk, null))
+            assertEquals(false, A2dpRecoveryPolicy.isAdaptiveCodec(5, sdk, 6L))
+            assertEquals(false, A2dpRecoveryPolicy.isAdaptiveCodec(4, sdk, adaptive))
+        }
+    }
+
     @Test fun availabilityNeverRetriesTheSameOffloadFormat() {
         for (enabled in listOf(0, 1)) {
             assertNull(resolve(Trigger.AVAILABILITY, codec = offload, offloadEnabled = enabled,

@@ -24,6 +24,19 @@ internal const val AURACAST_HIGH_QUALITY_KEY = "leAudioAuracastHighQuality"
 internal const val LE_AUDIO_CODEC_EXTENSION_KEY = "leAudioCodecExtension"
 internal const val HFP_STATE_KEY = "hfpState"
 
+private fun isSystemCaller(caller: String?) = caller == null || caller == "android"
+
+// @Fexture69 さんの指摘に感謝。共有 UID だけで許可せず、Bluetooth の報告元を限定する。
+internal fun canAccessConfiguration(method: String, uid: Int, ownUid: Int, caller: String?): Boolean {
+    val bluetooth = uid == Process.BLUETOOTH_UID && caller == "com.android.bluetooth"
+    return when (method) {
+        "report" -> uid == ownUid || bluetooth
+        "read" -> uid == ownUid || bluetooth ||
+            (uid == Process.SYSTEM_UID && (caller == "com.android.settings" || isSystemCaller(caller)))
+        else -> false
+    }
+}
+
 class ConfigProvider : ContentProvider() {
     private val store by lazy { ConfigStore(requireNotNull(context)) }
 
@@ -57,7 +70,7 @@ class ConfigProvider : ContentProvider() {
             }
         }
         if (method == "report_system") {
-            if (uid != Process.myUid() && !(uid == Process.SYSTEM_UID && isSystemCaller())) {
+            if (uid != Process.myUid() && !(uid == Process.SYSTEM_UID && isSystemCaller(callingPackage))) {
                 throw SecurityException("UID $uid")
             }
             val state = extras?.getString("state") ?: return null
@@ -77,7 +90,7 @@ class ConfigProvider : ContentProvider() {
                 uid == Process.myUid() -> "APP"
                 uid == Process.BLUETOOTH_UID && callingPackage == "com.android.bluetooth" -> "BT"
                 uid == Process.SYSTEM_UID && callingPackage == "com.android.settings" -> "SETTINGS"
-                uid == Process.SYSTEM_UID && isSystemCaller() -> "SYSTEM"
+                uid == Process.SYSTEM_UID && isSystemCaller(callingPackage) -> "SYSTEM"
                 else -> throw SecurityException("UID $uid")
             }
             if (extras == null || extras.getString("source") != source) return null
@@ -111,10 +124,8 @@ class ConfigProvider : ContentProvider() {
             val entry = DexFeatureCache.decode(raw) ?: return null
             return if (writeCache(key, entry)) Bundle.EMPTY else null
         }
-        if (uid != Process.myUid() && uid != Process.BLUETOOTH_UID &&
-            !(uid == Process.SYSTEM_UID && (method == "read" || method == "report"))) {
+        if (!canAccessConfiguration(method, uid, Process.myUid(), callingPackage))
             throw SecurityException("UID $uid")
-        }
         return when (method) {
             "read" -> store.read().apply {
                 if (uid == Process.SYSTEM_UID && callingPackage == "com.android.settings") {
@@ -140,8 +151,6 @@ class ConfigProvider : ContentProvider() {
         }
     }
 
-    private fun isSystemCaller() = callingPackage.let { it == null || it == "android" }
-
     @Synchronized private fun writeCache(key: String, entry: DexFeatureCache.Entry): Boolean {
         val ages = dexCache.all.mapValues { (_, value) ->
             (value as? String)?.substringBefore('|')?.toLongOrNull() ?: 0L
@@ -160,7 +169,7 @@ class ConfigProvider : ContentProvider() {
     override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?) = 0
 
     companion object {
-        internal val URI: Uri = Uri.parse("content://net.ryuya_dev.galaxycodectools.config")
+        internal val URI: Uri = Uri.parse("content://${BuildConfig.APPLICATION_ID}.config")
         internal val LOGS: Uri = URI.buildUpon().appendPath("logs").build()
         internal val REFRESH: Uri = URI.buildUpon().appendPath("refresh").build()
         internal val LE_AUDIO_PROBE: Uri = URI.buildUpon().appendPath("le_audio_probe").build()

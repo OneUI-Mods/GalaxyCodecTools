@@ -109,12 +109,12 @@ class CompanionModuleInstallerTest {
         }
     }
 
-    @Test fun installPrefersPrivateDirectoryAndFallsBackOnlyWhenCreationFails() {
+    @Test fun installUsesOnlyAnIsolatedRootDirectoryAndCleansItOnExit() {
         val command = CompanionModuleInstaller.bundleCommand(File("companion"), "apply")
-        val attempts = command.substringAfter("install_module() {").substringBefore("cat \"\$source/companion.zip")
-        assertTrue(attempts.replace(Regex("\\s+"), " ").contains(
-            "install_dir=\$(mktemp -d /data/adb/.gct-install.XXXXXX 2>/dev/null) || " +
-                "install_dir=\$(mktemp -d /data/local/tmp/gct-install.XXXXXX) || return 1"))
+        assertTrue("install_dir=$(mktemp -d /data/adb/gct_companion_install.XXXXXX) || return 1" in command)
+        assertFalse("/data/local/tmp" in command)
+        assertTrue("trap cleanup EXIT" in command)
+        assertTrue($$"""rm -rf "$install_dir"""" in command)
     }
 
     @Test fun liveExtractionUsesOnlyKnownFilesAndRejectsAnIncompleteBundle() {
@@ -160,6 +160,7 @@ class CompanionModuleInstallerTest {
             val output = CompanionModuleInstaller.Output(pipe)
             assertTrue(output.collect(500) == "GCT_ROOT_GRANTED")
             assertTrue(output.timedOut)
+            assertTrue(runCatching { writer.write(0) }.isFailure)
         }
     }
 }

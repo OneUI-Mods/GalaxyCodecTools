@@ -59,10 +59,11 @@ inline SbcXqConfig computeSbcXqConfig(SbcXqMode mode, const uint8_t *peerInfo,
 // 周波数別の上限は交渉済み。16 ブロック、8 サブバンドでは各フレームが 12 + 4 × bp バイトになる。
 constexpr int clampSbcXqBitpoolForMtu(SbcXqMode mode, [[maybe_unused]] int sampleRateHz,
                                       int minBitpool, int maxBitpool, int peerMtu) {
-  if (!peerMtu) return maxBitpool;
+  // @Fexture69 さんの指摘に感謝。未確定の MTU と極小の MTU を区別する。
+  if (peerMtu <= 0) return maxBitpool;
   // 2-DH5 の上限 679 バイトに余裕を持たせ、実効 MTU が 879 の 3-DH5 も区別する。
   if (mode == SbcXqMode::Auto && peerMtu < 768) maxBitpool = std::min(maxBitpool, 38);
-  if (peerMtu >= 328) maxBitpool = std::min(maxBitpool, (peerMtu / 2 - 12) / 4);
+  maxBitpool = std::min(maxBitpool, std::max(0, (peerMtu / 2 - 12) / 4));
   return std::max(minBitpool, maxBitpool);
 }
 

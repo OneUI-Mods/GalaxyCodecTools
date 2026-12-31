@@ -89,6 +89,9 @@ void checkMtu() {
     const auto limit = [=](Mode mode, int mtu, int minBp = 2) {
       return clampSbcXqBitpoolForMtu(mode, hz, minBp, cap, mtu);
     };
+    assert(limit(Mode::Auto, -1) == cap);
+    assert(limit(Mode::Auto, 1) == 2 && limit(Mode::Max3m, 24, 0) == 0);
+    assert(limit(Mode::Max3m, 327) == 37);
     for (auto mtu : {0, 768, 879, 895, 896, 999, 1005}) assert(limit(Mode::Auto, mtu) == cap);
     for (auto mtu : {328, 663, 767}) assert(limit(Mode::Auto, mtu) == 38);
     assert(limit(Mode::Auto, 663, 40) == 40);
@@ -142,7 +145,7 @@ void checkHalAdjustment() {
 }
 
 void checkRejections() {
-  for (int sig : {3, 9}) {
+  for (int sig : {3, 5}) {
     // EarFun Air Pro 4 が Media Transport の競合時に返した拒否。
     assert(!shouldSbcXqFallbackOnAvdtRej(0x81, 0x01, sig));
     assert(!shouldSbcXqFallbackOnAvdtRej(0x13, 0x01, sig));
@@ -151,9 +154,10 @@ void checkRejections() {
     for (int err = 0xc1; err <= 0xce; ++err) {
       for (int param : {0x00, 0x01, 0x07}) assert(shouldSbcXqFallbackOnAvdtRej(err, param, sig));
     }
+    for (int err : {0xdd, 0xe2, 0xe3}) assert(shouldSbcXqFallbackOnAvdtRej(err, 0x00, sig));
     for (int err : {0x29, 0xc0, 0xcf}) assert(!shouldSbcXqFallbackOnAvdtRej(err, 0x00, sig));
   }
-  for (int sig : {6, 7}) {
+  for (int sig : {6, 7, 9}) {
     assert(!shouldSbcXqFallbackOnAvdtRej(0x29, 0x07, sig));
     assert(!shouldSbcXqFallbackOnAvdtRej(0xc1, 0x00, sig));
   }

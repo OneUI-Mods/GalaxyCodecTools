@@ -34,6 +34,12 @@ use_ns=0
 bind_mounted=0
 
 fail_hal() {
+    # @Fexture69 さんの指摘に感謝。今回追加したマウントだけを失敗時に戻す。
+    if [ "$bind_mounted" = 1 ]; then
+        run_in_init_ns umount "$stock" >/dev/null 2>&1 ||
+            run_in_init_ns umount -l "$stock" >/dev/null 2>&1 ||
+            echo "HAL のマウント解除に失敗しました"
+    fi
     echo "$1: $2"
     resetprop debug.galaxycodectools.aptx_ad_hal 0
     resetprop debug.galaxycodectools.sbc_xq_hal 0 || true
@@ -46,14 +52,32 @@ verify_hal() (
     # 置換元を確認してから、サービスを起動する init と同じ名前空間で照合する。
     [ -f "$target" ] && "$patcher" "$patch_command" --verify-only "$target" >/dev/null 2>&1 ||
         fail_hal patch_failed "パッチ済み HAL が存在しないか不正です"
+    if [ -f "$MODDIR/stock.build" ]; then
+        cur_build=$(getprop ro.vendor.build.fingerprint | tr -d '\r\n')
+        [ -n "$cur_build" ] || cur_build=$(getprop ro.build.fingerprint | tr -d '\r\n')
+        [ -n "$cur_build" ] && [ "$cur_build" = "$(cat "$MODDIR/stock.build")" ] ||
+            fail_hal patch_failed "ベンダービルドが変更されています"
+    fi
+    if [ "$use_ns" != 1 ]; then
+        self_ns=$(readlink "$PROC_ROOT/self/ns/mnt" 2>/dev/null)
+        init_ns=$(readlink "$PROC_ROOT/1/ns/mnt" 2>/dev/null)
+        [ -n "$self_ns" ] && [ "$self_ns" = "$init_ns" ] ||
+            fail_hal mount_failed "init のマウント名前空間を確認できません"
+    fi
     if ! verify_mount; then
         if ! cmp -s "$stock" "$target" && { [ -d /data/adb/ksu ] || [ -d /data/adb/ap ]; } &&
            ! has_active_metamodule; then
             fail_hal no_metamodule "有効なマウント用メタモジュールがありません"
         fi
-        [ "$use_ns" = 1 ] && run_in_init_ns mount -o bind "$target" "$stock" && verify_mount ||
-            fail_hal mount_failed "init 名前空間での HAL 検証に失敗しました"
+        # 純正ファイルは init 側で読み、sha256sum が付けるファイル名を除いて照合する。
+        expected_sha=$(cat "$MODDIR/stock.sha256" 2>/dev/null) &&
+            live_sha=$(run_in_init_ns sha256sum "$stock" 2>/dev/null) &&
+            [ -n "$live_sha" ] && [ "${expected_sha%%[[:space:]]*}" = "${live_sha%%[[:space:]]*}" ] ||
+            fail_hal patch_failed "純正 HAL のハッシュが一致しません"
+        [ "$use_ns" = 1 ] && run_in_init_ns mount -o bind "$target" "$stock" ||
+            fail_hal mount_failed "init 名前空間での HAL マウントに失敗しました"
         bind_mounted=1
+        verify_mount || fail_hal mount_failed "init 名前空間での HAL 検証に失敗しました"
     fi
     resetprop persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support true ||
         fail_hal mount_failed "R2.1 を設定できませんでした"

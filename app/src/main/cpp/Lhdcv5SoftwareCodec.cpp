@@ -1,5 +1,7 @@
 #include "Lhdcv5SoftwareCodec.h"
+#include "Lhdcv5AutoPolicy.h"
 #include "lhdcv5BT.h"
+#include <ctime>
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -106,8 +108,10 @@ uint8_t setConfig(void *self, const uint8_t *info, bool capability, uint8_t *res
   selected[10] = (info[10] & 0xf0) | (((preferredDepth ? preferredDepth : depths) & 2) ? 2 : 4);
   const auto specific1 = load<uint64_t>(user + 24), specific2 = load<uint64_t>(user + 32);
   const auto requested = unsigned(specific1 & 0xff);
+  const auto ceiling = lhdcv5SampleRate(selected.data()) <= 48000
+      ? std::min(maximum(info[10]), 7u) : maximum(info[10]);
   const auto quality = (specific1 & 0xc000) == qualityTag && requested >= 5 && requested <= 8
-      ? std::clamp(requested, minimum(info[10]), maximum(info[10])) : 9u;
+      ? std::clamp(requested, minimum(info[10]), ceiling) : 9u;
   const bool ll = !capability || (specific2 & 0xff000001) == (llTag | 1);
   selected[12] = ll ? (info[12] & lowLatency) : 0;
   const uint64_t specific[]{(specific1 & ~0xc0ffULL) | qualityTag | quality,
@@ -132,15 +136,14 @@ void debugDump(void *, int) {}
 template<bool returnsStatus>
 const uintptr_t *methods(uintptr_t vtable) {
   static const auto entries = [vtable] {
-    std::array<uintptr_t, 16> table{};
-    std::memcpy(table.data(), reinterpret_cast<const void *>(vtable), layout.vtableCount * sizeof(uintptr_t));
-    table[layout.setConfigSlot] = reinterpret_cast<uintptr_t>(setConfig<returnsStatus>);
-    table[layout.setPeerSlot] = reinterpret_cast<uintptr_t>(setPeer);
-    table[layout.initSlot] = reinterpret_cast<uintptr_t>(init);
-    table[layout.debugDumpSlot] = reinterpret_cast<uintptr_t>(debugDump);
+    auto table = layout.copyVtable(vtable);
+    table[vtablePrefix + layout.setConfigSlot] = reinterpret_cast<uintptr_t>(setConfig<returnsStatus>);
+    table[vtablePrefix + layout.setPeerSlot] = reinterpret_cast<uintptr_t>(setPeer);
+    table[vtablePrefix + layout.initSlot] = reinterpret_cast<uintptr_t>(init);
+    table[vtablePrefix + layout.debugDumpSlot] = reinterpret_cast<uintptr_t>(debugDump);
     return table;
   }();
-  return entries.data();
+  return entries.data() + vtablePrefix;
 }
 
 // 先頭のタイムスタンプ、RTP、AVDTP および下位層のヘッダを後から格納できるようにする。
@@ -153,7 +156,9 @@ struct Encoder {
   HANDLE_LHDC_BT handle{};
   SourceRead read{};
   SourceEnqueue enqueue{};
-  uint32_t rate{}, depth{}, samples{}, mtu{}, interval{20}, quality{}, requested{}, ceiling{}, floor{};
+  uint32_t rate{}, depth{}, samples{}, mtu{}, interval{10}, quality{}, requested{}, ceiling{}, floor{};
+  Lhdcv5AutoPolicy autoPolicy{};
+  unsigned autoIndex{};
   uint32_t timestamp{}, pendingBytes{};
   uint8_t sequence{};
   uint64_t lastUs{}, credit{};
@@ -191,6 +196,13 @@ void encoderError(const char *reason) {
   diag.lastError = reason;
 }
 
+bool resetAuto(Encoder &e) {
+  e.autoPolicy.reset();
+  if (e.quality != LHDC_QUALITY_AUTO) return true;
+  e.autoIndex = std::clamp(5u, e.floor, e.ceiling);
+  return !lhdcv5BT_set_auto_bitrate_index(e.handle, e.autoIndex);
+}
+
 void startEncoder() {
   auto &e = encoder;
   if (lhdcv5BT_get_handle(LHDC_VERSION_1, &e.handle) || !e.handle) return encoderError("handle");
@@ -199,6 +211,7 @@ void startEncoder() {
   if (lhdcv5BT_set_max_bitrate(e.handle, e.ceiling)) return encoderError("max_br");
   if (lhdcv5BT_set_min_bitrate(e.handle, e.floor)) return encoderError("min_br");
   if (lhdcv5BT_set_bitrate(e.handle, e.quality)) return encoderError("set_br");
+  if (!resetAuto(e)) return encoderError("auto_br");
   if (lhdcv5BT_get_block_Size(e.handle, &e.samples) || !e.samples || e.samples > 960)
     return encoderError("block");
   std::lock_guard lock(diagMutex);
@@ -234,13 +247,16 @@ void encoderInit(const EncoderPeerParams *peer, void *self, SourceRead read, Sou
   e.rate = lhdcv5SampleRate(info.data());
   e.depth = lhdcv5BitsPerSample(info.data());
   e.mtu = std::min<unsigned>(peer->mtu, packetBytes - sizeof(BtHdr) - payloadOffset);
-  e.interval = (info[12] & lowLatency) ? 10 : 20;
+  // @Fexture69 さんの検証に感謝。低遅延フラグにかかわらず送信間隔を短く保つ。
+  e.interval = 10;
   e.floor = minimum(info[10]);
   e.ceiling = maximum(info[10]);
+  if (e.rate <= 48000) e.ceiling = std::min(e.ceiling, 7u);
   // 分割送信は行わない。44.1 kHz も 240 サンプル単位なので 5 ms より少し長い。
   constexpr unsigned kbps[]{64, 160, 192, 256, 320, 400, 500, 900, 1000};
   while (e.ceiling > 5 && uint64_t(kbps[e.ceiling]) * 1000 * std::max(e.rate, 48000u) >
          uint64_t(e.mtu - headerSize - 4) * 1600 * e.rate) --e.ceiling;
+  e.floor = std::min(e.floor, e.ceiling);
   e.quality = e.requested = boundedQuality(quality);
   startEncoder();
 }
@@ -258,8 +274,8 @@ void resetFeeding() {
     e.handle = nullptr;
     e.pendingBytes = 0;
     startEncoder();
-  } else if (e.quality == LHDC_QUALITY_AUTO) {
-    lhdcv5BT_set_bitrate(e.handle, LHDC_QUALITY_CTRL_RESET_ABR);
+  } else if (!resetAuto(e)) {
+    return encoderError("auto_br");
   }
 }
 uint64_t intervalMs() {
@@ -272,8 +288,14 @@ int frameSize() {
 }
 void queueLength(size_t length) {
   std::lock_guard lock(encoderMutex);
-  if (encoder.handle && encoder.quality == LHDC_QUALITY_AUTO)
-    lhdcv5BT_adjust_bitrate(encoder.handle, std::min<size_t>(length, UINT16_MAX));
+  auto &e = encoder;
+  if (!e.handle || e.quality != LHDC_QUALITY_AUTO) return;
+  timespec now{};
+  if (clock_gettime(CLOCK_MONOTONIC, &now)) return;
+  const auto nowUs = uint64_t(now.tv_sec) * 1000000 + now.tv_nsec / 1000;
+  const auto next = e.autoPolicy.sample(nowUs, length, e.autoIndex, e.floor, e.ceiling);
+  if (next != e.autoIndex && !lhdcv5BT_set_auto_bitrate_index(e.handle, next))
+    e.autoIndex = next;
 }
 
 void sendFrames(uint64_t nowUs) {

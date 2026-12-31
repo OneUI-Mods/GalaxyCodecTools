@@ -1733,7 +1733,9 @@ void adaptiveFactory(const Image &image, const Targets &core, AptxAdaptiveTarget
     Address add{};
     const auto methods = dataAddress(ctor, p, add);
     const auto bytes = layout.vtableCount * sizeof(Address);
-    if (!methods || methods % sizeof(Address) || !image.canRead(methods, bytes)) continue;
+    constexpr size_t prefixBytes = vtablePrefix * sizeof(Address);
+    if (methods < prefixBytes || methods % sizeof(Address) ||
+        !image.canRead(methods - prefixBytes, bytes + prefixBytes)) continue;
     const auto reg = word(add) & 31;
     for (auto q = add + 4; q <= add + 24 && ctor.contains(q, 4); q += 4) {
       if (word(q) == (0xf9000260 | reg)) {

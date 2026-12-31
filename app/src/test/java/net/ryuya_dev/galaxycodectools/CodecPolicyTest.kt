@@ -202,6 +202,38 @@ class CodecPolicyTest {
         }
     }
 
+    @Test fun lhdcWaitsForConnectionAndRechecksBothSoftwareAndStock() {
+        for (state in listOf(null, -1, 0, 1, 2, 3)) {
+            assertTrue(CodecPolicy.shouldApplyLhdcBitrate(true, state))
+            assertEquals(state == null || state == 2, CodecPolicy.shouldApplyLhdcBitrate(false, state))
+        }
+        for (stock in listOf(false, true)) {
+            val s = CodecSettings(lhdcv5Supported = stock, unlockLhdcv5Beta = !stock)
+            assertFalse(CodecPolicy.shouldRecheckLhdc(s))
+            assertTrue(CodecPolicy.shouldRecheckLhdc(s.copy(lhdcBitrate = LhdcBitrate.HIGH_1000)))
+            assertTrue(CodecPolicy.shouldRecheckLhdc(s.copy(lowLatencyMode = true, unlockLhdcv5 = false)))
+            assertFalse(CodecPolicy.shouldRecheckLhdc(s.copy(lowLatencyMode = true, masterEnabled = false)))
+        }
+        assertFalse(CodecPolicy.shouldRecheckLhdc(CodecSettings(lhdcv5Supported = false, lowLatencyMode = true)))
+    }
+
+    @Test fun lhdcPromotesOnlySelectable96kFor1000AndKeysAttemptsByBothTargets() {
+        for (mode in LhdcBitrate.entries) for (rate in listOf(0, 1, 2, 3, 4, 8, 32)) {
+            for (mask in listOf(0, 3, 8, 11, 32)) {
+                val promote = mode == LhdcBitrate.HIGH_1000 && rate in 1..2 && mask in listOf(8, 11)
+                assertEquals(if (promote) 8 else rate, CodecPolicy.lhdcV5TargetSampleRate(mode, rate, mask))
+            }
+        }
+        val attempts = LhdcBitrateAttempts<Int>()
+        val target = LhdcBitrate.HIGH_1000
+        assertEquals(0x8008L, attempts.request(1, 0x8007, target, 2, 2))
+        assertNull(attempts.request(1, 0x8007, target, 2, 2))
+        assertEquals(0x8008L, attempts.request(1, 0x8008, target, 2, 8))
+        assertNull(attempts.request(1, 0x8007, target, 2, 8))
+        attempts.reset(1)
+        assertNull(attempts.request(1, 0x8008, target, 8, 8))
+    }
+
     @Test fun lhdcBitrateLimitsAttemptsPerDeviceEvenWhenReceiverCapsAt400() {
         val attempts = LhdcBitrateAttempts<Int>()
         val capped = 0x8005L

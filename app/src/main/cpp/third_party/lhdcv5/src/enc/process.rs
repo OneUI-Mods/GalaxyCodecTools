@@ -376,6 +376,23 @@ fn lhdc_enc_lossy_jump_adust_process(
         out[i + 1] = estimate;
     }
 }
+
+// 大音量時の符号反転を特定した @Fexture69 さんに感謝。
+// バンド内の和、重み付け、ノイズフロア用の総和の順にオーバーフローを防ぐ。
+fn band_energies(segment: &SegmentSettings, data: &[i32], bands: &mut [i32]) -> i32 {
+    let mut dirty_bottom = 0_i32;
+    for (s, elem) in bands.iter_mut().enumerate() {
+        let mut energy = 0_u64;
+        for datum in &data[segment.segment_offset[s]..segment.segment_offset[s + 1]] {
+            energy += ((*datum as i64 * *datum as i64) >> 31) as u64;
+        }
+        *elem = (energy.saturating_mul(segment.segment_scale[s] as u64) >> segment.segment_scale_jump)
+            .min(i32::MAX as u64) as i32;
+        dirty_bottom = dirty_bottom.saturating_add(*elem);
+    }
+    dirty_bottom
+}
+
 pub fn lhdc_enc_freq_shift(
     segment: &mut SegmentSettings,
     cutoff: i32,
@@ -386,17 +403,8 @@ pub fn lhdc_enc_freq_shift(
     logarithm_by_2_tbl_0: &mut [u32],
 ) -> i32 {
     let mut se: [i32; 32] = [0; 32];
-    let mut dirty_bottom = 0_i32;
     let se = &mut se[..segment.segment_num];
-    for (s, elem) in se.iter_mut().enumerate() {
-        *elem = 0_i32;
-        for datum in &data[segment.segment_offset[s]..segment.segment_offset[s + 1]] {
-            *elem = (*elem as std::ffi::c_longlong + ((*datum as i64 * *datum as i64) >> 31)) as i32;
-        }
-        *elem = ((*elem as std::ffi::c_longlong * segment.segment_scale[s] as std::ffi::c_longlong)
-            >> segment.segment_scale_jump) as i32;
-        dirty_bottom = dirty_bottom.wrapping_add(*elem);
-    }
+    let mut dirty_bottom = band_energies(segment, data, se);
     data_sft[segment.segment_num - 2] = q31_mul_i32(644245094, se[segment.segment_num - 1])
         .wrapping_add(q31_mul_i32(858993459, se[segment.segment_num - 2]))
         .wrapping_add(q31_mul_i32(429496729, se[segment.segment_num - 3]))
@@ -1327,4 +1335,55 @@ pub fn lhdc_enc_encode(
     }
     *output_frame_size =
         header_size + fdata_all_buffer.ch_num * fdata_all_buffer.enc_pixel_size_byte;
+}
+
+#[cfg(test)]
+mod frequency_tests {
+    use super::*;
+
+    #[test]
+    fn noise_floor_saturates_even_when_individual_bands_fit() {
+        let mut segment = SegmentSettings::default();
+        assert!(segment.init(240));
+        let mut data = [0_i32; 480];
+        let mut bands = [0; 32];
+        // 先頭の 4 バンドをそれぞれ 2 の 29 乗にし、総和だけが上限を 1 超えるようにする。
+        data[..8].fill(1 << 30);
+        assert_eq!(band_energies(&segment, &data, &mut bands), i32::MAX);
+        assert_eq!(bands[..4], [1 << 29; 4]);
+        assert!(bands[4..].iter().all(|&energy| energy == 0));
+    }
+
+    #[test]
+    fn loud_48khz_saturates_before_filtering() {
+        let mut segment = SegmentSettings::default();
+        assert!(segment.init(240));
+        let mut data = [0_i32; 480];
+        let mut bands = [0; 32];
+        // 最初のバンドは加算時に符号付きの上限を超え、重み付け後は範囲内に戻る。
+        data[0] = i32::MIN;
+        data[1] = 1 << 30;
+        assert_eq!(band_energies(&segment, &data, &mut bands), 1_342_177_280);
+        // 最高域では加算が範囲内でも重み付けだけで飽和する。
+        data[479] = 724_077_344;
+        assert_eq!(band_energies(&segment, &data, &mut bands), i32::MAX);
+        assert_eq!(bands[31], i32::MAX);
+        assert!(bands.iter().all(|&v| v >= 0));
+
+        let mut logarithms = LOG_2_TABLE.map(|v| (v >> 2) ^ 21930);
+        let mut shifts = [0; 32];
+        let mut jumps = [0; 31];
+        let mut first = 0;
+        for level in [i32::MAX, i32::MIN] {
+            data.fill(level);
+            assert_eq!(band_energies(&segment, &data, &mut bands), i32::MAX);
+            assert!(bands.iter().all(|&v| v >= i32::MAX - 1));
+            let average = lhdc_enc_freq_shift(
+                &mut segment, 480, &mut data, &mut shifts, &mut jumps, &mut first, &mut logarithms,
+            );
+            // 最後のシフト量は平均に対する相対値なので、正負どちらも取り得る。
+            assert!(average > 0);
+            assert!(shifts.iter().all(|&v| (-1024..=2560).contains(&v)));
+        }
+    }
 }

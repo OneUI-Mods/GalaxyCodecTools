@@ -33,6 +33,18 @@ internal object A2dpRecoveryPolicy {
     const val OFFLOAD_CODEC_FORMAT = 0x200000
     enum class Trigger { CONFIG_CHANGE, AVAILABILITY }
 
+    // @Fexture69 さんの指摘に感謝。番号 5 は拡張型を持つ世代では LC3 と衝突する。
+    fun isAdaptiveCodec(codecType: Int, sdk: Int, extendedId: Long?): Boolean =
+        codecType == CODEC_TYPE_APTX_ADAPTIVE &&
+            (sdk < 35 || extendedId == SettingsCodecListPolicy.CODEC_ID_APTX_ADAPTIVE)
+
+    // 構成変更の第 2 引数がイベント番号の場合は、音声形式として渡さない。
+    fun configChangeFormat(rawCodec: Int): Int = when {
+        rawCodec == OFFLOAD_CODEC_FORMAT -> rawCodec
+        rawCodec <= 0 || (rawCodec and 0xFF000000.toInt()) == 0 -> 0
+        else -> rawCodec
+    }
+
     fun resolveInitialA2dpOffloadFormat(
         profile: Int, stockFormat: Int, codecType: Int?, offloadSupported: Boolean, offloadDisabled: Boolean,
     ): Int? = OFFLOAD_CODEC_FORMAT.takeIf {
