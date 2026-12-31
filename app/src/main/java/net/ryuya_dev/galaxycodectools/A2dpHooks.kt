@@ -281,7 +281,7 @@ private fun canCorrectCodecId(s: CodecSettings, type: Int, service: Any?): Boole
     (type != 5 || s.unlockAptxAdaptive) && (type != 10 || s.unlockAptxLl) &&
         (type != 11 || CodecPolicy.unlock(s, 11)) && service.profileCall("isDualPlayEnabled") != true
 
-internal fun Any?.correctCodecState(s: CodecSettings, type: Int, stateMachine: Boolean) {
+internal fun Any?.correctCodecState(s: CodecSettings, type: Int, stateMachine: Boolean, serviceFallback: Any? = null) {
     if (this == null || !s.masterEnabled) return
     fun correctInt(name: String, resolve: (Int) -> Int) {
         runCatching {
@@ -295,7 +295,8 @@ internal fun Any?.correctCodecState(s: CodecSettings, type: Int, stateMachine: B
     // 状態機械が切り替え前の経路を保存しても、次のアクティブ化に持ち越さない。
     if (stateMachine && CodecPolicy.isOffloadAllowedForCodecIndex(s, type) == false)
         correctInt("mOffloadMode") { 0 }
-    if (canCorrectCodecId(s, type, profileField("mService")))
+    val service = profileField("mService") ?: profileField("mA2dpService") ?: serviceFallback
+    if (canCorrectCodecId(s, type, service))
         correctInt("mCurCodecId") { CodecPolicy.normalizeBigDataCodecId(type, it, s.lhdcv5Supported) }
 }
 
@@ -1425,7 +1426,8 @@ internal class A2dpHooks(
                 } finally {
                     if (suspended) runCatching { audioManager?.setParameters("A2dpSuspended=false") }
                 }
-                if (!retired && settings.masterEnabled) helper.correctCodecState(s, type, stateMachine = false)
+                if (!retired && settings.masterEnabled)
+                    helper.correctCodecState(s, type, stateMachine = false, serviceFallback = serviceRef.get())
                 result
             }
             if (installed) deoptimizeCallers("deopt.$id", resolver.notifyHalSwitchInAdvanceCallers())
@@ -1437,7 +1439,7 @@ internal class A2dpHooks(
                 if (!s.masterEnabled) return@register result
                 val status = chain.args[0] as? BluetoothCodecStatus
                 val type = status?.codecConfig?.let(::index) ?: return@register result
-                chain.thisObject.correctCodecState(s, type, stateMachine = true)
+                chain.thisObject.correctCodecState(s, type, stateMachine = true, serviceFallback = serviceRef.get())
                 result
             }
             if (installed) deoptimizeCallers("deopt.$id", resolver.stateMachineCodecConfigEventCallers())

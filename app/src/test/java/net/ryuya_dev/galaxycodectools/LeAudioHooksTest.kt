@@ -25,6 +25,16 @@ class LeAudioHooksTest {
         assertFalse(suppressLeAudioGameDisable(false, null, null, null))
     }
 
+    @Test fun manualOffAndLongFramesAllowExternalDisableEvenInLowLatencyMode() {
+        for ((manual, selected) in listOf(7 to 7, 7 to null, null to 7)) {
+            assertFalse(suppressLeAudioGameDisable(true, false, manual, selected))
+            assertFalse(suppressLeAudioGameDisable(true, null, manual, selected, LeAudioPolicy.FRAME_10000))
+            assertFalse(suppressLeAudioGameDisable(true, true, manual, selected, LeAudioPolicy.FRAME_10000))
+            assertTrue(suppressLeAudioGameDisable(true, null, manual, selected, LeAudioPolicy.FRAME_7500))
+        }
+        assertTrue(suppressLeAudioGameDisable(true, false, 7, 8, LeAudioPolicy.FRAME_10000))
+    }
+
     @Test fun vcpMuteRequiresBothMuteStatesToBeKnownAndClear() {
         assertTrue(canMuteLeAudioGroup(false, false))
         for (muted in listOf(true, null)) {
@@ -1029,6 +1039,40 @@ class LeAudioHooksTest {
         assertNull(recording.currentOutput)
     }
 
+    @Test fun suppressedExternalDisableTransfersGameOwnershipUntilAutomaticOrManualRelease() {
+        for (mode in listOf(LeAudioMode.LOW_LATENCY, LeAudioMode.AUTO)) with(ManualSession(mode)) {
+            if (mode == LeAudioMode.AUTO) requestGame(true)
+            val forwarded = mutableListOf<Boolean>()
+            hooks.interceptGameChange(this, true) { forwarded.add(true) }
+            assertEquals(true, hooks.reloadState()[1])
+            assertEquals(false, hooks.reloadState()[2])
+            hooks.interceptGameChange(this, false) { forwarded.add(false) }
+            assertEquals(listOf(true), forwarded)
+            assertEquals(true, hooks.reloadState()[1])
+            assertEquals(true, hooks.reloadState()[2])
+            assertEquals(listOf(true), games)
+
+            if (mode == LeAudioMode.AUTO) request(null) else hooks.apply(base.copy(leAudioMode = LeAudioMode.AUTO))
+            hooks.activeDeviceChanged(true)
+            assertEquals(listOf(true, false), games)
+            assertEquals(false, hooks.reloadState()[1])
+            assertEquals(false, hooks.reloadState()[2])
+        }
+    }
+
+    @Test fun tenMsSelectionReplacesManualGameOnlyWhenAccepted() = with(ManualSession()) {
+        requestGame(true)
+        accept = false
+        request(manual)
+        assertOverride(null, true)
+        requestGame(true)
+        accept = true
+        request(manual)
+        assertOverride(manual, false)
+        assertEquals("forwarded", hooks.interceptGameChange(this, false) { "forwarded" })
+        assertFalse(hooks.liveSnapshot(null).inGame)
+    }
+
     @Test fun manualGameModeSurvivesReconciliationAndTemporaryInactivityUntilAuto() {
         for (mode in LeAudioMode.entries) with(ManualSession(mode)) {
             val automatic = mode == LeAudioMode.LOW_LATENCY
@@ -1160,14 +1204,14 @@ class LeAudioHooksTest {
         hooks.activeDeviceChanged(false)
         mService.connected = listOf(mService.other, mService.right)
         hooks.connectionChanged()
-        assertOverride(manual)
+        assertOverride(manual, false)
         // アクティブなグループをまだ取得できない時点でもゲームモードを戻さない。
         hooks.activeDeviceChanged(true)
         mService.active = listOf(mService.right)
         hooks.activeDeviceChanged(true)
         stale.run()
         hooks.groupStreamStatusChanged(this, 7, streaming = true)
-        assertOverride(manual)
+        assertOverride(manual, false)
         assertEquals(7, hooks.reloadState()[3])
         assertEquals(listOf(true, false), games)
         assertEquals(listOf(manual), sent.map { it.output })
@@ -1178,7 +1222,7 @@ class LeAudioHooksTest {
         for (keepOther in listOf(false, true)) with(ManualSession()) {
             request(manual)
             hooks.activeDeviceChanged(false)
-            assertOverride(manual)
+            assertOverride(manual, false)
             mService.connected = if (keepOther) listOf(mService.other) else emptyList()
             hooks.connectionChanged()
             assertOverride(null)

@@ -1239,7 +1239,15 @@ void checkHalUpdateRecovery() {
   assert(!halClientStartSessionHook(&hearingAid) && !a2dpHalStarted);
   assert(!halClientStartSessionHook(&disconnected) && !a2dpHalStarted);
   assert(!update(waiting) && !waiting.starts);
-  assert(!halClientStartSessionHook(&resumed) && a2dpHalStarted);
+  Client busyHearingAid;
+  busyHearingAid.transport[0] = 3;
+  busyHearingAid.startRc = -16;
+  assert(halClientStartSessionHook(&busyHearingAid) == -16 && !a2dpHalStarted);
+  resumed.startRc = -16;
+  assert(halClientStartSessionHook(&resumed) == -16 && a2dpHalStarted);
+  const auto generation = a2dpHalGeneration.load();
+  Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxAdaptive(nullptr, nullptr, false);
+  assert(a2dpHalStarted && a2dpHalGeneration == generation);
   assert(update(waiting) && waiting.starts == 1);
   originalStartSession = nullptr;
   assert(!update(disabled) && !disabled.starts);
@@ -1267,7 +1275,11 @@ void checkLdacFallback() {
   auto &quality = transport[0x2d];
   static int calls, first, retry;
   originalStartSession = [](void *) {
-    if (++calls == 1) return first;
+    if (++calls == 1) {
+      // LDAC の開始処理中に設定が再送されても再試行を失効させない。
+      Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxAdaptive(nullptr, nullptr, false);
+      return first;
+    }
     assert(calls == 2 && transport[0x2d] == 0);
     return retry;
   };
@@ -2490,16 +2502,61 @@ void checkQtiCommands() {
   assertReset(generation);
   ignoreLate(completion);
   masterEnabled = true;
+  auto disableAdaptive = [] {
+    Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxAdaptive(nullptr, nullptr, false);
+  };
+  // Adaptive の無効化と同じ設定の再送を挟んでも、標準の開始・停止応答は一度ずつ届く。
+  a2dpHalStarted = true;
+  const auto halGeneration = a2dpHalGeneration.load();
+  const auto delivered = replies;
+  native();
+  halt();
+  generation = qtiPendingGen;
+  assert(nativeStartPending && nativeStartPatchedLatency && qtiStopQueued);
+  disableAdaptive();
+  const auto epoch = adaptiveDiagSnapshot().llEpoch;
+  disableAdaptive();
+  assert(adaptiveDiagSnapshot().llEpoch == epoch);
+  assert(a2dpHalStarted && a2dpHalGeneration == halGeneration && qtiPendingGen == generation);
+  assert(nativeStartPending && startCb == reply && qtiStopQueued && stopCb == reply);
+  finish(0);
+  assert(replies == delivered + 1 && replySubop == 1 && !replyStatus && !nativeStartPending);
+  assert(opcode == standardOpcode && subop == 2 && qtiStopPending && !qtiStopQueued);
+  unlockAptxAdaptive = true;
+  disableAdaptive();
+  finish(0);
+  assert(replies == delivered + 2 && replySubop == 2 && !replyStatus && !qtiStopPending);
+
+  // QTI の開始応答も破棄せず、無効化後のモード変更だけを抑止する。
+  unlockAptxAdaptive = true;
   enable(false);
   assert(captureAptxAdaptivePeerTlv(tlv.data(), tlv.size(), 3));
   begin();
   assert(qtiStartPending && qtiOwned);
   generation = qtiPendingGen;
-  a2dpHalStarted = true;
-  Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxAdaptive(nullptr, nullptr, false);
-  assert(!a2dpHalStarted);
-  assertReset(generation);
+  before = calls;
+  disableAdaptive();
+  assert(a2dpHalStarted && a2dpHalGeneration == halGeneration);
+  assert(qtiPendingGen == generation && qtiStartPending && startCb == reply);
+  finish(0);
+  assert(calls == before && replies == delivered + 3 && replySubop == 1 && !replyStatus);
+  halt();
+  assert(opcode == qtiOpcode && subop == 5);
+  finish(0);
+  assert(!qtiOwned && !qtiStopPending);
+
+  // 開始完了後はモード応答だけを失効させ、古い応答で低遅延の状態を戻さない。
+  unlockAptxAdaptive = true;
+  enable(true);
+  assert(captureAptxAdaptivePeerTlv(tlv.data(), tlv.size(), 3));
+  begin();
+  finish(0);
+  assert(qtiOwned && qtiModeLlEpoch && qtiModeSinceMs && completion);
+  const auto modeGeneration = qtiModeGen;
+  disableAdaptive();
+  assert(!qtiOwned && !qtiModeLlEpoch && !qtiModeSinceMs && qtiModeGen == modeGeneration + 1);
   ignoreLate(completion);
+  enable(false);
   unlockAptxAdaptive = true;
   native();
   assert(completion == reply);

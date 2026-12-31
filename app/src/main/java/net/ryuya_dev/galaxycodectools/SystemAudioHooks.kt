@@ -33,10 +33,11 @@ private const val CONFIG_ID = "system.AudioDeviceInventory.onBluetoothDeviceConf
 private const val AVAILABLE_ID = "system.AudioDeviceInventory.makeA2dpDeviceAvailable"
 private const val BT_CODEC_ID = "system.BtHelper.getCodec"
 private const val MUTE_ID = "system.AudioDeviceBroker.messageMutesMusic"
+internal const val SCO_CLIENT_ID = "system.AudioDeviceBroker.setCommunicationRouteForClient"
 internal const val SCO_STOP_ID = "system.AudioDeviceBroker.onSetCommunicationDeviceForClient"
 
-// 設定を切った後も、差し替え済みのクライアントの停止だけは元の出力に対応させる。
-internal fun SystemAudioSettings.shouldIntercept(id: String) = masterEnabled || id == SCO_STOP_ID
+// 無効化後も経路の変更と停止を追跡し、以前の差し替えを次の通話に持ち越さない。
+internal fun SystemAudioSettings.shouldIntercept(id: String) = masterEnabled || id == SCO_STOP_ID || id == SCO_CLIENT_ID
 
 /** クラス探索とフィールドのアクセス許可はフック登録時に完了させる。 */
 internal class SystemAudioSymbols(private val loader: ClassLoader) {
@@ -361,6 +362,19 @@ internal class RedirectedScoTracker(
 
     // 停止の受理と同時に取り出し、純正処理が失敗しても次の経路に持ち越さない。
     fun take(token: Any): Any? = synchronized(redirectedScoClients) { redirectedScoClients.remove(token) }
+}
+
+// 経路の差し替えを止めている間も、純正の経路を選び直したクライアントの記録は消す。
+internal inline fun updateScoClientRoute(
+    settings: SystemAudioSettings, redirectedSco: RedirectedScoTracker, args: List<Any?>,
+    rememberBroker: () -> Unit, redirect: () -> Any?,
+): Any? {
+    if (!settings.routingEnabled) {
+        rememberBroker()
+        redirectedSco.update(args.firstOrNull(), null)
+        return null
+    }
+    return redirect().also { redirectedSco.update(args.firstOrNull(), it) }
 }
 
 /** 必要なメンバーを登録時に解決し、機種差で使えない経路だけを除外する。 */
@@ -923,19 +937,15 @@ internal class SystemAudioHooks(
         symbols.setCommunicationRouteForClient()?.let { method ->
             runCatching {
                 val redirect = routes.scoClientRouteRedirector()
-                register("system.AudioDeviceBroker.setCommunicationRouteForClient", method) { chain ->
+                register(SCO_CLIENT_ID, method) { chain ->
                     val args = chain.args
                     if (retired) return@register chain.proceed()
-                    if (!settings.routingEnabled) {
-                        redirectedSco.update(args.firstOrNull(), null)
-                        return@register chain.proceed()
-                    }
                     // SCO の開始失敗で直前のスピーカー経路に戻される前に、クライアントの要求を差し替える。
-                    val target = runCatching {
-                        redirect(requireNotNull(chain.thisObject), true, args[1], args[2])
-                    }.onFailure { hookWarning("system.voipClient", it) }.getOrNull()
-                    redirectedSco.update(args[0], target)
-                    if (target == null) return@register chain.proceed()
+                    val target = updateScoClientRoute(settings, redirectedSco, args, { rememberBroker(chain.thisObject) }) {
+                        runCatching {
+                            redirect(requireNotNull(chain.thisObject), true, args[1], args[2])
+                        }.onFailure { hookWarning("system.voipClient", it) }.getOrNull()
+                    } ?: return@register chain.proceed()
                     recordVoipHit(voipA2dpRoutedHits)
                     chain.proceed(args.toTypedArray().apply { this[2] = target })
                 }

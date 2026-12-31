@@ -34,15 +34,16 @@ impl LevelTable {
     }
 
     pub fn level(&mut self, offset_idx: i32) -> f32 {
-        if self.cache[offset_idx as usize] != 0.0 {
-            return self.cache[offset_idx as usize];
+        let idx = offset_idx.clamp(0, (self.cache.len() - 1) as i32);
+        if self.cache[idx as usize] != 0.0 {
+            return self.cache[idx as usize];
         }
-        if offset_idx > self.start {
-            self.cache[offset_idx as usize] = 1.0f32 / math::power_of_2(self.calc(offset_idx));
+        self.cache[idx as usize] = if idx > self.start {
+            1.0f32 / math::power_of_2(self.calc(idx))
         } else {
-            self.cache[offset_idx as usize] = 1.0f32 / (1_i32 << offset_idx) as f32;
+            1.0f32 / (1_i32 << idx) as f32
         };
-        self.cache[offset_idx as usize]
+        self.cache[idx as usize]
     }
 
     /// 傾き 1 で開始し、start から OFFSET_MAX までは offset_jump、その後は 1 に戻す。上限は 30。
@@ -100,6 +101,16 @@ impl LevelTable {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn level_clamps_indices_before_lookup_and_shift() {
+        let mut table = LevelTable::new();
+        table.init(100, 16, 48_000, 50);
+        assert_eq!(table.level(i32::MIN), 1.0);
+        assert_eq!(table.level(-1), table.level(0));
+        assert_eq!(table.level(512), table.level(511));
+        assert_eq!(table.level(i32::MAX), table.level(511));
+    }
 
     #[test]
     fn init() {

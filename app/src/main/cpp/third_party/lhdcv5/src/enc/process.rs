@@ -917,17 +917,15 @@ fn lhdc_enc_lossy_nbyte_estimation(
     let target_range = fdata_all_buffer.target_range;
     let target_range_bottom = fdata_all_buffer.target_range_bottom;
 
+    const OFFSET_COUNT: i32 = 1 << 9;
     let mut offset = fdata_ch_buffer.offset_step;
-    let mut offset_tbl_size_bottom = (1_i32 << 9 as std::ffi::c_int) - 1 as std::ffi::c_int;
+    let mut offset_tbl_size_bottom = OFFSET_COUNT - 1;
     let mut offset_tbl_size_top = -1_i32;
-    let mut offset_size = fdata_ch_buffer.offset_size;
+    let min_offset = fdata_all_buffer.fdata_enc_buffer.jump_level_top.clamp(0, offset_tbl_size_bottom);
+    let mut offset_size = fdata_ch_buffer.offset_size.clamp(min_offset, offset_tbl_size_bottom);
     let mut per_offset_size = offset_size;
-    if offset_size < fdata_all_buffer.fdata_enc_buffer.jump_level_top {
-        offset_size = fdata_all_buffer.fdata_enc_buffer.jump_level_top;
-        per_offset_size = offset_size;
-    }
     let mut pixel_number = 0_i32;
-    loop {
+    for remaining in (0..OFFSET_COUNT).rev() {
         let mut level = fdata_all_buffer.level_table.level(offset_size);
         let tmp_out = lhdc_enc_lossy_freq_level(&mut *fdata_all_buffer, level);
         let mut ncz_in = &mut fdata_all_buffer.fdata_enc_buffer.level.valid;
@@ -937,8 +935,15 @@ fn lhdc_enc_lossy_nbyte_estimation(
         }
         let per_pixel_number = pixel_number;
         pixel_number = lhdc_enc_nbyte_esti(&mut *fdata_all_buffer);
+        // 反復上限では最後に量子化した値と出力するオフセットを一致させる。
+        if remaining == 0 {
+            break;
+        }
         if pixel_number > target_range {
             offset_tbl_size_top = offset_size;
+            if offset_tbl_size_top >= offset_tbl_size_bottom {
+                break;
+            }
             if offset_tbl_size_top == offset_tbl_size_bottom - 1_i32 {
                 offset_size = offset_tbl_size_bottom;
                 level = fdata_all_buffer.level_table.level(offset_size);
@@ -955,7 +960,7 @@ fn lhdc_enc_lossy_nbyte_estimation(
             if pixel_number >= target_range_bottom {
                 break;
             }
-            if offset_size <= fdata_all_buffer.fdata_enc_buffer.jump_level_top {
+            if offset_size <= min_offset {
                 break;
             }
             offset_tbl_size_bottom = offset_size;
@@ -978,16 +983,14 @@ fn lhdc_enc_lossy_nbyte_estimation(
             );
         }
         per_offset_size = offset_size;
-        offset_size += ((pixel_number - target_range) as f32 / offset) as i32;
-        if offset_size == per_offset_size {
-            offset_size = if pixel_number < target_range {
-                offset_size -= 1;
-                offset_size
-            } else {
-                offset_size += 1;
-                offset_size
-            };
-        }
+        // 傾きが不正な場合は一段ずつ進み、極小の傾きでも加算前に移動幅を制限する。
+        let difference = pixel_number.saturating_sub(target_range);
+        let delta = if offset.is_finite() && offset != 0.0 {
+            (difference as f32 / offset).clamp(-512.0, 512.0) as i32
+        } else {
+            0
+        };
+        offset_size = offset_size.saturating_add(if delta == 0 { difference.signum() } else { delta });
         offset_size = if offset_size <= fdata_all_buffer.level_table.start {
             fdata_all_buffer.level_table.start + 1_i32
         } else {
@@ -998,6 +1001,7 @@ fn lhdc_enc_lossy_nbyte_estimation(
         } else if offset_size <= offset_tbl_size_top {
             offset_size = offset_tbl_size_top + 1_i32;
         }
+        offset_size = offset_size.clamp(0, offset_tbl_size_bottom);
     }
     let fdata_ch_buffer = &mut fdata_all_buffer.fdata_ch_buffer[channel];
     fdata_ch_buffer.offset_size = offset_size;
@@ -1350,6 +1354,26 @@ pub fn lhdc_enc_encode(
 #[cfg(test)]
 mod frequency_tests {
     use super::*;
+
+    #[test]
+    fn impossible_budget_keeps_quantization_offset_in_range() {
+        let mut ctx = Context::new(2, 192_000, 50, 0).unwrap();
+        lhdc_enc_init(2, 16, 48_000, 50, 48_000, &mut ctx).unwrap();
+        let buffer = &mut ctx.ebuffer;
+        buffer.target_range = 1;
+        buffer.target_range_bottom = 0;
+        // 最粗の量子化でも非ゼロの係数が残り、予算を満たせない。
+        buffer.fdata_enc_buffer.lossy_fdata_buf[..4].fill(1 << 30);
+        for initial in [511, 512, 500, -1] {
+            for step in [0.0, -1.0, f32::MIN_POSITIVE, f32::INFINITY, f32::NAN] {
+                buffer.fdata_ch_buffer[0].offset_size = initial;
+                buffer.fdata_ch_buffer[0].offset_step = step;
+                let estimate = lhdc_enc_lossy_nbyte_estimation(buffer, 0);
+                assert!(estimate > buffer.target_range);
+                assert_eq!(buffer.fdata_ch_buffer[0].offset_size, 511);
+            }
+        }
+    }
 
     #[test]
     fn impossible_bit_budget_stops_at_four_coefficients() {

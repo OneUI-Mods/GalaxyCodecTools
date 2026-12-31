@@ -992,7 +992,7 @@ int halClientStartSessionHook(void *self) {
       sent.sessionType == 2 && sent.audioTag == 1 && sent.codecType == 5 && sent.specificTag == 2 &&
       retryLdacSession(self, transport, sent))
     rc = 0;
-  if (!rc && (sent.sessionType == 1 || sent.sessionType == 2 || !adaptive.hasLdacLayout())) {
+  if ((rc == 0 || rc == -16) && (sent.sessionType == 1 || sent.sessionType == 2 || !adaptive.hasLdacLayout())) {
     // 純正の開始処理中に切断された場合、その成功を次の接続に持ち越さない。
     std::lock_guard lock(a2dpHalMutex);
     if (enabled() && generation == a2dpHalGeneration) a2dpHalStarted = true;
@@ -1033,6 +1033,13 @@ void clearQtiModeLocked() {
   qtiModeLlEpoch = 0;
   qtiModeSinceMs = 0;
   ++qtiModeGen;
+}
+
+void resetAdaptiveQtiState() {
+  std::lock_guard lock(qtiMutex);
+  // 標準オフロードと共有する START / STOP の応答先と、保留中の停止先を維持する。
+  clearQtiModeLocked();
+  if (!qtiStartPending && !nativeStartPending && !qtiStopPending) qtiOwned = false;
 }
 
 uint64_t armQtiModeLocked(uint64_t epoch) {
@@ -1199,7 +1206,7 @@ void qtiStartResponseCb(VscComplete *p, size_t slot) {
   const auto llEpoch = qtiStartLlEpoch;
   const auto state = adaptiveDiagSnapshot();
   const auto tier = state.latencyTier(48000);
-  const bool ll = enabled() && !status && !stopping && llEpoch == state.llEpoch && !qtiModeLlEpoch &&
+  const bool ll = adaptiveEnabled() && !status && !stopping && llEpoch == state.llEpoch && !qtiModeLlEpoch &&
                   tier != AdaptiveLatencyTier::Hq;
   const auto modeGen = ll ? armQtiModeLocked(llEpoch) : 0;
   qtiStartPending = false;
@@ -1213,7 +1220,7 @@ void qtiStartResponseCb(VscComplete *p, size_t slot) {
   if (status) ++qtiStartFail;
   recordEvent("QTI_START_RSP", "st=%02x", unsigned(status));
   if (status && llEpoch) triggerAptxAdaptiveLlFallback("vsc_start", status, llEpoch);
-  if (!status && !stopping && enabled()) {
+  if (!status && !stopping && adaptiveEnabled()) {
     if (ll) sendQtiLatencyMode(tier == AdaptiveLatencyTier::Ull, modeGen);
     else sendQtiHqMode();
   }
@@ -2306,11 +2313,10 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureBlueto
 extern "C" JNIEXPORT void JNICALL
 Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxAdaptive(
     JNIEnv *, jclass, jboolean enable) {
-  unlockAptxAdaptive = enable;
+  const bool wasEnabled = unlockAptxAdaptive.exchange(enable);
   refreshAdaptiveQhs();
-  if (!enable) {
-    resetA2dpHalSession();
-    resetQtiVscState("adaptive_disabled");
+  if (wasEnabled && !enable) {
+    resetAdaptiveQtiState();
     resetAptxAdaptiveNegotiation("disabled");
   }
   if (enable && !adaptiveExamined) requestInstall();

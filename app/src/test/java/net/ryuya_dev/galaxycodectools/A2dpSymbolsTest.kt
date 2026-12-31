@@ -187,6 +187,26 @@ class A2dpSymbolsTest {
         var mOffloadMode = 1
     }
 
+    private class StateMachineWithA2dpService(val mA2dpService: Any?) {
+        var mCurCodecId = 0
+        var mOffloadMode = 1
+    }
+
+    @Test fun stateMachineUsesItsA2dpServiceBeforeTheFallbackForDualPlay() {
+        val settings = CodecSettings(offloadAac = true)
+        val dual = object { fun isDualPlayEnabled() = true }
+        val single = object { fun isDualPlayEnabled() = false }
+        val active = StateMachineWithA2dpService(dual)
+        active.correctCodecState(settings, 1, stateMachine = true, serviceFallback = single)
+        assertEquals(0, active.mCurCodecId)
+        val missing = StateMachineWithA2dpService(null)
+        missing.correctCodecState(settings, 1, stateMachine = true, serviceFallback = dual)
+        assertEquals(0, missing.mCurCodecId)
+        val inactive = StateMachineWithA2dpService(single)
+        inactive.correctCodecState(settings, 1, stateMachine = true, serviceFallback = dual)
+        assertEquals(CodecPolicy.CODEC_AAC, inactive.mCurCodecId)
+    }
+
     @Test fun preservesStockIdsForLc3DisabledExtensionsAndDualPlay() {
         val stock = CodecSettings(lhdcv5Supported = false, unlockAptxAdaptive = false,
             unlockAptxLl = false, unlockLhdcv5Beta = false)

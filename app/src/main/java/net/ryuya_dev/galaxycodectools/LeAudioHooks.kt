@@ -447,8 +447,13 @@ internal class LeAudioPreferenceState {
 
 internal fun suppressLeAudioGameDisable(
     gameMode: Boolean, manualGameMode: Boolean?, manualGroupId: Int?, selectedGroupId: Int?,
-): Boolean = gameMode || (manualGameMode == true &&
-    (manualGroupId == null || selectedGroupId == null || manualGroupId == selectedGroupId))
+    manualOutputFrameDuration: Int? = null,
+): Boolean {
+    if (manualGroupId != null && selectedGroupId != null && manualGroupId != selectedGroupId) return gameMode
+    if (manualGameMode == false ||
+        (manualOutputFrameDuration != null && manualOutputFrameDuration != LeAudioPolicy.FRAME_7500)) return false
+    return gameMode || manualGameMode == true
+}
 
 internal fun leAudioGameMethod(owner: Class<*>): Method? = try {
     owner.getDeclaredMethod("setInGame", java.lang.Boolean.TYPE)
@@ -876,6 +881,7 @@ internal class LeAudioHooks(
                     // 低遅延モードのままでは、手動指定した 10 ms が 7.5 ms に戻される。
                     if (spec.frameDuration != LeAudioPolicy.FRAME_7500 && (gameRequested || inGame == true)) {
                         setGame(instance, false)
+                        manualGameMode = false
                     }
                     val input = LeAudioPolicy.selectMatchingInput(group.selectableInputs, group.currentInput, spec)
                     accepted = setCodecPreference(instance, service, group.id, input, spec, current)
@@ -1253,6 +1259,21 @@ internal class LeAudioHooks(
         val outputConfig = configs.build(output)
         if (retired || settings !== current) return false
         return method.invoke(if (setter != null) service else instance, id, inputConfig, outputConfig) != false
+    }
+
+    internal fun interceptGameChange(instance: Any?, enable: Boolean, proceed: () -> Any?): Any? {
+        if (retired || ownGameCall.get() == true) return proceed()
+        val suppress = !enable && suppressLeAudioGameDisable(
+            settings.gameMode, manualGameMode, manualGroupId, selected?.id, manualOutput?.frameDuration)
+        val result = if (suppress) null else proceed()
+        if (instance != null) post("game") {
+            remember(instance)
+            // 外部からの解除を抑止した時点で、以後の解除はモジュールが引き受ける。
+            inGame = enable || suppress
+            gameRequested = suppress
+            if (needsGameSync(settings.gameMode)) reconcile(instance, request = false)
+        }
+        return result
     }
 
     private fun needsGameSync(enable: Boolean) =
@@ -1723,22 +1744,7 @@ internal class LeAudioHooks(
             hasSetInGame = method != null
             method?.apply { isAccessible = true }
         }) { chain ->
-            if (retired || ownGameCall.get() == true) return@hook chain.proceed()
-            val enable = chain.args[0] == true
-            val suppress = !enable && suppressLeAudioGameDisable(
-                settings.gameMode, manualGameMode, manualGroupId, selected?.id)
-            val result = if (suppress) null else chain.proceed()
-            chain.thisObject?.let { instance ->
-                post("game") {
-                    remember(instance)
-                    if (!suppress) {
-                        gameRequested = false
-                        inGame = enable
-                    }
-                    if (needsGameSync(settings.gameMode)) reconcile(instance, request = false)
-                }
-            }
-            result
+            interceptGameChange(chain.thisObject, chain.args[0] == true) { chain.proceed() }
         }
         if (serviceClass != null && gameHooked) {
             guarded("deopt.setInGame") {

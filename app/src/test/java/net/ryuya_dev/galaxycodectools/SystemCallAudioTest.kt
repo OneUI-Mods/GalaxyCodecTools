@@ -384,6 +384,41 @@ class SystemCallAudioTest {
         }
     }
 
+    @Test fun stockRouteWhileMasterIsOffClearsOnlyThatClientsRedirectBeforeScoStop() {
+        val broker = Broker()
+        broker.mDeviceInventory.device = Device(0x80, "a2dp", "headphones")
+        val routes = CallAudioRoutes(loader)
+        val redirect = routes.scoClientRouteRedirector()
+        val tracker = RedirectedScoTracker()
+        val stop = requireNotNull(routes.scoStopRequest(CommunicationDeviceInfo::class.java, tracker))
+        val token = Token()
+        val other = Token()
+        val sco = Attributes(7, "sco", "headset")
+        val request = CommunicationDeviceInfo(token, Attribution(), sco, false, -1, "stopBluetoothSco", true)
+        val enabled = SystemAudioSettings(masterEnabled = true, keepHighQualityInVoip = true)
+        val disabled = enabled.copy(masterEnabled = false)
+        var remembered: Broker? = null
+        fun route(settings: SystemAudioSettings, device: Attributes): Any? {
+            if (!settings.shouldIntercept(SCO_CLIENT_ID)) return null
+            val args = listOf(token, request.mAttributionSource, device)
+            return updateScoClientRoute(settings, tracker, args, { remembered = broker }) {
+                redirect(broker, true, request.mAttributionSource, device)
+            }
+        }
+        assertTrue(disabled.shouldIntercept(SCO_STOP_ID))
+        for (device in listOf(Attributes(2, "", ""), sco)) {
+            val target = requireNotNull(route(enabled, sco))
+            assertSame(target, tracker.target(token))
+            tracker.update(other, target)
+            remembered = null
+            assertNull(route(disabled, device))
+            assertSame(broker, remembered)
+            assertNull(tracker.target(token))
+            assertNull(stop(request))
+            assertSame(target, tracker.target(other))
+        }
+    }
+
     @Test fun legacyStopTracksTheLastRedirectUntilAnExplicitRouteOrRelease() {
         val broker = LegacyBroker()
         val routes = CallAudioRoutes(loaderFor(broker.javaClass))
