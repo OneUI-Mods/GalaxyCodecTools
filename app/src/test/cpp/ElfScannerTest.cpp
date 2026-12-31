@@ -650,7 +650,12 @@ void checkS26UltraPreferredMatch() {
   }
 }
 
-void checkInlineTree(bool split) {
+enum class InlinePath { Direct, Split, ClearSaved, Aligned };
+
+void checkInlineTree(InlinePath path, unsigned logOffset = 4) {
+  const bool split = path == InlinePath::Split;
+  const bool clearSaved = path == InlinePath::ClearSaved;
+  const bool aligned = path == InlinePath::Aligned;
   Fixture f;
   const auto alloc = f.next();
   f.emit(paciasp);
@@ -701,10 +706,22 @@ void checkInlineTree(bool split) {
   auto skip = f.next();
   f.emit(0x52806968);
   f.emit(0xd503201f);
+  const auto loop = f.next();
+  const auto loopAt = f.used;
+  if (clearSaved || aligned) {
+    f.emit(0x110006f7); // add w23, w23, #1
+    f.addressPair(alloc, 20);
+    f.emit(0x710022ff); // cmp w23, #8
+    f.emit(0); // ループの出口は後で設定する。
+  }
   f.reference("OPUS codec disabled, updated priority to {}");
+  const auto ref = f.next() - 4;
+  while (f.next() < ref + logOffset) f.emit(0xd503201f);
+  const auto logAt = f.used;
   f.emit(call(f.next(), alloc));
   f.emit(0xb9404fe0);
-  if (split) {
+  if (clearSaved) f.emit(0x2a1f03fa); // mov w26, wzr
+  if (split || clearSaved) {
     f.emit(0x14000002);
     f.emit(0x2a1703e0);
   }
@@ -714,15 +731,28 @@ void checkInlineTree(bool split) {
   f.emit(0x71000c1f);
   const auto hd = f.next();
   const auto hdAt = f.used;
-  f.emit(condition(hd, hd + 12, 1));
+  const auto callSite = hd + (aligned ? 16 : 12);
+  f.emit(condition(hd, callSite, 1));
   f.emit(0x52806888);
   f.emit(tail(f.next(), skip + 4));
+  if (aligned) f.emit(0xd503201f);
+  const auto argsAt = f.used;
   f.emit(0xb9404be1);
   f.emit(call(f.next(), create));
+  if (clearSaved || aligned) {
+    f.emit(0xb4000000 | ((((loop - f.next()) >> 2) & 0x7ffff) << 5)); // cbz x0, loop
+    f.emit(tail(f.next(), loop));
+    f.code[loopAt + 4] = condition(loop + 16, f.next(), 0);
+    f.emit(0xd65f03c0);
+  }
   auto t = f.scan();
+  if (logOffset > 0x60) {
+    assert(!t.inlineGates() && !t.create);
+    return;
+  }
   assert(!t.conflictMask && t.create == create && t.inlineGates() && !t.supported);
   assert(t.gateMask == 9 && !t.hasLhdcv5Gate && t.hasLc3Gate && t.hasAptxHdGate);
-  assert(t.inlineAptxHdPatch == hd && t.inlineAptxHdReplacement == tail(hd, hd + 12));
+  assert(t.inlineAptxHdPatch == hd && t.inlineAptxHdReplacement == tail(hd, callSite));
   assert(t.inlineLc3Patch == lc3 && t.inlineLc3Replacement == 0xd503201f);
   assert(t.sinkSbcIndex == 12 && t.sinkAacIndex == 13 && t.sinkOpusIndex == (split ? 15 : 14));
   assert(t.initSlot == 8 && t.aacSinkSize == 0x1b8 && t.aacSinkCtor == ctor && t.aacSinkAlloc == alloc);
@@ -733,6 +763,57 @@ void checkInlineTree(bool split) {
   }
   auto ad = resolveAptxAdaptive(f.image(), t);
   assert(ad.aptxHdCtor == ctor && ad.aptxCodecSize == 0x1b8 && !ad.complete());
+  const auto reject = [&](size_t at, uint32_t op) {
+    const auto saved = f.code[at];
+    f.code[at] = op;
+    const auto bad = f.scan();
+    assert(!bad.inlineGates() && !bad.create && !bad.gateMask && !bad.hasSourceLoopPatch());
+    f.code[at] = saved;
+  };
+  if (clearSaved) {
+    for (auto reg : {19u, 28u}) {
+      f.code[logAt + 2] = 0x2a1f03e0 | reg;
+      assert(f.scan().inlineGates());
+    }
+    f.code[logAt + 2] = 0x2a1f03fa;
+    for (auto op : {0x2a1f03f2u, 0x2a1f03fdu, 0x2a1803fau, 0xaa1f03fau, 0xd503201fu})
+      reject(logAt + 2, op);
+    reject(logAt + 3, 0x14000003);
+    reject(logAt + 4, 0x2a1703e1);
+  }
+  if (aligned) {
+    reject(logAt - 2, call(ref + logOffset - 8, alloc)); // 先にある BL を越えない。
+    reject(logAt - 1, paciasp);
+    reject(hdAt + 3, 0xd503203f); // NOP 以外のヒント命令
+    reject(hdAt, condition(hd, callSite - 4, 1)); // NOP への分岐
+    reject(argsAt, 0xd503201f);
+    reject(argsAt, 0xb9404be2);
+    reject(argsAt + 1, tail(callSite + 4, create));
+    reject(argsAt + 1, call(callSite + 4, alloc));
+  }
+  if (clearSaved || aligned) {
+    assert(t.hasSourceLoopPatch() && t.inlineSourceLoopPatch == loop + 12);
+    assert(t.inlineSourceLoopOriginal == 0x710022ff && t.inlineSourceLoopReplacement == 0x71002eff);
+    // MOV の直後や末尾の BL の手前で実行領域が終わる場合も、範囲外を読まない。
+    for (auto length = logAt + 4; length <= argsAt + 1; ++length) {
+      auto im = f.image();
+      im.executable[0].end = reinterpret_cast<Address>(f.code + length);
+      assert(!resolve(im).inlineGates());
+    }
+    // 補助ループだけが壊れた場合、コアの解決結果は維持する。
+    for (auto at : {loopAt, loopAt + 1, loopAt + 2, loopAt + 3, loopAt + 4, argsAt + 2, argsAt + 3}) {
+      f.code[at] ^= 1;
+      const auto bad = f.scan();
+      assert(bad.inlineGates() && bad.create == create && !bad.hasSourceLoopPatch());
+      f.code[at] ^= 1;
+    }
+    const auto end = f.used;
+    f.emit(0x11000673);
+    f.emit(0x7100267f);
+    f.emit(0x54ffffa1);
+    assert(!f.scan().hasSourceLoopPatch());
+    f.used = end;
+  }
   f.code[tree] ^= 32;
   assert(f.scan().conflictMask & CtorBit);
   f.code[tree] ^= 32;
@@ -806,6 +887,23 @@ void checkAidl16() {
     assert(scan() == start);
     --f.used;
   }
+  // 同じ入口を二引数の HAL 変換と一引数のオフロード判定の両方に使わない。
+  f.emit(0xb9402008);
+  f.reference("IsCodecOffloadingEnabled");
+  const auto merged = f.scan();
+  assert(!merged.hasSbcOffloadGate() && merged.offloadCheckInHalConfig);
+  assert(merged.isCodecOffloadingEnabled[0] == start && !merged.conflictMask);
+  const auto ad = resolveAptxAdaptive(f.image(), merged);
+  assert(ad.a2dpCodecToHalConfig == start && !ad.hasHalConfig());
+  assert(ad.aptxAdConflictMask == AptxAdaptiveTargets::halConfigBit);
+  Fixture separate;
+  separate.emit(paciasp);
+  separate.reference("IsCodecOffloadingEnabled");
+  separate.emit(paciasp);
+  separate.reference("Unknown AAC channel_mode={}");
+  assert(separate.scan().hasSbcOffloadGate());
+  separate.reference("IsCodecOffloadingEnabled");
+  assert(!separate.scan().hasSbcOffloadGate());
 }
 
 void checkPlaybackDiagnostics() {
@@ -1778,8 +1876,12 @@ int main() {
   checkLeAudioEncodingMetadata();
   checkLeAudioPreferredMatch();
   checkS26UltraPreferredMatch();
-  checkInlineTree(false);
-  checkInlineTree(true);
+  checkInlineTree(InlinePath::Direct);
+  checkInlineTree(InlinePath::Split);
+  checkInlineTree(InlinePath::ClearSaved, 0x1c);
+  checkInlineTree(InlinePath::Aligned, 0x44);
+  checkInlineTree(InlinePath::Aligned, 0x60);
+  checkInlineTree(InlinePath::Aligned, 0x64);
   checkInlineLegacy();
   checkAidl16();
   checkScheduledHal();

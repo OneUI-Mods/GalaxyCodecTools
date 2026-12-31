@@ -10,6 +10,7 @@ namespace codec {
 namespace {
 constexpr uint32_t paciasp = 0xd503233f;
 constexpr uint32_t saveShadowCallStack = 0xf800865e;
+constexpr std::string_view aacChannelError = "Unknown AAC channel_mode={}";
 // 最初の四つは診断用ゲートマスクのビット順と一致させる。
 enum TextIndex : size_t {
   AptxHd, Lhdcv5, Opus, Lc3, OpusPriority, HalDisabled, HalUpdate, SinkSupport, Decoder, TextCount,
@@ -241,10 +242,33 @@ uint32_t jump(Address from, Address to) {
 Address directTarget(Address pc);
 Range functionRange(const Image &image, Address start, size_t limit);
 
+// Android 16 ではカウンタの加算と比較の間に関数アドレスの再設定が入る。
+// 生成失敗時の CBZ とループ末尾の B が同じ加算に戻ることも確認する。
+Address inlineSourceLimit(const Image &image, Range fn, const Targets &out) {
+  if (!out.inlineGates() || !fn.contains(out.inlineAptxHdPatch, 4)) return 0;
+  const auto args = conditional(out.inlineAptxHdPatch, 1);
+  if (!fn.contains(args, 12) || branch(args + 4) != out.create) return 0;
+  const auto cbz = word(args + 8);
+  if ((cbz & 0xff00001f) != 0xb4000000) return 0;
+  const auto loop = args + 8 + signedValue((cbz >> 5) & 0x7ffff, 19) * 4;
+  if (!fn.contains(loop, 20) || loop + 20 > out.inlineLc3Patch) return 0;
+  const auto reg = word(loop) & 31, saved = word(loop + 4) & 31;
+  if (reg < 19 || reg > 28 || saved < 19 || saved > 28 || reg == saved ||
+      word(loop) != (0x11000400 | (reg << 5) | reg) ||
+      word(loop + 12) != (0x7100201f | (reg << 5))) return 0;
+  Address add{};
+  const auto target = dataAddress(fn, loop + 4, add, saved);
+  if (add != loop + 8 || !image.isCode(target) || !isPrologue(codeRange(image, target), target)) return 0;
+  const auto exit = conditional(loop + 16, 0);
+  if (!fn.contains(exit, 4) || exit <= args + 12 || word(exit - 4) != jump(exit - 4, loop)) return 0;
+  return loop + 12;
+}
+
 // Opus の優先度ログがある初期化関数だけを調べる。複数一致でも他の機能には影響させない。
 void findSourceLoopPatch(const Image &image, Address start, Targets &out) {
   const auto fn = functionRange(image, start, 0x600);
   Candidate candidate{};
+  if (const auto limit = inlineSourceLimit(image, fn, out)) candidate.record(limit);
   for (auto pc = fn.start; fn.contains(pc, 12); pc += 4) {
     const auto add = word(pc), reg = add & 31;
     if ((add & 0xfffffc00) != 0x11000400 || reg == 31 || ((add >> 5) & 31) != reg) continue;
@@ -262,9 +286,10 @@ void findSourceLoopPatch(const Image &image, Address start, Targets &out) {
 void findInline(const Image &image, Address start, Address ref, Targets &out) {
   const auto fn = functionRange(image, start, 0x800);
   if (!fn.contains(ref, 4)) return;
+  const auto logLimit = ref + 0x60;
   Address log = ref + 4;
-  while (fn.contains(log, 4) && log <= ref + 0x30 && !branch(log)) log += 4;
-  if (log > ref + 0x30 || !fn.contains(log, 16) || !image.isCode(branch(log))) return;
+  while (log <= logLimit && fn.contains(log, 4) && !branch(log)) log += 4;
+  if (log > logLimit || !fn.contains(log, 16) || !image.isCode(branch(log))) return;
   constexpr uint32_t nop = 0xd503201f;
   Address create{}, hd{}, lc3{};
   uint32_t replaceHd = nop;
@@ -299,19 +324,28 @@ void findInline(const Image &image, Address start, Address ref, Targets &out) {
   } else {
     if ((word(log + 4) & 0xffc0001f) != 0xb9400000) return;
     auto p = log + 8;
+    // 保存レジスタをゼロにする MOV だけを一命令許可する。
+    const auto op = word(p), reg = op & 31;
+    if ((op & 0xffffffe0) == 0x2a1f03e0 && reg >= 19 && reg <= 28) p += 4;
     // Android 15 は別のレジスタから w0 を設定する経路を飛び越える。
-    if (word(p) == 0x14000002 && (word(p + 4) & 0xffe0ffff) == 0x2a0003e0) p += 8;
-    if (!fn.contains(p, 32) || word(p) != 0x7100141f || word(p + 8) != 0x71000c1f ||
-        conditional(p + 12, 1) != p + 24 || (word(p + 16) & 0xffe0001f) != 0x52800008 ||
+    if (word(p) == 0x14000002) {
+      if (!fn.contains(p, 8) || (word(p + 4) & 0xffe0ffff) != 0x2a0003e0) return;
+      p += 8;
+    }
+    if (!fn.contains(p, 32)) return;
+    // アライメント用の NOP があっても、分岐先と置換先は必ず引数のロードに合わせる。
+    const auto callSite = word(p + 24) == nop ? p + 28 : p + 24;
+    if (!fn.contains(callSite, 8) || word(p) != 0x7100141f || word(p + 8) != 0x71000c1f ||
+        conditional(p + 12, 1) != callSite || (word(p + 16) & 0xffe0001f) != 0x52800008 ||
         (word(p + 20) & 0xfc000000) != 0x14000000 ||
-        (word(p + 24) & 0xffc0001f) != 0xb9400001) return;
+        (word(callSite) & 0xffc0001f) != 0xb9400001) return;
     const auto skip = conditional(p + 4, 0);
     if (!fn.contains(skip, 8) || skip >= ref || directTarget(p + 20) != skip + 4 ||
         (word(skip) & 0xffe0001f) != 0x52800008) return;
-    create = branch(p + 28);
+    create = branch(callSite + 4);
     hd = p + 12;
     lc3 = p + 4;
-    replaceHd = jump(hd, p + 24);
+    replaceHd = jump(hd, callSite);
   }
   if (!hd || !image.isCode(create) || fn.contains(create, 4) || create == branch(log) ||
       !isPrologue(codeRange(image, create), create)) return;
@@ -965,12 +999,14 @@ Targets resolve(const Image &image) {
     Address start = 0;
     bool hasMatchName = false, hasMatchLog = false;
     bool hasDisableName = false, hasDisableLog = false;
+    bool hasOffloadName = false, hasHalConversion = false;
     unsigned mask = 0;
     for (Address pc = segment.start; segment.contains(pc, 8); pc += 4) {
       if (isPrologue(segment, pc)) {
         start = pc;
         hasMatchName = hasMatchLog = false;
         hasDisableName = hasDisableLog = false;
+        hasOffloadName = hasHalConversion = false;
         mask = 0;
       }
       Address addPc{};
@@ -983,6 +1019,7 @@ Targets resolve(const Image &image) {
       // AIDL、SEH AIDL、HIDL のログが参照する関数名を完全一致で照合する。
       // 同じ入口での複数参照は一つとし、所属が不明な参照があれば部分的に採用しない。
       if (label == "IsCodecOffloadingEnabled") {
+        hasOffloadName = true;
         auto &entries = result.isCodecOffloadingEnabled;
         auto &count = result.isCodecOffloadingEnabledCount;
         if (!start || pc - start >= 0x4000) {
@@ -992,6 +1029,9 @@ Targets resolve(const Image &image) {
           else entries[count++] = start;
         }
       }
+      // 変換処理に判定がインライン化された版では、第 2 引数が HAL の出力先になる。
+      if (label == aacChannelError) hasHalConversion = true;
+      if (start && hasOffloadName && hasHalConversion) result.offloadCheckInHalConfig = true;
       if (label == aptxVoiceKey) voice.observe(image, segment, direct ? pc : addPc);
       if (label == leCodecExtKey) extension.observe(image, segment, direct ? pc : addPc);
       if (start) {
@@ -1199,7 +1239,7 @@ constexpr std::array<std::pair<std::string_view, AdaptiveBit>, 30> markers{{
     {"A2DP_BuildCodecHeader", BuildHeader},
     {"A2DP_GetEncoderInterface", Encoder}, {"A2DP_AdjustCodec", Adjust},
     {"A2DP_GetCodecBitForBigdata", BigData}, {"aptX-HD", Name},
-    {"Unknown AAC channel_mode={}", HalConfig}, {"bluetooth-a2dp-aidl", AidlTag}, {"BTAudioCodecStatusAIDL", AidlTag},
+    {aacChannelError, HalConfig}, {"bluetooth-a2dp-aidl", AidlTag}, {"BTAudioCodecStatusAIDL", AidlTag},
     {"bta_av_offload_codec_builder", Offload}, {"A2DP_GetPacketTimestamp", PacketTimestamp}}};
 
 Address directTarget(Address pc) {

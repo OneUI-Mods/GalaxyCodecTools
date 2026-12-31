@@ -47,8 +47,10 @@ struct Targets {
   std::array<Address, 3> isCodecOffloadingEnabled{};
   size_t isCodecOffloadingEnabledCount{};
   bool isCodecOffloadingEnabledConflict{};
+  // HAL 変換と一体化した入口は重複検出用に残し、単独の判定関数としては使わない。
+  bool offloadCheckInHalConfig{};
   bool hasSbcOffloadGate() const {
-    return !isCodecOffloadingEnabledConflict && isCodecOffloadingEnabledCount > 0;
+    return !isCodecOffloadingEnabledConflict && !offloadCheckInHalConfig && isCodecOffloadingEnabledCount > 0;
   }
   bool hasSbcSetCodecConfig() const {
     return sbcSetCodecConfig && sbcOtaCodecConfigOff >= 0x100 && sbcOtaCodecConfigOff <= 0x400 &&
