@@ -164,3 +164,9 @@
 - [OneUI Mods](https://github.com/OneUI-Mods)
 - [OneUI Mods Manager](https://github.com/OneUI-Mods/OneUIModsManager)
 - [Issues](https://github.com/OneUI-Mods/GalaxyCodecTools/issues)
+
+## 支持开发
+
+如果这个项目对你有帮助，欢迎通过 [GitHub Sponsors](https://github.com/sponsors/ryuya0124) 支持我的开发工作。
+
+[![支持开发](https://img.shields.io/badge/Sponsor-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/ryuya0124)

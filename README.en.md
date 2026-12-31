@@ -164,3 +164,9 @@ Native C++ unit tests (`AptxAdaptiveCodecTest`, `AptxLlCodecTest`, `SbcXqCodecTe
 - [OneUI Mods](https://github.com/OneUI-Mods)
 - [OneUI Mods Manager](https://github.com/OneUI-Mods/OneUIModsManager)
 - [Issues](https://github.com/OneUI-Mods/GalaxyCodecTools/issues)
+
+## Support development
+
+If this project helps you, consider supporting my work on [GitHub Sponsors](https://github.com/sponsors/ryuya0124).
+
+[![Support development](https://img.shields.io/badge/Sponsor-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/ryuya0124)
