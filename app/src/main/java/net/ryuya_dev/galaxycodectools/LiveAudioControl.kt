@@ -21,7 +21,11 @@ internal data class A2dpCodecEntry(
     val codecSpecific3: Long = 0L,
     val codecSpecific4: Long = 0L,
     val priority: Int = 0,
-)
+) {
+    // 番号 5 を共有する純正の LC3 は制限しない。
+    fun selectableOn(qualcommBluetooth: Boolean) =
+        qualcommBluetooth || SettingsCodecListPolicy.codecIndex(extendedId, name) != 5
+}
 
 // 純正の候補順と拡張型を保ち、同じ番号に分かれて届く能力だけをまとめる。
 internal fun mergeSelectableCapabilities(entries: List<A2dpCodecEntry>): List<A2dpCodecEntry> =

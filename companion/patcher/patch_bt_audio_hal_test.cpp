@@ -221,6 +221,120 @@ bool accepts(Bytes data, bool verify = true, bool sbc = false) {
   return true;
 }
 
+void testScheduledTag() {
+  auto stock = fixture(Layout::WithSsc, false);
+  // SM-S942N の ldr w8 / mov x19, x0 / cmp w8, #3 / b.ne。
+  put(stock, 0x1504, std::array<uint32_t, 4>{0xb9404808, 0xaa0003f3, 0x71000d1f, 0x54000541});
+  auto patched = stock;
+  Elf(patched).process(false);
+  assert(accepts(patched));
+  // 分岐、呼び出し、復帰、同じレジスタへの書き込み、未知の命令は越えない。
+  for (auto op : {0x14000001u, 0x94000001u, 0x54000021u, 0x34000029u, 0xb5000029u,
+                  0x36000029u, 0x37000029u, 0xd61f0120u, 0xd63f0120u, 0xd65f03c0u,
+                  0xd65f0bffu, 0x2a0003e8u, 0xaa0003e8u, 0x91000508u, 0xb9400008u,
+                  0xf9400008u, 0xa9402009u, 0xf8408509u, 0x52800068u, 0xffffffffu}) {
+    auto bad = stock;
+    put(bad, 0x1508, op);
+    assert(!accepts(bad, false));
+    bad = patched;
+    put(bad, 0x1508, op);
+    assert(!accepts(bad));
+  }
+  auto bad = stock;
+  put(bad, 0x1500, 0x54000021u);
+  assert(!accepts(bad, false));
+  // レジスタ番号を変えても 4 命令目までは許可し、5 命令目と別レジスタの比較は拒否する。
+  put(stock, 0x1504, std::array<uint32_t, 6>{
+      0xb9404809, 0xaa0003f3, 0xd503201f, 0x910003fd, 0x71000d3f, 0x71000d3f});
+  assert(accepts(stock, false));
+  put(stock, 0x1514, 0xd503201fu);
+  assert(!accepts(stock, false));
+  put(stock, 0x1514, 0x71000d1fu);
+  assert(!accepts(stock, false));
+}
+
+void testExynos(bool seh) {
+  auto stock = sbcFixture(true, false, 19);
+  if (seh) {
+    // SM-A556B はシンボルが本体を指し、最初の ret は先頭から 0x2a0 バイト先。
+    put(stock, 0x360, Symbol{256, 0x12, 0, 1, 0x4a00, 0x340});
+    put(stock, 0x1a00, 0xd101c3ffu);
+    put(stock, 0x1c50, 0xd503201fu);
+    put(stock, 0x1ca0, 0xd65f03c0u);
+    // 破棄処理の前に x26 に保存し、合流後に x0 へ移す。
+    put(stock, 0x225c, std::array<uint32_t, 9>{
+        0xb9415a68, 0x9103027a, 0x3100051f, 0x540000a0, 0xf8687aa8,
+        0x910003e0, 0xaa1a03e1, 0xd63f0100, 0xaa1a03e0});
+  } else {
+    // SM-S942N はセッション種別の条件付き比較と、カナリアを使わない認証付き復帰を組み合わせる。
+    put(stock, 0x1704, Elf::branch(0x4704, 0x40e8));
+    put(stock, 0x10e8, std::array<uint32_t, 10>{
+        0xd503233f, 0xd10143ff, 0xa9027bfd, 0xa90357f6, 0xa9044ff4,
+        0x910083fd, 0x39400008, 0x7100091f, 0x7a4b1904, 0x540002a1});
+    put(stock, 0x1180, std::array<uint32_t, 6>{
+        0x52800020, 0xa9444ff4, 0xa94357f6, 0xa9427bfd, 0x910143ff, 0xd65f0bff});
+    put(stock, 0x1508, std::array<uint32_t, 3>{0xaa0003f3, 0x71000d1f, 0x54000541});
+    put(stock, 0x1c50, 0xd65f0bffu);
+    put(stock, 0x2510, 0xd65f0bffu);
+    put(stock, 0x227c, 0x91030280u);
+    for (auto at : {0x10e8, 0x10ec, 0x10f0, 0x1104, 0x1108, 0x110c, 0x1184, 0x118c, 0x1190, 0x1194}) {
+      auto bad = stock;
+      bad[at] ^= 1;
+      assert(!accepts(bad, false));
+    }
+  }
+  putAddress(stock, 0x5280, 1, 0x1a00, false);
+  put(stock, 0x2288, seh ? 0xb9015a76u : 0xb9015a95u);
+  put(stock, 0x2290, seh ? 0xb9015a7fu : 0xb9015a9fu);
+  put(stock, 0x2294, 0xd503201fu);
+  // LDAC の整列用 nop と空ベクタ判定の飛び先を一緒に変更する。
+  std::memmove(stock.data() + 0x1320, stock.data() + 0x131c, 13 * 4);
+  put(stock, 0x1314, 0x54000140u);
+  put(stock, 0x131c, 0xd503201fu);
+  auto patched = stock;
+  assert(Elf(patched).process(false) == 0x5600);
+  assert(Elf(patched).process(true, false, true) == 0x5600);
+  assert(Elf(patched).code(0x4110) == 0x140005bc);
+  assert(Elf(patched).code(0x4aac) == 0xb9400a68);
+  assert(Elf(patched).code(0x528c) == 0x94000165);
+  const Elf::LdacWords expected{0xd368be8a, 0x71000d5f, 0x54000208, 0x1400000d};
+  assert(Elf(patched).read<Elf::LdacWords>(0x1304) == expected);
+  const auto once = patched;
+  Elf(patched).process(false);
+  assert(patched == once);
+
+  // 能力の参照元・引数・タグ・関数境界のどれかが違えば SBC の両側を残す。
+  auto skipSbc = [&](Bytes data) {
+    const auto before = data;
+    assert(Elf(data).process(false) == 0 && accepts(data) && !accepts(data, true, true));
+    assert(std::equal(data.begin() + 0x1a00, data.begin() + 0x2514, before.begin() + 0x1a00));
+  };
+  auto wrongOffset = stock;
+  put(wrongOffset, 0x227c, seh ? 0x91004260u : 0x91004280u);
+  skipSbc(wrongOffset);
+  for (auto at : {0x227c, 0x2280, 0x2284, 0x2288, 0x2290}) {
+    auto bad = stock;
+    bad[at + 1] ^= 4;
+    skipSbc(bad);
+    bad = patched;
+    put(bad, at, 0u);
+    assert(!accepts(bad));
+  }
+  if (seh) {
+    auto shortSymbol = stock;
+    put(shortSymbol, 0x360 + offsetof(Symbol, size), Address{0x2a0});
+    skipSbc(shortSymbol);
+    for (auto at : {0x225c, 0x2260, 0x2264, 0x2268, 0x226c, 0x2270, 0x2274, 0x2278}) {
+      auto bad = stock;
+      put(bad, at, 0u);
+      skipSbc(bad);
+    }
+  }
+  auto wrongBranch = stock;
+  put(wrongBranch, 0x1314, 0x54000120u);
+  assert(Elf(wrongBranch).process(false) == 0x5600 && Elf(wrongBranch).code(0x4304) == 0xd0000269);
+}
+
 int verifyCli(std::string option, std::string path) {
   char command[] = "audio-hal";
   char *args[] = {command, option.data(), path.data()};
@@ -410,6 +524,9 @@ void testWriteAll() {
 
 int main() {
   testWriteAll();
+  testScheduledTag();
+  testExynos(false);
+  testExynos(true);
   char temp[] = "/tmp/hal-test.XXXXXX";
   assert(mkdtemp(temp));
   std::string source = std::string(temp) + "/stock", result = std::string(temp) + "/patched";

@@ -1,5 +1,18 @@
 #!/system/bin/sh
 # 起動時とライブ適用時で、マウントとプロセスの照合手順を共有する。
+select_audio_hal() {
+    hal_dir=${GALAXY_CODEC_HAL_DIR:-/vendor/lib64}
+    library=libbluetooth_audio_session_aidl.so
+    # 標準版が存在する場合は、パッチに失敗しても別のライブラリには切り替えない。
+    if [ ! -f "$hal_dir/$library" ] && [ -f "$hal_dir/libsehbluetooth_audio_session_aidl.so" ]; then
+        library=libsehbluetooth_audio_session_aidl.so
+    fi
+    stock="$hal_dir/$library"
+    target="$1/system/vendor/lib64/$library"
+    patch_command=audio-hal
+    process_name=audiohalservice.qti
+}
+
 run_in_init_ns() {
     if [ "$use_ns" = 1 ]; then
         nsenter -t 1 -m -- "$@"
@@ -17,8 +30,14 @@ verify_mount() {
 check_mapping() {
     mapping=unreadable
     # 大きなプロセスでは無関係な全マッピングに対する readlink の起動を避ける。
-    ranges=$(awk -v lib="$library" 'index($0, lib) && $1 ~ /^[0-9a-f]+-[0-9a-f]+$/ {printf "%s ", $1}' \
-        "$PROC_ROOT/$1/maps" 2>/dev/null)
+    if ranges=$(awk -v lib="$library" 'index($0, lib) && $1 ~ /^[0-9a-f]+-[0-9a-f]+$/ {printf "%s ", $1}' \
+        "$PROC_ROOT/$1/maps" 2>/dev/null); then
+        # 別の音声サービスが対象を使っていない場合は除外する。maps 自体が読めなければリンクを調べる。
+        if [ "$patch_command" = audio-hal ] && [ -z "$ranges" ]; then
+            mapping=unmapped
+            return
+        fi
+    fi
     for entry in "$PROC_ROOT/$1/map_files/"*; do
         if [ -n "$ranges" ]; then
             case " $ranges" in
@@ -47,13 +66,25 @@ check_mapping() {
     done
 }
 
-# 別名の実装は実行ファイルの場所も確認し、同じライブラリを使うアプリを除外する。
-live_audio_target() {
-    case " $(pidof "$process_name" 2>/dev/null) " in *" $1 "*) return 0 ;; esac
+audio_pids() {
+    pidof "$process_name" 2>/dev/null
+    if [ "$patch_command" = audio-hal ]; then
+        pidof secaudiohalaidl 2>/dev/null
+        pidof android.hardware.audio.service 2>/dev/null
+    fi
+}
+
+# 起動時も pidof の結果だけでは信用せず、実行ファイルとプロセス名を再確認する。
+audio_target() {
+    name=$(cat "$PROC_ROOT/$1/comm" 2>/dev/null) || return 1
     exe=$(readlink "$PROC_ROOT/$1/exe" 2>/dev/null) || return 1
-    case "${exe##*/}" in zygote*|system_server|app_process*) return 1 ;; esac
+    for identity in "$name" "${exe##*/}"; do
+        case "$identity" in ''|zygote*|system_server*|app_process*) return 1 ;; esac
+    done
     case "$patch_command:$exe" in
-        audio-hal:/vendor/bin/*|audio-hal:/odm/bin/*|audio-policy:/system/bin/audioserver) return 0 ;;
+        audio-hal:/vendor/bin/*|audio-hal:/odm/bin/*) return 0 ;;
+        audio-hal:/system/bin/hw/android.hardware.audio.service|audio-hal:/system/bin/hw/secaudiohalaidl) return 0 ;;
+        audio-policy:/system/bin/audioserver) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -64,13 +95,14 @@ scan_processes() {
     unreadable=
     replacement=
     mapped=$(grep -lF "$library" "$PROC_ROOT"/[0-9]*/maps 2>/dev/null | sed 's|/maps$||; s|.*/||')
-    for pid in $(pidof "$process_name" 2>/dev/null) $mapped; do
+    for pid in $(audio_pids) $mapped; do
         case "$pid" in ''|*[!0-9]*|0*|1) continue ;; esac
         case " $pids " in *" $pid "*) continue ;; esac
         [ -d "$PROC_ROOT/$pid" ] || continue
-        if [ "${live_audio:-0}" = 1 ]; then live_audio_target "$pid" || continue; fi
-        pids="$pids $pid"
+        audio_target "$pid" || continue
         check_mapping "$pid"
+        [ "$mapping" != unmapped ] || continue
+        pids="$pids $pid"
         case "$mapping" in
             unpatched) unpatched="$unpatched $pid" ;;
             unreadable) unreadable=1 ;;
@@ -90,8 +122,7 @@ verify_processes() {
             # 列挙中に終了・再起動したプロセスへ誤ってシグナルを送らない。
             check_mapping "$pid"
             [ "$mapping" = unpatched ] || continue
-            name=$(cat "$PROC_ROOT/$pid/comm" 2>/dev/null)
-            if [ "${live_audio:-0}" = 1 ]; then live_audio_target "$pid" || continue; fi
+            audio_target "$pid" || continue
             echo "$library のマッピングが一致しません（pid=$pid comm=$name）"
             kill "$pid" || true
         done

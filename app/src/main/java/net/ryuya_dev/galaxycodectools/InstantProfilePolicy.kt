@@ -5,13 +5,11 @@ internal enum class SinkAction { NONE, ENABLE, DISABLE, RESTART, WAIT, RETRY }
 internal sealed interface SettingsRead {
     data class Available(val settings: CodecSettings) : SettingsRead
     data object Unavailable : SettingsRead
-    data object Unsupported : SettingsRead
 }
 
 internal data class SinkSession(val requested: SinkCodecs? = null, val restartAt: Long = 0L) {
     fun decide(read: SettingsRead, on: Boolean, running: Boolean, now: Long): SinkAction = when (read) {
         SettingsRead.Unavailable -> SinkAction.RETRY
-        SettingsRead.Unsupported -> if (on && requested != null) SinkAction.DISABLE else SinkAction.NONE
         is SettingsRead.Available -> InstantProfilePolicy.decide(read.settings, on, requested, running, restartAt > now)
     }
 

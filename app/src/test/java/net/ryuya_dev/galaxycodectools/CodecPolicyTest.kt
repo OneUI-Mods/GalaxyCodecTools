@@ -7,25 +7,28 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CodecPolicyTest {
+    private val adaptiveHal = mapOf(SnapdragonGuard.COMPANION to "1", SnapdragonGuard.QCOM_BT_SOC to "wcn")
+
     @Test fun sbcXqCompanionCannotEnableHardwareOffloadOrReconfigureTheEncoder() {
         val requested = CodecSettings(sbcXqMode = SbcXqMode.AUTO, unlockAptxAdaptive = true,
             sbcXqOffloadSupported = true)
         val native = NativeConfiguration()
         val calls = mutableListOf<CodecSettings>()
         for (offload in listOf(false, false, true, true, false)) {
-            val snapshot = BluetoothConfiguration(requested, companion = true, sbcXqOffloadCompanion = offload)
+            val snapshot = BluetoothConfiguration(requested, adaptiveHal +
+                (SnapdragonGuard.SBC_XQ_HAL to if (offload) "1" else "0"))
             assertTrue(snapshot.native.sbcXqSoftwareOnly)
             assertFalse(snapshot.native.sbcXqHardwareOffload)
             assertEquals(-1, CodecPolicy.offloadPriority(snapshot.native, 0, 1001))
             native.apply(snapshot.native) { calls.add(it) }
         }
         assertEquals(listOf(requested.copy(sbcXqOffloadSupported = false)), calls)
-        assertFalse(BluetoothConfiguration(requested, false, false).native.unlockAptxAdaptive)
+        assertFalse(BluetoothConfiguration(requested, emptyMap()).native.unlockAptxAdaptive)
     }
 
     @Test fun sbcXqWaitsForNativeSbcOffloadToBeRemoved() {
         val requested = CodecSettings(sbcXqMode = SbcXqMode.MAX_3M, unlockAptxAdaptive = true)
-        val config = BluetoothConfiguration(requested, companion = true, sbcXqOffloadCompanion = true)
+        val config = BluetoothConfiguration(requested, adaptiveHal + (SnapdragonGuard.SBC_XQ_HAL to "1"))
         assertEquals(requested, config.nativeForOffloading(""))
         assertEquals(requested.copy(sbcXqMode = SbcXqMode.OFF), config.nativeForOffloading("2=3001,0=1001"))
         assertEquals(-1, CodecPolicy.offloadPriority(config.native, 0, 1001))
@@ -35,7 +38,7 @@ class CodecPolicyTest {
     @Test fun dynamicGateKeepsSbcInStartupCapabilitiesWhileBlockingLiveOffload() {
         for (mode in SbcXqMode.entries) {
             val requested = CodecSettings(sbcXqMode = mode)
-            val configuration = BluetoothConfiguration(requested, false, false)
+            val configuration = BluetoothConfiguration(requested, emptyMap())
             val gated = requested.copy(sbcXqDynamicOffloadGate = true)
             for (summary in listOf("", "0=0", "1=2001,0=8501", "0=-1")) {
                 assertEquals(requested, configuration.nativeForOffloading(summary, dynamicOffloadGate = true))

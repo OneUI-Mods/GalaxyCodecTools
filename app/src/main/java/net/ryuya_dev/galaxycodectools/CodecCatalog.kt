@@ -70,6 +70,7 @@ internal fun sinkOpusHits(status: String) = sinkHits(status, "sink_opus_hits")
 internal fun sinkAacHits(status: String) = sinkHits(status, "sink_aac_hits")
 
 internal object CodecCatalog {
+    private const val APTX_LOSSLESS = "aptX Lossless"
     private const val LE_LC3 = "LC3 (LE Audio)"
     private const val LE_OPUS = "Opus / Opus Hi-Res (LE Audio)"
     private const val AURACAST = "Auracast (Broadcast)"
@@ -116,7 +117,7 @@ internal object CodecCatalog {
             R.string.stock_ssc, R.string.change_ssc),
         CodecEntry("aptX Adaptive", 5, Category.UNLOCKABLE, "276–420", "44.1 / 48 / 96", "24", "ADSP (Companion) · HQ / LL (48 kHz)",
             R.string.stock_adaptive, R.string.change_adaptive),
-        CodecEntry("aptX Lossless", null, Category.UNLOCKABLE, "up to 1200", "44.1", "24", "ADSP + QHS (opt-in)",
+        CodecEntry(APTX_LOSSLESS, null, Category.UNLOCKABLE, "up to 1200", "44.1", "24", "ADSP + QHS (opt-in)",
             R.string.stock_lossless, R.string.change_lossless),
         CodecEntry(LE_LC3, null, Category.STOCK_ENHANCEABLE, "64–124 / ch", "16 / 24 / 32 / 48", "16 / 24",
             "ADSP · LE Audio", R.string.stock_le_lc3, R.string.change_le_lc3, CodecDomain.LE_AUDIO),
@@ -137,12 +138,11 @@ internal object CodecCatalog {
 
     fun sourceCodecs(
         report: Snapshot,
-        qhsActive: Boolean = SnapdragonGuard.qhsNvmActive(SnapdragonGuard.reportProperties(report.properties)),
+        props: Map<String, String> = report.reportedProperties,
     ): List<String> {
-        val evidence = report.a2dpEvidence
         return entries.mapNotNull { entry ->
             if (entry.domain != CodecDomain.A2DP) return@mapNotNull null
-            when (state(entry, evidence, qhsActive)) {
+            when (state(entry, report, props)) {
                 CodecState.DISABLED, CodecState.UNSUPPORTED -> null
                 else -> entry.name
             }
@@ -157,10 +157,15 @@ internal object CodecCatalog {
 
     fun state(
         entry: CodecEntry, report: Snapshot,
-        qhsActive: Boolean = SnapdragonGuard.qhsNvmActive(SnapdragonGuard.reportProperties(report.properties)),
+        props: Map<String, String> = report.reportedProperties,
     ): CodecState {
         val fields = when (entry.domain) {
-            CodecDomain.A2DP -> return state(entry, report.a2dpEvidence, qhsActive)
+            CodecDomain.A2DP -> {
+                // 古い報告に残った優先度とオフロード実績だけで解放済みと表示しない。
+                if ((entry.index == 5 || entry.name == APTX_LOSSLESS) &&
+                    !SnapdragonGuard.hasQualcommBluetooth(props)) return CodecState.UNSUPPORTED
+                return state(entry, report.a2dpEvidence, SnapdragonGuard.qhsNvmActive(props))
+            }
             CodecDomain.LE_AUDIO -> report.leAudioState.split(';')
             CodecDomain.HFP -> report.hfpState.split(';')
         }
@@ -188,7 +193,7 @@ internal object CodecCatalog {
         if (entry.category == Category.UNSUPPORTED) return CodecState.UNSUPPORTED
         // Lossless は独立した優先度を持たず、Adaptive の送信・ADSP 実績を共有する。
         val index = entry.index ?: when {
-            entry.name != "aptX Lossless" -> return CodecState.UNSUPPORTED
+            entry.name != APTX_LOSSLESS -> return CodecState.UNSUPPORTED
             !qhsActive -> return CodecState.DISABLED
             else -> 5
         }

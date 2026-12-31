@@ -7,7 +7,8 @@ import org.junit.Test
 
 class CompanionInstallStateTest {
     private val bundled = BuildConfig.COMPANION_VERSION_CODE
-    private val active = mapOf(SnapdragonGuard.COMPANION to "1")
+    private val radio = mapOf(SnapdragonGuard.QCOM_BT_SOC to "wcn")
+    private val active = radio + (SnapdragonGuard.COMPANION to "1")
     private val older = active + (SnapdragonGuard.COMPANION_VERSION to (bundled - 1).toString())
 
     @Test fun qhsNeedsLiveOrStagedCompanionWithNvmSupport() {
@@ -17,7 +18,9 @@ class CompanionInstallStateTest {
         assertFalse(canStageQhs(old, null))
         assertFalse(canStageQhs(emptyMap(), CompanionStage(29, 10)))
         assertTrue(canStageQhs(old, CompanionStage(30, 10)))
-        assertTrue(canStageQhs(mapOf(SnapdragonGuard.COMPANION_VERSION to "30"), null))
+        assertTrue(canStageQhs(radio + (SnapdragonGuard.COMPANION_VERSION to "30"), null))
+        assertFalse(canStageQhs(mapOf(SnapdragonGuard.COMPANION_VERSION to "30"), null))
+        assertFalse(canStageQhs(mapOf(SnapdragonGuard.COMPANION to "1"), CompanionStage(bundled, 10)))
     }
 
     @Test fun liveInstallKeepsMetamoduleWarningInSnackbarWithoutStagingAReboot() {

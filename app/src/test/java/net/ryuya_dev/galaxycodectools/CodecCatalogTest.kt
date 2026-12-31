@@ -219,18 +219,30 @@ class CodecCatalogTest {
     }
 
     @Test fun adaptiveRequiresAdspEvidenceAndDistinctName() {
-        val report = Snapshot(pid = 42, supportedCodecTypes = "5=AptX-Adaptive",
+        val report = Snapshot(pid = 42, properties = "${SnapdragonGuard.QCOM_BT_SOC}=wcn", supportedCodecTypes = "5=AptX-Adaptive",
             prioritiesSummary = "5=4201", offloadingSummary = "5=4201")
         assertEquals(listOf("aptX Adaptive"), CodecCatalog.sourceCodecs(report))
         assertEquals(emptyList<String>(), CodecCatalog.sourceCodecs(report.copy(supportedCodecTypes = "5=LC3")))
         assertEquals(emptyList<String>(), CodecCatalog.sourceCodecs(report.copy(offloadingSummary = "")))
     }
 
+    @Test fun staleAdaptiveEvidenceDoesNotHideCommonCodecsOrOverrideRadioDetection() {
+        val report = Snapshot(pid = 1, snapdragonSupported = true, supportedCodecTypes = "0=SBC,4=LDAC,5=AptX-Adaptive",
+            prioritiesSummary = "0=1001,4=5001,5=6001", offloadingSummary = "4=5001,5=6001",
+            properties = "${SnapdragonGuard.QHS_NVM}=1")
+        val current = mapOf(SnapdragonGuard.COMPANION to "1", SnapdragonGuard.APTX_R22 to "true")
+        assertEquals(listOf("SBC", "LDAC"), CodecCatalog.sourceCodecs(report, current))
+        for (name in listOf("aptX Adaptive", "aptX Lossless")) {
+            assertEquals(CodecState.UNSUPPORTED, CodecCatalog.state(entries.single { it.name == name }, report, current))
+        }
+    }
+
     @Test fun losslessRequiresQhsAndAdaptiveOffload() {
         val entry = entries.single { it.name == "aptX Lossless" }
-        val adaptive = Snapshot(pid = 1, supportedCodecTypes = "5=AptX-Adaptive",
+        val radio = mapOf(SnapdragonGuard.QCOM_BT_SOC to "wcn")
+        val adaptive = Snapshot(pid = 1, properties = radio.summary(), supportedCodecTypes = "5=AptX-Adaptive",
             prioritiesSummary = "5=4201", offloadingSummary = "5=4201")
-        val enabled = adaptive.copy(properties = "${SnapdragonGuard.APTX_R22}=true")
+        val enabled = adaptive.copy(properties = "${adaptive.properties}\n${SnapdragonGuard.APTX_R22}=true")
         for (report in listOf(
             adaptive, enabled,
             adaptive.copy(nativeStatus = "aptx_ad_rate=44100"),
@@ -242,10 +254,10 @@ class CodecCatalogTest {
         }
         val verified = adaptive.copy(properties = "${SnapdragonGuard.QHS_NVM}=1")
         assertEquals(CodecState.UNLOCKED_ADSP, CodecCatalog.state(entry, verified))
-        assertEquals(CodecState.DISABLED, CodecCatalog.state(entry, verified, qhsActive = false))
+        assertEquals(CodecState.DISABLED, CodecCatalog.state(entry, verified, radio))
         assertEquals(CodecState.UNLOCKED_ADSP, CodecCatalog.state(entry, CodecEvidence.from(verified), true))
         assertEquals(listOf("aptX Adaptive", "aptX Lossless"), CodecCatalog.sourceCodecs(verified))
-        assertEquals(listOf("aptX Adaptive"), CodecCatalog.sourceCodecs(verified, qhsActive = false))
+        assertEquals(listOf("aptX Adaptive"), CodecCatalog.sourceCodecs(verified, radio))
         for (report in listOf(verified.copy(prioritiesSummary = "5=0"), verified.copy(offloadingSummary = ""),
             verified.copy(supportedCodecTypes = "5=LC3"))) {
             assertEquals(CodecState.DISABLED, CodecCatalog.state(entry, CodecEvidence.from(report), true))

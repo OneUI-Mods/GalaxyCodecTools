@@ -6,6 +6,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SnapdragonGuardTest {
+    private val radio = mapOf(SnapdragonGuard.QCOM_BT_SOC to "wcn")
+    private val exynos = mapOf("ro.soc.manufacturer" to "Samsung", "ro.soc.model" to "Exynos 2600",
+        "ro.board.platform" to "s5e", "ro.hardware" to "exynos", "ro.product.model" to "SM-S942N")
+    private val hal = mapOf(
+        SnapdragonGuard.COMPANION to "1", SnapdragonGuard.COMPANION_STATE to "active",
+        SnapdragonGuard.COMPANION_VERSION to "40", SnapdragonGuard.SBC_XQ_HAL to "1",
+        SnapdragonGuard.APM_FAST_SWITCH to "1", SnapdragonGuard.APTX_R22 to "true",
+        "persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support" to "true",
+        SnapdragonGuard.QHS_NVM to "0", SnapdragonGuard.QHS_NVM_STATE to "disabled",
+        SnapdragonGuard.QHS_NVM_FILE to "none",
+    )
+    private val requested = CodecSettings(
+        unlockAptxAdaptive = true, lowLatencyMode = true, ultraLowLatencyMode = true,
+        sbcXqMode = SbcXqMode.AUTO, offloadLdac = true, offloadAac = true, unlockAptxLl = true,
+        disableBluetoothMic = true, keepHighQualityInVoip = true, leAudioEnabled = true, a2dpSinkMode = true,
+    )
+
     @Test fun sbcOffloadRequiresBothLiveHalFlags() {
         val key = SnapdragonGuard.SBC_XQ_HAL
         val active = mapOf(SnapdragonGuard.COMPANION to "1", key to "1")
@@ -110,7 +127,7 @@ class SnapdragonGuardTest {
         val verified = active + (SnapdragonGuard.COMPANION_STATE to "active")
         assertEquals(CompanionState.ACTIVE, SnapdragonGuard.companionState(verified))
         assertEquals(CompanionState.ACTIVE_R22,
-            SnapdragonGuard.companionState(verified + (SnapdragonGuard.APTX_R22 to "true")))
+            SnapdragonGuard.companionState(verified + radio + (SnapdragonGuard.APTX_R22 to "true")))
         assertEquals(CompanionState.INACTIVE, SnapdragonGuard.companionState(emptyMap()))
     }
 
@@ -145,7 +162,9 @@ class SnapdragonGuardTest {
     }
 
     @Test fun enablingAdaptiveRequiresCompanionButNotR22() {
-        assertTrue(SnapdragonGuard.canSetAptxAdaptive(true, mapOf(SnapdragonGuard.COMPANION to "1")))
+        assertTrue(SnapdragonGuard.canSetAptxAdaptive(true, radio + (SnapdragonGuard.COMPANION to "1")))
+        assertFalse(SnapdragonGuard.canSetAptxAdaptive(true, radio))
+        assertFalse(SnapdragonGuard.canSetAptxAdaptive(true, mapOf(SnapdragonGuard.COMPANION to "1")))
         assertFalse(SnapdragonGuard.canSetAptxAdaptive(true, emptyMap()))
         assertFalse(SnapdragonGuard.canSetAptxAdaptive(true, mapOf(SnapdragonGuard.APTX_R22 to "true")))
     }
@@ -158,7 +177,7 @@ class SnapdragonGuardTest {
     @Test fun staleReportCannotReactivateRemovedCompanion() {
         val key = SnapdragonGuard.COMPANION
         for (current in listOf(emptyMap(), mapOf(key to ""), mapOf(key to "0"))) {
-            val props = SnapdragonGuard.deviceProperties(current, "$key=1")
+            val props = SnapdragonGuard.deviceProperties(current + radio, "$key=1")
             assertFalse(SnapdragonGuard.aptxAdaptiveCompanionActive(props))
             assertFalse(SnapdragonGuard.canSetAptxAdaptive(true, props))
             assertTrue(SnapdragonGuard.canSetAptxAdaptive(false, props))
@@ -167,7 +186,7 @@ class SnapdragonGuardTest {
 
     @Test fun newlyActiveCompanionTakesPrecedenceOverOldReport() {
         val key = SnapdragonGuard.COMPANION
-        val props = SnapdragonGuard.deviceProperties(mapOf(key to "1"), "$key=0")
+        val props = SnapdragonGuard.deviceProperties(radio + (key to "1"), "$key=0")
         assertTrue(SnapdragonGuard.aptxAdaptiveCompanionActive(props))
         assertTrue(SnapdragonGuard.canSetAptxAdaptive(true, props))
     }
@@ -182,7 +201,7 @@ class SnapdragonGuardTest {
     }
 
     @Test fun losslessNeedsActiveCompanionAndR22Property() {
-        val companion = mapOf(SnapdragonGuard.COMPANION to "1")
+        val companion = radio + (SnapdragonGuard.COMPANION to "1")
         val r22 = "persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support"
         assertFalse(SnapdragonGuard.aptxLosslessR22Active(mapOf(r22 to "true")))
         assertFalse(SnapdragonGuard.aptxLosslessR22Active(companion))
@@ -190,40 +209,96 @@ class SnapdragonGuardTest {
         assertTrue(SnapdragonGuard.aptxLosslessR22Active(companion + (r22 to "true")))
     }
 
-    @Test fun samsungSnapdragonGenerations() {
-        for (board in listOf("kalama", "pineapple", "sun", "canoe")) {
-            val props = mapOf("ro.soc.manufacturer" to "Qualcomm", "ro.board.platform" to board,
-                "ro.hardware" to "qcom", "persist.vendor.qcom.bluetooth.soc" to "wcn")
-            assertTrue(board, isSamsungSnapdragon("Samsung", props))
-            assertFalse(board, isSamsungSnapdragon("Google", props))
-            for (model in listOf("Exynos 2400", "MT6989", "Tensor G3")) {
-                assertFalse(model, isSamsungSnapdragon("samsung", props + ("ro.soc.model" to model)))
+    @Test fun sharedHalDoesNotEnableAdaptiveOnDevicesWithoutQualcommBluetooth() {
+        val devices = listOf(
+            exynos,
+            exynos + ("ro.soc.model" to "Exynos 1480"),
+            mapOf("ro.soc.manufacturer" to "MediaTek", "ro.board.platform" to "mt6991"),
+            mapOf("ro.soc.manufacturer" to "Google", "ro.soc.model" to "Tensor"),
+            mapOf("ro.soc.manufacturer" to "Qualcomm", "ro.hardware" to "qcom"),
+            emptyMap(),
+        )
+        for (device in devices) {
+            val props = device + hal
+            assertFalse(SnapdragonGuard.hasQualcommBluetooth(props))
+            assertFalse(SnapdragonGuard.canSetAptxAdaptive(true, props))
+            assertTrue(SnapdragonGuard.canSetAptxAdaptive(false, props))
+            assertFalse(SnapdragonGuard.aptxLosslessR22Active(props))
+            assertFalse(canStageQhs(props, CompanionStage(40, 1)))
+            assertTrue(SnapdragonGuard.sbcXqOffloadCompanionActive(props))
+            assertTrue(SnapdragonGuard.apmFastSwitchActive(props))
+            assertTrue(SnapdragonGuard.companionActive(props))
+            assertEquals(CompanionState.ACTIVE, SnapdragonGuard.companionState(props))
+            val bundled = props + (SnapdragonGuard.COMPANION_VERSION to BuildConfig.COMPANION_VERSION_CODE.toString())
+            assertEquals(CompanionInstallState.CURRENT, companionInstallState(bundled, false))
+            for (current in listOf(device, props)) {
+                val config = BluetoothConfiguration(requested, current)
+                assertEquals(requested, config.requested)
+                assertEquals(requested.copy(unlockAptxAdaptive = false, ultraLowLatencyMode = false), config.native)
+                assertTrue(config.native.sbcXqActive && config.native.lowLatencyEnabled)
+                assertTrue(config.native.disableBluetoothMicActive && config.native.fastSampleRateSwitch)
+                assertTrue(CodecPolicy.unlock(config.native, 3) && CodecPolicy.unlock(config.native, 7))
+                assertFalse(CodecPolicy.unlock(config.native, 5))
             }
-            assertTrue(board, isSnapdragonEnvironment("Qualcomm", "", board))
-            assertTrue(board, isSnapdragonEnvironment("QTI", "wcn", board))
-        }
-        for (board in listOf("exynos2400", "mt6989", "tensor", "gs201", "s5e9945")) {
-            assertFalse(board, isSnapdragonEnvironment("QTI", "wcn", board))
         }
     }
 
-    @Test fun qualcommOrRadio() {
-        assertTrue(isSnapdragonEnvironment("QTI", "", "ganges"))
-        assertTrue(isSnapdragonEnvironment(" Qualcomm Technologies, Inc. ", "", ""))
-        assertTrue(isSnapdragonEnvironment("", "wcn", "ganges"))
-        assertTrue(isSnapdragonEnvironment("qti", "", ""))
-    }
-
-    @Test fun otherChipsOverrideRadioHint() {
-        for ((vendor, board) in listOf("Samsung" to "exynos", "MediaTek" to "mt6991",
-            "Google" to "Tensor", "" to "s5e9945", "" to "gs201", "" to "zuma",
-            "Exynos" to "", "" to "mt6983", "" to "tensor")) {
-            assertFalse(isSnapdragonEnvironment(vendor, "qcom", board))
+    @Test fun radioWorksIndependentlyOfSocAndDeviceBrand() {
+        for (device in listOf(exynos, mapOf("ro.soc.manufacturer" to "MediaTek"), emptyMap())) {
+            val props = device + radio
+            assertFalse(SnapdragonGuard.isSnapdragonSoc(props))
+            assertTrue(SnapdragonGuard.hasQualcommBluetooth(props))
+            assertFalse(SnapdragonGuard.canSetAptxAdaptive(true, props))
+            assertFalse(canStageQhs(props, null))
+            val active = props + hal
+            assertTrue(SnapdragonGuard.canSetAptxAdaptive(true, active))
+            assertTrue(canStageQhs(active, null))
+            assertEquals(CompanionState.ACTIVE_R22, SnapdragonGuard.companionState(active))
+            assertFalse(SnapdragonGuard.qhsNvmActive(active))
+            assertEquals(requested, BluetoothConfiguration(requested, active).native)
         }
     }
 
-    @Test fun missingProperties() {
-        assertFalse(isSnapdragonEnvironment("", "", ""))
-        assertFalse(isSnapdragonEnvironment("unknown", " ", "ganges"))
+    @Test fun snapdragonWithQualcommRadioKeepsCompanionAndOptInBehavior() {
+        for (vendor in listOf("Qualcomm", " Qualcomm Technologies, Inc. ", "QTI")) {
+            val props = hal + mapOf("ro.soc.manufacturer" to vendor, "ro.hardware" to "qcom",
+                SnapdragonGuard.QCOM_BT_SOC to "ganges", SnapdragonGuard.BT_NV_VER to "WCN7881 | 20 | gngbtnv20.b3f")
+            assertTrue(SnapdragonGuard.isSnapdragonSoc(props))
+            assertEquals(requested, BluetoothConfiguration(requested, props).native)
+            assertTrue(SnapdragonGuard.aptxLosslessR22Active(props))
+            assertTrue(canStageQhs(props, null))
+            assertEquals(QhsNvmState.DISABLED, SnapdragonGuard.qhsNvmState(props))
+            assertEquals(QhsNvmState.ACTIVE, SnapdragonGuard.qhsNvmState(props + (SnapdragonGuard.QHS_NVM to "1")))
+            assertFalse(SnapdragonGuard.isCompanionOutdated(props, 40, false))
+        }
+    }
+
+    @Test fun nvmEvidenceWorksWhenRadioPropertyIsHidden() {
+        for (evidence in listOf(
+            SnapdragonGuard.QHS_NVM to "1",
+            SnapdragonGuard.QHS_NVM_FILE to "gngbtnv20.b3f",
+            SnapdragonGuard.BT_NV_VER to "WCN7881 | 20 | gngbtnv20.b3f",
+            SnapdragonGuard.BT_NV_VER to "hmtnv20.bin",
+        )) {
+            val props = exynos + hal + evidence
+            assertTrue(SnapdragonGuard.hasQualcommBluetooth(props))
+            assertTrue(canStageQhs(props, null))
+            assertTrue(SnapdragonGuard.aptxAdaptiveCompanionActive(props))
+        }
+    }
+
+    @Test fun invalidAndStaleNvmValuesDoNotIdentifyTheRadio() {
+        for (value in listOf("", " ", "0", "unknown", "NONE", "false", "disabled")) {
+            val props = hal + mapOf(SnapdragonGuard.QCOM_BT_SOC to value, SnapdragonGuard.QHS_NVM_FILE to value)
+            assertFalse(SnapdragonGuard.hasQualcommBluetooth(props))
+        }
+        for (value in listOf("1.2.3", "firmware.bin", "x|../hmtnv20.bin", "gngbtfw20.mbn", "lib.so")) {
+            assertFalse(SnapdragonGuard.hasQualcommBluetooth(hal + (SnapdragonGuard.BT_NV_VER to value)))
+        }
+        val report = "${SnapdragonGuard.QHS_NVM}=1\n${SnapdragonGuard.QHS_NVM_FILE}=gngbtnv20.b3f"
+        assertFalse(SnapdragonGuard.hasQualcommBluetooth(SnapdragonGuard.deviceProperties(hal, report)))
+        val current = hal + (SnapdragonGuard.QCOM_BT_SOC to "")
+        val reported = SnapdragonGuard.deviceProperties(current, "${SnapdragonGuard.QCOM_BT_SOC}=wcn")
+        assertTrue(SnapdragonGuard.aptxAdaptiveCompanionActive(reported))
     }
 }

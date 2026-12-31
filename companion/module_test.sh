@@ -10,8 +10,10 @@ shell=$1
 cd "$(dirname "$0")"
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
-export root GALAXY_CODEC_PROC="$root/proc" GALAXY_CODEC_SLEEP=0
-mkdir -p "$GALAXY_CODEC_PROC"
+export root GALAXY_CODEC_PROC="$root/proc" GALAXY_CODEC_SLEEP=0 GALAXY_CODEC_HAL_DIR="$root/hal"
+mkdir -p "$GALAXY_CODEC_PROC" "$GALAXY_CODEC_HAL_DIR"
+export standard="$GALAXY_CODEC_HAL_DIR/libbluetooth_audio_session_aidl.so"
+export seh="$GALAXY_CODEC_HAL_DIR/libsehbluetooth_audio_session_aidl.so"
 export MODPATH="$root/module" ARCH=arm64 PATH="$root/bin:$PATH"
 export GALAXY_CODEC_APM_STOCK="$root/apm_stock"
 export props="$root/props" vendor_fp_mock=vendor1 system_fp_mock=system1
@@ -21,9 +23,7 @@ for script in customize post-fs-data service apm qhs audio live_apply uninstall;
     sed -e "s|/data/adb|$root/adb|g" \
         -e "s|/data/local/tmp|$root/local/tmp|g" \
         -e "s| /system/vendor ]| $root/system/vendor ]|g" \
-        -e "s| /vendor ]| $root/vendor ]|g" \
-        -e "s|stock=/vendor/lib64/.*|stock=$root/stock|" \
-        -e 's|system\$stock|system/target|' "module/$script.sh" > "$MODPATH/$script.sh"
+        -e "s| /vendor ]| $root/vendor ]|g" "module/$script.sh" > "$MODPATH/$script.sh"
 done
 cat > "$MODPATH/bin/codec_patcher" <<'PATCH'
 #!/bin/sh
@@ -118,9 +118,9 @@ if [ "$1" = com.android.bluetooth ]; then
 fi
 if [ "${audio_alias:-}" = 1 ]; then exit 1; fi
 if [ "$1" = audioserver ] && [ -d "$GALAXY_CODEC_PROC/422" ]; then echo 422; exit; fi
-if [ "$1" = audiohalservice.qti ] && [ -d "$GALAXY_CODEC_PROC/202" ]; then echo 202; exit; fi
+if [ "$1" = "${audio_service:-audiohalservice.qti}" ] && [ -d "$GALAXY_CODEC_PROC/202" ]; then echo 202; exit; fi
 if [ "$1" = audioserver ] && [ -d "$GALAXY_CODEC_PROC/411" ]; then echo 411; exit; fi
-[ "$1" = audiohalservice.qti ] && [ -d "$GALAXY_CODEC_PROC/101" ] && echo 101
+[ "$1" = "${audio_service:-audiohalservice.qti}" ] && [ -d "$GALAXY_CODEC_PROC/101" ] && echo 101
 PID
 cat > "$root/bin/kill" <<'KILL'
 #!/bin/sh
@@ -195,7 +195,7 @@ case "$1" in
             cp "$4" "$root/init_nvm"
             exit
         fi
-        [ "$2 $3" = "-o bind" ] && [ "$5" = "$root/stock" ] || exit 1
+        [ "$2 $3" = "-o bind" ] && [ "$5" = "${expected_hal:-$standard}" ] || exit 1
         echo bind >> "$root/binds"
         [ ! -f "$root/bind_failed" ] || exit 1
         cp "$4" "$root/init_stock" ;;
@@ -236,8 +236,12 @@ check_state() {
 
 hash="$MODPATH/stock.sha256"
 build="$MODPATH/stock.build"
-echo stock:1 > "$root/stock"
+echo stock:1 > "$standard"
+echo stock:1480 > "$seh"
 . "$MODPATH/customize.sh"
+[ "$stock" = "$standard" ]
+[ "$target" = "$MODPATH/system/vendor/lib64/${standard##*/}" ]
+[ ! -e "$MODPATH/system/vendor/lib64/${seh##*/}" ]
 [ "$(cat "$build")" = vendor1 ]
 [ "$(cat "$hash")" = "$(sha256sum "$stock")" ]
 original=$(cat "$hash")
@@ -321,7 +325,13 @@ cp "$stock" "$original"
 mock_process() {
     mkdir -p "$1/map_files"
     echo "1000-2000 r--p 00000000 00:00 1 $2" > "$1/maps"
-    echo audiohalservice.qti > "$1/comm"
+    case "$2" in
+        */libaudiopolicymanagerdefault.so*) mock_exe=/system/bin/audioserver ;;
+        *) mock_exe=/vendor/bin/hw/audiohalservice.qti ;;
+    esac
+    mock_exe=${3:-$mock_exe}
+    echo "${mock_exe##*/}" > "$1/comm"
+    ln -s "$mock_exe" "$1/exe"
     ln -s "$2" "$1/map_files/1000-2000"
 }
 check_process() {
@@ -345,6 +355,11 @@ rm "$GALAXY_CODEC_PROC/101/maps"
 ln -s "$patched" "$GALAXY_CODEC_PROC/101/map_files/2000-3000"
 check_process 1 active verified
 [ "$(cat "$root/verified_maps")" = "$GALAXY_CODEC_PROC/101/map_files/1000-2000" ]
+
+# 両方のサービスが動いていても、選択しなかった SEH だけを使うプロセスは対象にしない。
+mock_process "$GALAXY_CODEC_PROC/101" "$seh" /vendor/bin/hw/secaudiohalaidl
+mock_process "$GALAXY_CODEC_PROC/303" "$patched" /vendor/bin/hw/android.hardware.audio.service
+(export audio_service=secaudiohalaidl; check_process 1 active verified)
 
 # 同じ PID を二重に終了せず、再起動後は maps だけから別名の実装を検出する。
 mock_process "$GALAXY_CODEC_PROC/101" "$original"
@@ -381,6 +396,42 @@ mkdir "$root/adb/metamodule"
 cp "$original" "$stock"
 mock_process "$GALAXY_CODEC_PROC/101" "$patched"
 check_process 1 active bind_verified "" bind
+
+# 標準版がない端末では導入、起動時の再生成、マウント、再起動後の照合をすべて SEH で行う。
+mv "$standard" "$standard.saved"
+(
+    export expected_hal="$seh" audio_service=secaudiohalaidl
+    MODPATH="$root/seh_module"
+    mkdir "$MODPATH"
+    cp -R "$root/module/bin" "$root/module/"*.sh "$root/module/module.prop" "$MODPATH/"
+    . "$MODPATH/customize.sh"
+    [ "$stock" = "$seh" ] && [ "$library" = "${seh##*/}" ] || exit 1
+    [ "$target" = "$MODPATH/system/vendor/lib64/$library" ]
+    [ "$(cat "$target")" = patched:1480 ]
+    echo stock:1481 > "$seh"
+    run_module post-fs-data
+    check_state 1 pending_mount
+    [ "$(cat "$target")" = patched:1481 ]
+    [ "$(cat "$MODPATH/stock.sha256")" = "$(sha256sum "$seh")" ]
+    cp "$seh" "$root/init_stock"
+    mock_process "$GALAXY_CODEC_PROC/101" "$seh" /vendor/bin/hw/secaudiohalaidl
+    mock_process "$root/restarted" "$target" /vendor/bin/hw/secaudiohalaidl
+    rm "$GALAXY_CODEC_PROC/101/maps" "$root/restarted/maps"
+    check_process 1 active bind_restarted_verified 101 bind
+    cmp "$root/init_stock" "$target"
+
+    # pidof が返しても、保護対象の名前または実行ファイルならシグナルを送らない。
+    mock_process "$GALAXY_CODEC_PROC/101" "$seh" /vendor/bin/hw/secaudiohalaidl
+    echo system_server > "$GALAXY_CODEC_PROC/101/comm"
+    mock_process "$GALAXY_CODEC_PROC/302" "$seh" /vendor/bin/zygote64
+    mock_process "$GALAXY_CODEC_PROC/303" "$seh" /system/bin/app_process64
+    mock_process "$GALAXY_CODEC_PROC/304" "$seh" /vendor/bin/hw/secaudiohalaidl
+    rm "$GALAXY_CODEC_PROC/304/exe"
+    check_process 1 active not_running
+)
+mv "$standard.saved" "$standard"
+cp "$patched" "$root/init_stock"
+rm "$seh"
 
 # 以下は音声 HAL と別に、無線の NVM と init の名前空間を再現する。
 export GALAXY_CODEC_QHS_FW_DIR="$root/firmware" GALAXY_CODEC_BOOT_WAIT=0
@@ -976,8 +1027,8 @@ run_module uninstall
     MODPATH="$root/apm_only"
     mkdir -p "$MODPATH/system/vendor/lib64"
     cp -R "$root/module/bin" "$MODPATH/"
-    cp "$root/module/customize.sh" "$root/module/apm.sh" "$root/module/qhs.sh" "$MODPATH/"
-    echo unsupported > "$root/stock"
+    cp "$root/module/customize.sh" "$root/module/audio.sh" "$root/module/apm.sh" "$root/module/qhs.sh" "$MODPATH/"
+    echo unsupported > "$standard"
     . "$MODPATH/customize.sh"
     [ -f "$MODPATH/system/lib64/$apm_lib" ]
     [ ! -e "$MODPATH/system/vendor" ]
@@ -995,7 +1046,7 @@ cat > "$root/bin/mount" <<'MOUNT'
 #!/bin/sh
 set -eu
 [ "$1 $2" = "-o bind" ] && [ -f "$3" ] || exit 1
-case "$4" in "$root/stock"|"$GALAXY_CODEC_APM_STOCK"|"$nvm") ;; *) exit 1 ;; esac
+case "$4" in "$standard"|"$seh"|"$GALAXY_CODEC_APM_STOCK"|"$nvm") ;; *) exit 1 ;; esac
 [ ! -e "$4.original" ] && [ ! -e "$root/bind_failed" ] || exit 1
 cp "$4" "$4.original"
 cp "$3" "$4"
@@ -1048,12 +1099,40 @@ live_failure "" qhs-on "$name"
 [ ! -e "$live_dir/.prepared" ]
 rm "$root/bin/stat"
 
+# ライブ適用でも SEH の名前で bind し、実際に古いライブラリを使うサービスだけを再起動する。
+mv "$standard" "$standard.saved"
+(
+    export audio_service=android.hardware.audio.service GALAXY_CODEC_LIVE_DIR="$root/live_seh"
+    echo unsupported > "$apm_input"
+    echo stock:1480 > "$seh"
+    cp "$seh" "$root/original/${seh##*/}"
+    echo patched:1480 > "$root/patched/${seh##*/}"
+    mock_process "$GALAXY_CODEC_PROC/101" "$root/original/${seh##*/}" /vendor/bin/hw/android.hardware.audio.service
+    mock_process "$root/restarted" "$root/patched/${seh##*/}" /vendor/bin/hw/android.hardware.audio.service
+    mock_process "$GALAXY_CODEC_PROC/301" "$root/original/${seh##*/}" /system/bin/app_process64
+    mock_process "$GALAXY_CODEC_PROC/302" "$root/original/${seh##*/}" /vendor/bin/hw/zygote
+    mock_process "$GALAXY_CODEC_PROC/303" "$root/original/${seh##*/}" /vendor/bin/hw/android.hardware.audio.service
+    echo system_server > "$GALAXY_CODEC_PROC/303/comm"
+    rm "$GALAXY_CODEC_PROC/101/maps"
+    live_ok apply
+    check_state 1 active
+    [ "$(cat "$props.debug.galaxycodectools.aptx_ad_hal_proc")" = live_restarted_verified ]
+    [ "$(cat "$root/kills")" = 101 ]
+    cmp "$seh" "$GALAXY_CODEC_LIVE_DIR/${seh##*/}"
+    [ ! -e "$GALAXY_CODEC_LIVE_DIR/${standard##*/}" ]
+    umount "$seh"
+    cmp "$mountinfo" "$root/shared"
+    rm -rf "$GALAXY_CODEC_PROC/202" "$GALAXY_CODEC_PROC/30"[123]
+    rm "$root/kills" "$root/events"
+)
+mv "$standard.saved" "$standard"
+
 # 無関係な同名ライブラリの利用者はそのままに、未パッチの対象だけを再起動する。
 echo stock:3 > "$stock"
 echo apm:4 > "$apm_input"
 echo nvm:3 > "$nvm"
 mock_process "$GALAXY_CODEC_PROC/101" "$original"
-mock_process "$GALAXY_CODEC_PROC/303" "$original"
+mock_process "$GALAXY_CODEC_PROC/303" "$original" /system/bin/app_process64
 mock_process "$root/restarted" "$patched"
 mock_process "$GALAXY_CODEC_PROC/411" "$apm_old"
 mock_process "$root/apm_restarted" "$apm_fast"
@@ -1065,7 +1144,7 @@ live_ok apply
 check_state 1 active
 check_apm 1 active live_restarted_verified
 [ "$(cat "$props.debug.galaxycodectools.aptx_ad_hal_proc")" = live_restarted_verified ]
-[ "$(cat "$props.debug.galaxycodectools.aptx_ad_hal_ver")" = 39 ]
+[ "$(cat "$props.debug.galaxycodectools.aptx_ad_hal_ver")" = "$(sed -n 's/^versionCode=//p' "$MODPATH/module.prop")" ]
 [ "$(cat "$props.persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support")" = true ]
 [ "$(cat "$props.persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support")" = true ]
 [ "$(cat "$root/kills")" = "$(printf '101\n411\n500')" ]
@@ -1149,21 +1228,12 @@ mv "$root/hidden" "$GALAXY_CODEC_PROC/202/map_files"
 
 # pidof で見つからない HAL と audioserver も、実行ファイルと読み込み先を再確認する。
 rm -rf "$GALAXY_CODEC_PROC/202" "$GALAXY_CODEC_PROC/422"
-mock_process "$GALAXY_CODEC_PROC/101" "$original"
-mock_process "$root/restarted" "$patched"
-for dir in "$GALAXY_CODEC_PROC/101" "$root/restarted"; do
-    echo android.hardware.audio.service-aidl > "$dir/comm"
-    ln -s /vendor/bin/hw/android.hardware.audio.service-aidl "$dir/exe"
-done
-ln -s /system/bin/app_process64 "$GALAXY_CODEC_PROC/303/exe"
-mock_process "$GALAXY_CODEC_PROC/304" "$original"
-ln -s /data/app/example/bin/audio "$GALAXY_CODEC_PROC/304/exe"
+mock_process "$GALAXY_CODEC_PROC/101" "$original" /vendor/bin/hw/android.hardware.audio.service-aidl
+mock_process "$root/restarted" "$patched" /vendor/bin/hw/android.hardware.audio.service-aidl
+mock_process "$GALAXY_CODEC_PROC/304" "$original" /data/app/example/bin/audio
 mock_process "$GALAXY_CODEC_PROC/411" "$apm_old"
 mock_process "$root/apm_restarted" "$apm_fast"
-ln -s /system/bin/audioserver "$GALAXY_CODEC_PROC/411/exe"
-ln -s /system/bin/audioserver "$root/apm_restarted/exe"
-mock_process "$GALAXY_CODEC_PROC/412" "$apm_old"
-ln -s /vendor/bin/hw/android.hardware.audio.service-aidl "$GALAXY_CODEC_PROC/412/exe"
+mock_process "$GALAXY_CODEC_PROC/412" "$apm_old" /vendor/bin/hw/android.hardware.audio.service-aidl
 echo apm:4 > "$apm_input"
 (export audio_alias=1; live_ok apply)
 check_state 1 active

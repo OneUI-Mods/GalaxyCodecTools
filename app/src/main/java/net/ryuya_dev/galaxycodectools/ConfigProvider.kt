@@ -124,7 +124,7 @@ class ConfigProvider : ContentProvider() {
                         status["state"] in setOf("installed", "partial"))
                     putBoolean("adaptiveReady", status["aptx_ad_ready"] == "1" &&
                         status["state"] in setOf("installed", "partial") &&
-                        SnapdragonGuard.aptxAdaptiveCompanionActive())
+                        SnapdragonGuard.aptxAdaptiveCompanionActive(report.deviceProperties()))
                 }
             }
             "report" -> {

@@ -37,7 +37,10 @@ internal object DiagnosticReportBuilder {
 
     fun diagnosisHints(settings: CodecSettings, snapshot: Snapshot): List<String> = buildList {
         val status = snapshot.status
-        val enabled = settings.masterEnabled && settings.unlockAptxAdaptive
+        val properties = snapshot.reportedProperties
+        val requested = settings.masterEnabled && settings.unlockAptxAdaptive
+        val enabled = requested && SnapdragonGuard.hasQualcommBluetooth(properties)
+        if (requested && !enabled) add("qualcomm_bluetooth_unconfirmed")
         fun hits(key: String) = status[key]?.toLongOrNull() ?: 0L
         if (enabled && status["state"] in setOf("installed", "partial") && status["aptx_ad_ready"] != "1")
             add("native_adaptive_not_ready(fail=${status["ad_fail_step"] ?: "none"})")
@@ -49,7 +52,6 @@ internal object DiagnosticReportBuilder {
             else if (10 !in CodecEvidence.from(snapshot).supported)
                 add("aptx_ll_bt_toggle_required")
         }
-        val properties = SnapdragonGuard.reportProperties(snapshot.properties)
         if (properties[SnapdragonGuard.BT_SNOOP_LOG_MODE] == "full") add("bt_snoop_log_full")
         val process = properties[SnapdragonGuard.COMPANION_PROC]?.trim()?.ifBlank { null }
             ?: status["aptx_ad_hal_proc"]?.trim()
@@ -158,6 +160,7 @@ internal object DiagnosticReportBuilder {
             appendLine("updatedAt=$updatedAt")
             appendLine("pid=$pid")
             appendLine("snapdragonSupported=$snapdragonSupported")
+            appendLine("qualcommBluetooth=${SnapdragonGuard.hasQualcommBluetooth(reportedProperties)}")
             appendLine("hookReady=$hookReady")
             appendLine("moduleVersionCode=$moduleVersionCode")
             appendLine("settingsState=$settingsState")

@@ -225,8 +225,17 @@ class DiagnosticReportBuilderTest {
         assertEquals("galaxy-codec-tools-diag-20260102-030405.txt", DiagnosticReportBuilder.fileName(time))
     }
 
+    @Test fun savedAdaptiveWithoutRadioDoesNotRecommendRestartingBluetooth() {
+        val settings = CodecSettings(unlockAptxAdaptive = true)
+        val report = Snapshot(pid = 1, snapdragonSupported = true, nativeStatus = "state=installed;aptx_ad_ready=1",
+            properties = "${SnapdragonGuard.COMPANION}=1\n${SnapdragonGuard.APTX_R22}=true")
+        assertEquals(listOf("qualcomm_bluetooth_unconfirmed"), DiagnosticReportBuilder.diagnosisHints(settings, report))
+        val radio = report.copy(snapdragonSupported = false, properties = "${report.properties}\n${SnapdragonGuard.QCOM_BT_SOC}=wcn")
+        assertEquals(listOf("bt_toggle_required"), DiagnosticReportBuilder.diagnosisHints(settings, radio))
+    }
+
     @Test fun adaptiveDiagnosticsIncludeCompanionAndNativeCounters() {
-        val props = mapOf("debug.galaxycodectools.aptx_ad_hal" to "1")
+        val props = mapOf("debug.galaxycodectools.aptx_ad_hal" to "1", SnapdragonGuard.QCOM_BT_SOC to "wcn")
         assertTrue(SnapdragonGuard.aptxAdaptiveCompanionActive(props))
         assertFalse(SnapdragonGuard.aptxAdaptiveCompanionActive(emptyMap()))
         val status = "aptx_ad_ready=1;aptx_ad_mask=0xfffff;aptx_ad_conflicts=0;aptx_ad_hits=3;" +

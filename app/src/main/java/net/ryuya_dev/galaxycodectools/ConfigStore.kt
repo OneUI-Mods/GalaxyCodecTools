@@ -38,6 +38,9 @@ internal fun String.persistentEvents() = lineSequence().filterNot {
     it.substringAfter("ms ", "").substringBefore(' ') in playbackEvents
 }.joinToString("\n")
 
+// アプリから読めない無線情報は Bluetooth 側の報告で補い、適用状態は現在値を優先する。
+internal fun Snapshot.deviceProperties() = SnapdragonGuard.deviceProperties(SnapdragonGuard.properties(), properties)
+
 internal data class Snapshot(
     val nativeStatus: String = "",
     val supportedCodecTypes: String = "",
@@ -101,6 +104,7 @@ internal data class Snapshot(
 
     // 対応一覧の各カードで同じ報告を繰り返し解析しない。
     val status by lazy { nativeStatus.split(';').associate { it.substringBefore('=') to it.substringAfter('=', "") } }
+    val reportedProperties by lazy { SnapdragonGuard.reportProperties(properties) }
     val a2dpEvidence by lazy { CodecEvidence.from(this) }
 
     companion object {

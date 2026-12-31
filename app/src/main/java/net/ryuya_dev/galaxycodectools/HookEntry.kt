@@ -234,7 +234,6 @@ class HookEntry : XposedModule() {
     }
 
     private fun startSystem(loader: ClassLoader, previous: Bundle? = null, previousBroker: Any? = null) {
-        if (!SnapdragonGuard.supported(SnapdragonGuard.properties())) return
         systemLoader = loader
         // 同一バージョンのホット更新は同じ起動の続きとして扱う。
         val continuing = previous?.getInt("version") == BuildConfig.VERSION_CODE &&
@@ -251,12 +250,12 @@ class HookEntry : XposedModule() {
     }
 
     // モジュール読み込み時点では Context がないため、取得できた時点で開始を記録する。
-    private fun recordStart(context: Context, supported: Boolean, props: Map<String, String>) {
+    private fun recordStart(context: Context, props: Map<String, String>) {
         context.diagnostic("module_load", "process=$processName version=${BuildConfig.VERSION_NAME}")
         val detail = if (context.packageName == SETTINGS) {
             "companion=${SnapdragonGuard.companionState(props).name.lowercase()}(${SnapdragonGuard.companionVersionCode(props)})"
         } else props.summary()
-        context.diagnostic("SnapdragonGuard", "supported=$supported $detail", if (supported) "I" else "W")
+        context.diagnostic("bluetooth_capabilities", "qualcommBt=${SnapdragonGuard.hasQualcommBluetooth(props)} $detail")
     }
 
     private fun withApplication(target: String, action: (Application) -> Unit) {
@@ -279,16 +278,6 @@ class HookEntry : XposedModule() {
                     isFirstPackage = param.isFirstPackage,
                     requireMainProcess = true,
                 )) return
-            val props = SnapdragonGuard.properties()
-            if (!SnapdragonGuard.supported(props)) {
-                // 対象外の端末では attach にも介入せず、起動処理が終わってから報告する。
-                withApplication(target) { app ->
-                    recordStart(app, false, props)
-                    if (target == HOST) app.exchange("report", Snapshot(nativeStatus = "state=unsupported_soc",
-                        moduleVersionCode = BuildConfig.VERSION_CODE, properties = props.summary()).bundle())
-                }
-                return
-            }
             val loader = param.classLoader
             val attach = Application::class.java.getDeclaredMethod("attach", Context::class.java)
             hook(attach).setId("codec.attach").intercept { chain ->
@@ -322,17 +311,16 @@ class HookEntry : XposedModule() {
         val context = pending.app
         val loader = pending.loader
         val props = SnapdragonGuard.properties()
-        val supported = SnapdragonGuard.supported(props)
         fun stop(reason: String, detail: String = "") {
             context.diagnostic(reason, detail, if (reason == "startup_error") "E" else "W")
             // 設定アプリから Bluetooth 側の診断情報を上書きしない。
             if (context.packageName == SETTINGS) return context.reportSettings(reason)
             context.exchange("report", Snapshot(nativeStatus = "state=$reason",
                 moduleVersionCode = BuildConfig.VERSION_CODE,
-                snapdragonSupported = supported, properties = props.summary()).bundle())
+                snapdragonSupported = SnapdragonGuard.isSnapdragonSoc(props), properties = props.summary()).bundle())
         }
-        val data = if (supported) context.readConfiguration() else null
-        if (supported && data == null) {
+        val data = context.readConfiguration()
+        if (data == null) {
             // 未取得の間は起動失敗として数えず、同じプロセスに一つだけ予約を残す。
             val delay = pending.backoff.delayMs()
             main.postDelayed(pending, delay)
@@ -340,8 +328,7 @@ class HookEntry : XposedModule() {
             return
         }
         waiting = null
-        recordStart(context, supported, props)
-        if (data == null) return stop("unsupported_soc")
+        recordStart(context, props)
         DexFeatureCache.configureModule(moduleApplicationInfo)
         val storage = context.createDeviceProtectedStorageContext()
         val epoch = data.getLong(RESET_EPOCH)
@@ -504,7 +491,6 @@ class HookEntry : XposedModule() {
             }
             when (param.processName) {
                 SETTINGS -> {
-                    check(SnapdragonGuard.supported(SnapdragonGuard.properties()))
                     @Suppress("UNCHECKED_CAST")
                     val flags = saved[3] as WeakHashMap<Any, BooleanArray>
                     val initial = context.readConfiguration()?.let { DialogCodecTypes.read(it::getBoolean) }

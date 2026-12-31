@@ -37,7 +37,6 @@ prepare_file() {
         "$patcher" "$1" --verify-only "$prepared"
 }
 
-live_audio=1
 apply_audio() {
     target="$LIVE_DIR/$library"
     bind_mounted=0
@@ -247,10 +246,7 @@ stage_qhs_change() {
 apply_all() {
     applied=0
     refresh_bt=0
-    library=libbluetooth_audio_session_aidl.so
-    stock=/vendor/lib64/libbluetooth_audio_session_aidl.so
-    process_name=audiohalservice.qti
-    patch_command=audio-hal
+    select_audio_hal "$MODDIR"
     audio_key=aptx_ad_hal
     sbc=0
     if apply_audio u:object_r:vendor_file:s0; then

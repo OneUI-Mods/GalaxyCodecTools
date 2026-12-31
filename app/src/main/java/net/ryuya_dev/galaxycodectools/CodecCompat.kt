@@ -29,14 +29,14 @@ internal object CodecCompat {
 
     fun setType(
         builder: BluetoothCodecConfig.Builder, index: Int, source: BluetoothCodecConfig?,
-        lhdcv5Supported: Boolean,
+        settings: CodecSettings,
     ) {
         if (Build.VERSION.SDK_INT >= 35 && index == 10) {
             CodecApi35.setAptxLlType(builder)
         } else if (Build.VERSION.SDK_INT >= 35 && source != null &&
-            CodecApi35.matchesSource(source, index, lhdcv5Supported)) {
+            CodecApi35.matchesSource(source, index, settings)) {
             CodecApi35.copyExtended(builder, source)
-        } else if (Build.VERSION.SDK_INT >= 35 && index == 5) {
+        } else if (Build.VERSION.SDK_INT >= 35 && index == 5 && CodecPolicy.unlock(settings, index)) {
             CodecApi35.setAdaptiveType(builder)
         } else builder.setCodecType(index)
     }
@@ -132,11 +132,13 @@ internal object CodecApi35 {
         return if (lhdcv5Supported) index else index - 1
     }
 
-    fun matchesSource(config: BluetoothCodecConfig, index: Int, lhdcv5Supported: Boolean): Boolean {
-        // aptX HD と Opus は独自の拡張 ID 変換を経由しないため、通常の番号でも照合する。
+    fun matchesSource(config: BluetoothCodecConfig, index: Int, settings: CodecSettings): Boolean {
         if (config.extendedCodecType == null) return false
-        if (index == 3 || index == 6) return CodecCompat.index(config, lhdcv5Supported) == index
-        return extendedIndex(config, lhdcv5Supported) == index
+        // Adaptive を解放していない場合、番号 5 は LC3 などの純正の拡張型を引き継ぐ。
+        if (index == 3 || index == 6 || (index == 5 && !CodecPolicy.unlock(settings, index))) {
+            return CodecCompat.index(config, settings.lhdcv5Supported) == index
+        }
+        return extendedIndex(config, settings.lhdcv5Supported) == index
     }
 
     fun copyExtended(builder: BluetoothCodecConfig.Builder, config: BluetoothCodecConfig) {

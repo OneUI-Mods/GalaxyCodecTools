@@ -92,7 +92,8 @@ class AdaptivePreferenceTest {
     }
 
     private val enabled = CodecSettings(unlockAptxAdaptive = true, preset = PriorityPreset.STOCK_ORDER)
-    private val ready = Snapshot(pid = 1, updatedAt = 1, nativeStatus = "state=installed;aptx_ad_ready=1")
+    private val ready = Snapshot(pid = 1, updatedAt = 1, nativeStatus = "state=installed;aptx_ad_ready=1",
+        properties = "${SnapdragonGuard.QCOM_BT_SOC}=wcn\n${SnapdragonGuard.COMPANION}=1")
 
     @Test fun toggleRequiresActiveCompanionAndMissingRegistration() {
         assertTrue(needsBluetoothToggleForAdaptive(enabled, ready, true))

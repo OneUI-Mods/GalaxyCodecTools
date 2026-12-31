@@ -43,7 +43,7 @@ struct Symbol {
   Address value, size;
 };
 struct Dynamic { Address tag, value; };
-struct Validators { Address codec, aptx, ldac, sbc, caps; };
+struct Validators { Address codec, aptx, ldac, sbc, caps, sbcSize; };
 constexpr unsigned tagOff = 0x48;
 using Trampoline = std::array<uint32_t, 8>;
 using SbcValidator = std::array<uint32_t, 39>;
@@ -133,7 +133,10 @@ struct Elf {
       else {
         if (text.find("IsOffloadLdacConfigurationValid") != text.npos) optional(found.ldac, sym.value);
         if ((sym.info & 15) != 2 || (sym.other & 3) == 1 || (sym.other & 3) == 2) continue;
-        if (text.find("IsOffloadSbcConfigurationValid") != text.npos) optional(found.sbc, sym.value);
+        if (text.find("IsOffloadSbcConfigurationValid") != text.npos) {
+          optional(found.sbc, sym.value);
+          found.sbcSize = sym.size;
+        }
         if (text.find("GetA2dpOffloadCodecCapabilities") != text.npos) optional(found.caps, sym.value);
         continue;
       }
@@ -222,6 +225,17 @@ struct Elf {
     return entry;
   }
 
+  static bool preservesTag(uint32_t op, unsigned reg) {
+    // 書き込み先を特定できる命令だけを許す。分岐・復帰・書き戻し付きロードなどは通さない。
+    if (op == 0xd503201f) return true;
+    if ((op & 31) == reg) return false;
+    return (op & 0x7fe0ffe0) == 0x2a0003e0 ||  // レジスタ間の mov
+           (op & 0x7f800000) == 0x52800000 ||  // 即値の movz
+           (op & 0x1f000000) == 0x10000000 ||  // adr、adrp
+           (op & 0x3f800000) == 0x11000000 ||  // フラグを変えない即値の add、sub
+           (op & 0xbfc00000) == 0xb9400000;    // 書き戻しのない ldr w、ldr x
+  }
+
   void checkTag(Address entry) const {
     const auto body = functionBody(entry);
     const auto &s = segments[load(body, 8, true)];
@@ -231,22 +245,31 @@ struct Elf {
       const auto op = code(pc);
       if ((op & 0xffc003e0) == 0xb9400000) {
         const auto reg = op & 31;
-        require(reg != 31 && ((op >> 10) & 0xfff) * 4 == tagOff &&
-                code(pc + 4) == (0x71000c1f | (reg << 5)),
-                "aptX のタグ位置または比較命令が一致しません");
-        return;
+        if (reg != 31 && ((op >> 10) & 0xfff) * 4 == tagOff) {
+          // Exynos 2600 ではタグの読み出しと比較の間に mov x19, x0 が入る。
+          for (unsigned delta = 4; delta <= 16 && end - pc >= delta + 4; delta += 4) {
+            const auto next = code(pc + delta);
+            if (next == (0x71000c1f | (reg << 5))) return;
+            if (!preservesTag(next, reg)) break;
+          }
+        }
+        throw std::runtime_error("aptX のタグ位置または比較命令が一致しません");
       }
-      if ((op & 0x7c000000) == 0x14000000 || op == 0xd65f03c0) break;
+      // 読み出し前も分岐・復帰を越えない。プロローグのシステム命令は除く。
+      if ((op & 0x1c000000) == 0x14000000 && (op >> 24) != 0xd5) break;
     }
     throw std::runtime_error("aptX のタグ読み出しが見つかりません");
   }
 
-  Address firstReturn(Address body, Address end, bool capabilities = false) const {
-    const unsigned limit = capabilities ? 400 : 160;
-    // 最初の ret で打ち切り、後続のログ処理や隣の関数を探索に含めない。
+  Address firstReturn(Address body, Address end, unsigned limit = 160, bool capabilities = false) const {
+    // 最初の ret または retaa で打ち切り、後続のログ処理や隣の関数を探索に含めない。
     for (auto pc = body; pc - body < limit * 4 && end - pc >= 4; pc += 4) {
       const auto op = code(pc);
       if (op == 0xd65f03c0) return pc;
+      if (op == 0xd65f0bff) {
+        require(code(body) == 0xd503233f, "retaa に対応する paciasp がありません");
+        return pc;
+      }
       if (pc != body && (op == 0xd503233f || op == 0xd503245f) &&
           !(pc == body + 4 && code(body) == 0xd503245f && op == 0xd503233f)) break;
       // 能力一覧の生成関数は大きく、復帰命令が探索範囲を越える場合がある。
@@ -260,13 +283,19 @@ struct Elf {
     for (auto pc = body; pc < ret; pc += 4) {
       const auto op = code(pc);
       // 同じレジスタで SessionType の 2 と 11 を判定し、両経路がここで合流する。
-      if (ret - pc > 16 && (op & 0xfffffc1f) == 0x7100081f &&
-          code(pc + 4) == 0x54000060 && code(pc + 8) == (0x71002c1f | (op & 0x3e0)) &&
-          (code(pc + 12) & 0xff00001f) == 0x54000001) {
-        const auto skip = destination(pc + 12, code(pc + 12) >> 5, 19);
-        require(!patch && ((op >> 5) & 31) != 31 && skip > pc + 16 && skip < ret,
-                "セッション種別の分岐が不正または複数あります");
-        patch = pc + 16;
+      if (ret - pc > 12 && (op & 0xfffffc1f) == 0x7100081f) {
+        const auto reg = op & 0x3e0;
+        // ccmp wN, #11, #4, ne は、種別が 2 なら Z を立て、それ以外なら 11 と比較する。
+        const bool combined = code(pc + 4) == (0x7a4b1804 | reg);
+        const auto jump = pc + (combined ? 8 : 12);
+        if ((combined || (ret - pc > 16 && code(pc + 4) == 0x54000060 &&
+                          code(pc + 8) == (0x71002c1f | reg))) &&
+            (code(jump) & 0xff00001f) == 0x54000001) {
+          const auto skip = destination(jump, code(jump) >> 5, 19);
+          require(!patch && reg != 0x3e0 && skip > jump + 4 && skip < ret,
+                  "セッション種別の分岐が不正または複数あります");
+          patch = jump + 4;
+        }
       }
       if (pc == patch) continue;
       require(!isCodecLoad(op), "コーデック種別の読み出し位置が不正です");
@@ -281,7 +310,7 @@ struct Elf {
     return patch;
   }
 
-  Address success(Address patch, Address ret) const {
+  Address success(Address body, Address patch, Address ret) const {
     Address found = 0;
     for (auto pc = patch + 4; pc < ret; pc += 4) {
       const auto op = code(pc);
@@ -300,6 +329,19 @@ struct Elf {
       if (target <= patch || target >= ret || code(target) != 0x52800020) continue;
       require(!found || found == target, "成功分岐の行き先が複数あります");
       found = target;
+    }
+    // Exynos 2600 のカナリアなしの経路は保存と復元の組、スタック幅、認証付き復帰まで照合する。
+    if (code(ret) == 0xd65f0bff) {
+      using Frame = std::array<uint32_t, 5>;
+      constexpr Frame frame{
+          0xd503233f, 0xd10143ff, 0xa9027bfd, 0xa90357f6, 0xa9044ff4};
+      constexpr Frame restore{
+          0xa9444ff4, 0xa94357f6, 0xa9427bfd, 0x910143ff, 0xd65f0bff};
+      require(found && ret - found == sizeof(restore) &&
+              read<Frame>(offset(body, sizeof(frame), true)) == frame &&
+              read<Frame>(offset(found + 4, sizeof(restore), true)) == restore,
+              "認証付きの成功時復帰経路が一致しません");
+      return found;
     }
     // 成功値を設定した直後にスタックカナリアを読み、レジスタを復元して戻る。
     require(found && ret - found <= 16 * 4 && (code(found + 4) & 0xfffffc00) == 0xf9401400,
@@ -384,27 +426,30 @@ struct Elf {
       const auto extract = code(pc);
       if (pc - body < 16 || (extract & 0xfffffc00) != 0xd368bc00) continue;
       const auto dst = extract & 31, src = (extract >> 5) & 31;
-      const auto ldrb = code(pc + 4), begin = (ldrb >> 5) & 31, byte = ldrb & 31;
-      const auto end = (code(pc + 20) >> 16) & 31;
+      // Exynos は ubfx と走査ループの間に整列用の nop が入る。空ベクタの分岐先も合わせて確認する。
+      const auto loop = pc + (code(pc + 4) == 0xd503201f ? 8 : 4);
+      if (ret - loop < 40) continue;
+      const auto ldrb = code(loop), begin = (ldrb >> 5) & 31, byte = ldrb & 31;
+      const auto end = (code(loop + 16) >> 16) & 31;
       const auto cmp = 0xeb00001fu | (end << 16) | (begin << 5);
-      const auto failure = code(pc + 36);
+      const auto failure = code(loop + 32);
       if (src == 31 || dst == 31 || begin == 31 || end == 31 || byte == 31 ||
           begin == end || begin == dst || end == dst || byte == dst || byte == begin || byte == end ||
           src == begin || src == end || (ldrb & 0xfffffc00) != 0x39400000 ||
-          code(pc + 8) != (0x6b00001fu | (dst << 16) | (byte << 5)) ||
-          code(pc + 12) != 0x540000a0 ||
-          code(pc + 16) != (0x91000400u | (begin << 5) | begin) ||
-          code(pc + 20) != cmp || code(pc + 24) != 0x54ffff61 ||
-          code(pc + 28) != (0xaa0003e0u | (end << 16) | begin) ||
-          code(pc + 32) != cmp || (failure & 0xff00001f) != 0x54000000 ||
-          code(pc + 40) != 0x52800020) continue;
-      const auto fail = destination(pc + 36, failure >> 5, 19);
-      const auto success = pc + 40;
+          code(loop + 4) != (0x6b00001fu | (dst << 16) | (byte << 5)) ||
+          code(loop + 8) != 0x540000a0 ||
+          code(loop + 12) != (0x91000400u | (begin << 5) | begin) ||
+          code(loop + 16) != cmp || code(loop + 20) != 0x54ffff61 ||
+          code(loop + 24) != (0xaa0003e0u | (end << 16) | begin) ||
+          code(loop + 28) != cmp || (failure & 0xff00001f) != 0x54000000 ||
+          code(loop + 36) != 0x52800020) continue;
+      const auto fail = destination(loop + 32, failure >> 5, 19);
+      const auto success = loop + 36;
       if (fail <= success || fail >= ret) continue;
 
       // adrp + add 形式では空ベクタ判定の b.eq が置換範囲の直後に残る。
-      const bool page = code(pc - 4) == 0x54000120 &&
-                        (code(pc - 16) & 0x9f000000) != 0x10000000;
+      const bool emptyBranch = code(pc - 4) == conditional(pc - 4, loop + 28, 0);
+      const bool page = emptyBranch && (code(pc - 16) & 0x9f000000) != 0x10000000;
       if (page && pc - body < 20) continue;
       const auto site = pc - (page ? 20 : 16);
       const auto before = read<LdacWords>(offset(site, 16, true));
@@ -415,7 +460,7 @@ struct Elf {
           : (before[0] & 0x9f000000) == 0x10000000;
       const bool stock = address && base != 31 && base != src &&
           code(pc - 12) == (0xa9400000u | (end << 10) | (base << 5) | begin) &&
-          code(pc - 8) == cmp && code(pc - 4) == 0x54000120;
+          code(pc - 8) == cmp && emptyBranch;
       const auto imm19 = uint32_t((fail - (site + 8)) >> 2);
       const LdacWords words{extract, 0x71000c1fu | (dst << 5),
                             0x54000008u | ((imm19 & 0x7ffff) << 5), branch(site + 12, success)};
@@ -534,10 +579,14 @@ struct Elf {
     return false;
   }
 
-  SbcPatch findSbcValidator(Address entry) const {
+  SbcPatch findSbcValidator(Address entry, Address size) const {
     const auto body = functionBody(entry);
     const auto &s = segments[load(body, 8, true)];
-    const auto ret = firstReturn(body, s.va + s.filesz);
+    // SEH では最初の ret が 169 命令目にある。関数本体のサイズが分かる場合だけ範囲を広げる。
+    const auto end = s.va + s.filesz;
+    const bool bounded = body == entry && size;
+    if (bounded && size > end - body) return {};
+    const auto ret = bounded ? firstReturn(body, body + size, 192) : firstReturn(body, end);
     SbcPatch result{};
     unsigned saved = 0;
     for (auto pc = body; pc - body < 32 * 4 && pc + 4 < ret; pc += 4) {
@@ -585,8 +634,33 @@ struct Elf {
     return result;
   }
 
+  // Exynos のループでは親が 1 要素（0xb0）手前を指す。コピー先は +0xc0、タグは +0x158。
+  bool sbcLoopArguments(Address body, Address pc, Address capability) const {
+    const auto clear = code(pc + 4), parent = (clear >> 5) & 31;
+    if (parent < 19 || parent > 28 ||
+        (code(pc - 4) & 0xffffffe0) != (clear & 0xffffffe0) || (code(pc - 4) & 31) == 31 ||
+        code(pc - 12) != 0xd503201f || (code(pc - 8) & 0x9f00001f) != 0x10000001) return false;
+    const auto source = addressAt(pc - 8, pc);
+    if (!source || (capability && source != capability)) return false;
+
+    const auto add = 0x91030000u | (parent << 5);
+    if (code(pc - 16) == add) return true;
+    // SEH は破棄処理の前にコピー先を保存する。処理を飛ばす経路と呼び出す経路の両方を照合する。
+    if (pc - body < 48) return false;
+    const auto saved = code(pc - 44) & 31;
+    return saved >= 19 && saved <= 28 && saved != parent &&
+           code(pc - 48) == (0xb9415808u | (parent << 5)) && code(pc - 44) == (add | saved) &&
+           code(pc - 40) == 0x3100051f && code(pc - 36) == 0x540000a0 &&
+           (code(pc - 32) & 0xfffffc1f) == 0xf8687808 && code(pc - 28) == 0x910003e0 &&
+           code(pc - 24) == (0xaa0003e1u | (saved << 16)) && code(pc - 20) == 0xd63f0100 &&
+           code(pc - 16) == (0xaa0003e0u | (saved << 16));
+  }
+
   // x0 と x1 の設定以降は、タグの書き込みと埋め合わせ以外で引数を上書きさせない。
   bool sbcCallArguments(Address body, Address pc, Address ret, Address capability) const {
+    // タグが +0x158 なら、旧形式の +0x10 をコピー先として受け付けない。
+    if (pc + 4 < ret && (code(pc + 4) & 0xfffffc1f) == 0xb901581f)
+      return pc - body >= 16 && sbcLoopArguments(body, pc, capability);
     Address source = 0;
     unsigned parent = 0;
     for (unsigned i = 1; i <= 5 && pc - body >= i * 4; ++i) {
@@ -620,7 +694,7 @@ struct Elf {
   bool findSbcCall(const Validators &entries, SbcPatch &patch, Address helper) const {
     const auto body = functionBody(entries.caps);
     const auto &s = segments[load(body, 4, true)];
-    const auto ret = firstReturn(body, s.va + s.filesz, true);
+    const auto ret = firstReturn(body, s.va + s.filesz, 400, true);
     for (auto pc = body; pc < ret; pc += 4) {
       const auto op = code(pc);
       if (!isCall(op) || (helper && destination(pc, op, 26) != helper) ||
@@ -664,7 +738,7 @@ struct Elf {
     if (!entries.sbc) return {};
     SbcPatch patch{};
     try {
-      patch = findSbcValidator(entries.sbc);
+      patch = findSbcValidator(entries.sbc, entries.sbcSize);
       if (patch.site && entries.caps && patch.replaced == bool(helper) &&
           findSbcCall(entries, patch, helper)) return patch;
     } catch (const std::runtime_error &) {
@@ -723,7 +797,7 @@ struct Elf {
     const unsigned scratch = n == 9 || m == 9 ? 10 : 9;
     require(n < 31 && m < 31 && m != n && m != scratch && n != scratch,
             "レジスタを確定できません");
-    const auto target = success(patch, ret);
+    const auto target = success(body, patch, ret);
     // 元のロードで xM を config まで進め、種別 8 かつタグ 4 の場合だけ成功へ進む。
     // それ以外は元の分岐表または比較列の先頭に戻す。
     const Trampoline words{

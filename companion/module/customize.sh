@@ -9,8 +9,8 @@ vendor_build_id() {
     fi
 }
 
-stock=/vendor/lib64/libbluetooth_audio_session_aidl.so
-target="$MODPATH/system$stock"
+. "$MODPATH/audio.sh" || abort "! 音声 HAL の共通処理を読み込めません。"
+select_audio_hal "$MODPATH"
 patcher="$MODPATH/bin/codec_patcher"
 customize_hal() (
     hal_error() {

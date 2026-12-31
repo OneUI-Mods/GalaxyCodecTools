@@ -13,6 +13,17 @@ class LiveAudioControlTest {
     private val output = LeAudioCodecSpec(255, 1_000_000, 512, 8, 2, 2, 130, 30, 150, "aptX Adaptive LE")
     private val input = LeAudioCodecSpec(0, -1, 32, 1, 1, 1, 60)
 
+    @Test fun onlyAdaptiveNeedsQualcommBluetoothForLiveSelection() {
+        for (entry in listOf(sbc, ldac, A2dpCodecEntry(5, "LC3"), A2dpCodecEntry(3, "aptX HD"))) {
+            assertEquals(true, entry.selectableOn(false))
+        }
+        for (entry in listOf(A2dpCodecEntry(5, "aptX Adaptive"),
+            A2dpCodecEntry(5, "vendor", SettingsCodecListPolicy.CODEC_ID_APTX_ADAPTIVE))) {
+            assertEquals(false, entry.selectableOn(false))
+            assertEquals(true, entry.selectableOn(true))
+        }
+    }
+
     @Test fun stateRoundTripsAllProfilesAndResultWithoutFrameworkObjects() {
         val state = LiveAudioState(
             updatedAt = 5_000_000_000L, bluetoothOn = true, deviceLabel = "テスト用ヘッドホン",

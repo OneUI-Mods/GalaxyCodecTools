@@ -17,8 +17,8 @@ vendor_build_id() {
     fi
 }
 
-stock=/vendor/lib64/libbluetooth_audio_session_aidl.so
-target="$MODDIR/system$stock"
+. "$MODDIR/audio.sh" || exit 1
+select_audio_hal "$MODDIR"
 patcher="$MODDIR/bin/codec_patcher"
 log=/data/adb/galaxy_codec_tools_aptx_ad.log
 if [ -f "$log" ] && [ "$(wc -c < "$log" | tr -d '[:space:]')" -ge 65536 ]; then

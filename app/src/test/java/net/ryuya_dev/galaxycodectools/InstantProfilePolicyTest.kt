@@ -112,9 +112,8 @@ class InstantProfilePolicyTest {
         assertEquals(SinkAction.NONE, action(SettingsRead.Available(on)))
         assertEquals(SinkAction.RESTART, action(SettingsRead.Available(sbc)))
         assertEquals(SinkAction.DISABLE, action(SettingsRead.Available(off)))
-        assertEquals(SinkAction.DISABLE, action(SettingsRead.Unsupported))
         assertEquals(SinkAction.DISABLE, action(SettingsRead.Available(on.copy(masterEnabled = false))))
-        assertEquals(SinkAction.NONE, SinkSession().decide(SettingsRead.Unsupported, true, true, 10))
+        assertEquals(SinkAction.NONE, SinkSession().decide(SettingsRead.Available(off), true, true, 10))
     }
 
     @Test fun reloadPreservesOwnershipCodecFlagsAndAbsoluteDeadline() {

@@ -2,10 +2,9 @@
 # 起動元のシェルに依存せず、KernelSU・APatch・Magisk の resetprop を使えるようにする。
 PATH="/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:$PATH"
 MODDIR=${0%/*}
-stock=/vendor/lib64/libbluetooth_audio_session_aidl.so
-target="$MODDIR/system$stock"
+. "$MODDIR/audio.sh" || exit 1
+select_audio_hal "$MODDIR"
 patcher="$MODDIR/bin/codec_patcher"
-patch_command=audio-hal
 log=/data/adb/galaxy_codec_tools_aptx_ad.log
 if [ -f "$log" ] && [ "$(wc -c < "$log" | tr -d '[:space:]')" -ge 65536 ]; then
     mv -f "$log" "$log.prev"
@@ -31,8 +30,6 @@ has_active_metamodule() {
 
 PROC_ROOT=${GALAXY_CODEC_PROC:-/proc}
 SLEEP_SEC=${GALAXY_CODEC_SLEEP:-1}
-library=libbluetooth_audio_session_aidl.so
-process_name=audiohalservice.qti
 use_ns=0
 bind_mounted=0
 
@@ -44,8 +41,6 @@ fail_hal() {
     resetprop debug.galaxycodectools.aptx_ad_hal_proc "${3:-none}" || true
     exit 0
 }
-
-. "$MODDIR/audio.sh" || exit 1
 
 verify_hal() (
     # 置換元を確認してから、サービスを起動する init と同じ名前空間で照合する。

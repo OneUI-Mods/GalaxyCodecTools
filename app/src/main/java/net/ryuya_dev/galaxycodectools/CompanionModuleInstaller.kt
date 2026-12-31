@@ -129,8 +129,9 @@ internal data class CompanionStage(
 }
 
 internal fun canStageQhs(props: Map<String, String>, stage: CompanionStage?) =
-    maxOf(SnapdragonGuard.companionVersionCode(props), stage?.stagedVersionCode ?: 0) >=
-        SnapdragonGuard.QHS_MIN_COMPANION_VERSION_CODE
+    SnapdragonGuard.hasQualcommBluetooth(props) &&
+        maxOf(SnapdragonGuard.companionVersionCode(props), stage?.stagedVersionCode ?: 0) >=
+            SnapdragonGuard.QHS_MIN_COMPANION_VERSION_CODE
 
 internal fun qhsPreference(saved: Boolean, stage: CompanionStage?, props: Map<String, String>): Boolean {
     stage?.qhsEnabled?.let { return it }
@@ -190,9 +191,13 @@ internal object CompanionModuleInstaller {
     }
 
     fun setQhsNvmEnabled(context: Context, enabled: Boolean, expectedNvmFile: String? = null): QhsToggleResult {
-        if (enabled && expectedNvmFile != null &&
-            SnapdragonGuard.extractBtNvmFileName(expectedNvmFile) != expectedNvmFile) {
-            return QhsToggleResult(false, unresolvedNvm = true)
+        if (enabled) {
+            // 確認画面を開いた後の状態変化も検査する。解除は無線情報が消えても妨げない。
+            val props = ConfigStore(context).snapshot().deviceProperties()
+            if (!canStageQhs(props, pendingStage(context)) ||
+                expectedNvmFile != null && SnapdragonGuard.extractBtNvmFileName(expectedNvmFile) != expectedNvmFile) {
+                return QhsToggleResult(false, unresolvedNvm = true)
+            }
         }
         val command = if (enabled) "qhs-on '${expectedNvmFile.orEmpty()}'" else "qhs-off"
         val result = QhsToggleResult.from(runBundled(context, command))

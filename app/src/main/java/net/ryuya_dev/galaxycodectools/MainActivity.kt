@@ -463,6 +463,7 @@ class MainActivity : AppCompatActivity() {
         val updateSink = sinkCard()
         appearanceCard()
 
+        var displayedAdaptive = false
         var requestedQhs = false
         qhs.setOnCheckedChangeListener { button, enable ->
             if (enable == requestedQhs) return@setOnCheckedChangeListener
@@ -470,7 +471,7 @@ class MainActivity : AppCompatActivity() {
             button.isChecked = requestedQhs
             requestQhs(enable)
         }
-        fun updateCompanion(props: Map<String, String>, supported: Boolean) {
+        fun updateCompanion(props: Map<String, String>, qualcommBluetooth: Boolean) {
             val stage = pendingStage
             val pending = stage?.modulePending == true
             val state = companionInstallState(props, pending)
@@ -483,14 +484,16 @@ class MainActivity : AppCompatActivity() {
                 else -> false
             }
             companion.setTextColor(if (failed) errorColor else statusColor)
-            val canManage = supported && operation == null
+            val canManage = operation == null
             check.isEnabled = canManage
             action.isEnabled = canManage
             openDiagnostics.isEnabled = canManage
             action.text = getString(state.actionLabel, bundledVersion)
-            requestedQhs = CompanionModuleInstaller.qhsRequested(this, props, stage)
+            // 無線情報が一時的に取得できなくても、再起動待ちの有効化は取り消せるようにする。
+            requestedQhs = CompanionModuleInstaller.qhsRequested(this, props, stage) &&
+                (qualcommBluetooth || stage?.qhsEnabled == true)
             qhs.isChecked = requestedQhs
-            qhs.isEnabled = master.isChecked && (supported || qhs.isChecked) && operation == null
+            qhs.isEnabled = master.isChecked && canManage && (qualcommBluetooth || requestedQhs)
             qhsState.text = qhsStatus(props)
             val qhsFailed = when (SnapdragonGuard.qhsNvmState(props)) {
                 QhsNvmState.PATCH_FAILED, QhsNvmState.UNRESOLVED_NVM, QhsNvmState.NO_METAMODULE,
@@ -501,27 +504,31 @@ class MainActivity : AppCompatActivity() {
             val last = CompanionSession.lastAdspTelemetry
             measured.isVisible = last != null
             measured.text = last?.let { adspSummary(it) }
-            adaptive.isEnabled = supported && master.isChecked && operation == null
+            displayedAdaptive = qualcommBluetooth && settings.unlockAptxAdaptive
+            adaptive.isChecked = displayedAdaptive
+            adaptive.isEnabled = qualcommBluetooth && master.isChecked && canManage
+            adaptive.text = getString(R.string.adaptive_experimental) +
+                if (qualcommBluetooth) "" else " · ${getString(R.string.status_unsupported)}"
         }
         adaptive.setOnCheckedChangeListener { button, on ->
             // スイッチを保存済みの状態に戻したときは、変更処理を繰り返さない。
-            if (on == settings.unlockAptxAdaptive) return@setOnCheckedChangeListener
-            val props = deviceProperties(store.snapshot())
+            if (on == displayedAdaptive) return@setOnCheckedChangeListener
+            val props = store.snapshot().deviceProperties()
             if (!SnapdragonGuard.canSetAptxAdaptive(on, props)) {
                 button.isChecked = false
                 update(store.snapshot())
-                showCompanionWarning(SnapdragonGuard.companionState(props))
+                if (SnapdragonGuard.hasQualcommBluetooth(props)) showCompanionWarning(SnapdragonGuard.companionState(props))
+                else message(R.string.status_unsupported)
                 return@setOnCheckedChangeListener
             }
             save(settings.copy(unlockAptxAdaptive = on))
         }
 
-        val local = SnapdragonGuard.supported(SnapdragonGuard.properties())
         update = { report ->
             val known = report.updatedAt > 0
-            val supported = if (known) report.snapdragonSupported else local
-            badge.pill(if (supported) R.string.supported else R.string.status_unsupported,
-                if (supported) Tone.PRIMARY else Tone.ERROR)
+            val props = report.deviceProperties()
+            val qualcommBluetooth = SnapdragonGuard.hasQualcommBluetooth(props)
+            badge.pill(socLabel(props), Tone.PRIMARY)
             val state = report.status["state"]
             val btBlocked = state == "crash_guard"
             val settingsBlocked = report.settingsState == "crash_guard"
@@ -532,7 +539,6 @@ class MainActivity : AppCompatActivity() {
             restart.isEnabled = CompanionSession.operation.value == null
             when {
                 crashGuard -> module.pill(R.string.status_protected, Tone.ERROR)
-                !supported -> module.pill(R.string.status_stopped, Tone.ERROR)
                 !master.isChecked || state == "disabled" -> module.pill(R.string.status_stopped, Tone.NEUTRAL)
                 !known || state == "waiting_api" || state == "waiting_library" || state == "config_unavailable" ->
                     module.pill(R.string.status_waiting, Tone.NEUTRAL)
@@ -548,7 +554,6 @@ class MainActivity : AppCompatActivity() {
                 "config_unavailable" -> R.string.config_unavailable
                 else -> R.string.missing
             }
-            val props = deviceProperties(report)
             summary.text = buildList {
                 if (known) {
                     add("${getString(R.string.native_hooks)} · ${getString(nativeState)}")
@@ -558,7 +563,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (systemBlocked) {
                     add(getString(R.string.system_blocked))
-                } else if (supported && settings.masterEnabled &&
+                } else if (settings.masterEnabled &&
                     (settings.fastSampleRateSwitch || settings.keepHighQualityInVoip || settings.disableBluetoothMic)) {
                     val systemStatus = when (report.systemState.substringBefore(';')) {
                         "installed" -> R.string.system_running
@@ -576,16 +581,15 @@ class MainActivity : AppCompatActivity() {
                 if (settingsBlocked) add(getString(R.string.settings_blocked))
             }.joinToString("\n")
             summary.isVisible = summary.text.isNotEmpty()
-            master.isEnabled = supported
-            val available = supported && master.isChecked
+            val available = master.isChecked
             updateLeAudio(available)
             updateCalls(available)
             updateCodecs(available)
             updateTuning(available)
-            updatePriority(available)
+            updatePriority(available, qualcommBluetooth)
             updateSink(available)
             // 一括設定の後で、処理中のスイッチと主スイッチに依存しない追加モジュールの操作可否を反映する。
-            updateCompanion(props, supported)
+            updateCompanion(props, qualcommBluetooth)
         }
     }
 
@@ -795,22 +799,24 @@ class MainActivity : AppCompatActivity() {
         }
         val updateSettings = panel.a2dpSettings(live)
         return { state, report, available ->
+            val props = report.deviceProperties()
+            val qualcommBluetooth = SnapdragonGuard.hasQualcommBluetooth(props)
             live.isVisible = state.a2dpConnected
             val enabled = available && state.a2dpConnected && !state.dualPlayActive
             val current = state.a2dpCurrent
             val capability = state.a2dpSelectable.firstOrNull { it.index == current?.index }
-            codecs.bind(state.a2dpSelectable, capability, enabled)
-            val editable = enabled && capability != null
+            codecs.bind(state.a2dpSelectable, capability, enabled) { it.selectableOn(qualcommBluetooth) }
+            val editable = enabled && capability?.selectableOn(qualcommBluetooth) == true
             rates.bind(a2dpSampleRates, current?.sampleRate, editable) { supportsAudioValue(capability?.sampleRate ?: 0, it) }
             depths.bind(a2dpBitDepths, current?.bitsPerSample, editable) { supportsAudioValue(capability?.bitsPerSample ?: 0, it) }
             modes.bind(a2dpChannelModes, current?.channelMode, editable) { supportsAudioValue(capability?.channelMode ?: 0, it) }
             quality.bind(if (current?.index == 4) ldac.keys.toList() else emptyList(),
                 current?.codecSpecific1?.takeIf { it in ldac } ?: LDAC_QUALITY_ABR, editable)
-            updateSettings(state, report, enabled)
+            updateSettings(state, report, enabled, props)
         }
     }
 
-    private fun LinearLayout.a2dpSettings(live: LinearLayout): (LiveAudioState, Snapshot, Boolean) -> Unit {
+    private fun LinearLayout.a2dpSettings(live: LinearLayout): (LiveAudioState, Snapshot, Boolean, Map<String, String>) -> Unit {
         val binding = A2dpSettingsBinding({ settings }) { save(it) }
         val activePanel = live.childColumn()
         val lossless = live.label("")
@@ -847,7 +853,8 @@ class MainActivity : AppCompatActivity() {
             A2dpSetting.LHDC_BITRATE to lhdc,
             A2dpSetting.LATENCY to adaptive,
         )
-        return { state, report, liveEnabled ->
+        return { state, report, liveEnabled, props ->
+            val qualcommBluetooth = SnapdragonGuard.hasQualcommBluetooth(props)
             val active = state.inlineA2dpSetting?.let(sections::getValue)
             // コーデックが変わったときだけ同じ操作欄を移し、折り畳みの開閉状態は保つ。
             if (activePanel.getChildAt(0) !== active) {
@@ -867,13 +874,13 @@ class MainActivity : AppCompatActivity() {
                 bitrates.bind(LhdcBitrate.entries, current.lhdcBitrate, editable(lhdc) && current.unlockLhdcv5)
                 lowLatency.isChecked = current.lowLatencyMode
                 ultraPanel.isVisible = current.lowLatencyMode
-                ultraLowLatency.isChecked = current.ultraLowLatencyMode
+                ultraLowLatency.isChecked = qualcommBluetooth && current.ultraLowLatencyMode
                 adaptive.enableTree(editable(adaptive))
+                ultraLowLatency.isEnabled = qualcommBluetooth && editable(adaptive)
                 otherPanel.isVisible = sections.values.any { it !== active && it.isVisible }
             }
-            lossless.isVisible = active === adaptive
+            lossless.isVisible = qualcommBluetooth && active === adaptive
             if (lossless.isVisible) {
-                val props = deviceProperties(report)
                 val hits = if (SnapdragonGuard.qhsNvmActive(props)) R.string.lossless_hits_qhs else R.string.lossless_hits
                 lossless.text = qhsStatus(props) + "\n" + getString(hits, report.status["aptx_ad_lossless_hits"] ?: "—",
                     report.status["aptx_ad_rate"]?.takeUnless { it == "0" } ?: "—")
@@ -1071,7 +1078,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun priorityCard(): (Boolean) -> Unit {
+    private fun priorityCard(): (Boolean, Boolean) -> Unit {
         val panel = card(R.string.preset)
         val controls = panel.childColumn()
         val group = RadioGroup(this)
@@ -1108,10 +1115,12 @@ class MainActivity : AppCompatActivity() {
         controls.addView(custom, -1, -2)
         custom.isVisible = settings.preset == PriorityPreset.CUSTOM
         custom.label(getString(R.string.custom_hint))
+        var adaptiveField: TextInputLayout? = null
         for (entry in CodecCatalog.entries) {
             if (entry.domain != CodecDomain.A2DP) continue
             val index = entry.index ?: continue
             val field = TextInputLayout(this)
+            if (index == 5) adaptiveField = field
             field.hint = entry.name.substringBefore(" /")
             val input = TextInputEditText(field.context).apply {
                 inputType = InputType.TYPE_CLASS_NUMBER
@@ -1137,7 +1146,11 @@ class MainActivity : AppCompatActivity() {
             field.addView(input, -1, -2)
             custom.addView(field, LayoutParams(-1, -2).apply { topMargin = dp(10) })
         }
-        return panel.bindControls(controls)
+        val updateControls = panel.bindControls(controls)
+        return { available, qualcommBluetooth ->
+            updateControls(available)
+            adaptiveField?.isEnabled = available && qualcommBluetooth
+        }
     }
 
     private fun sinkCard(): (Boolean) -> Unit {
@@ -1240,8 +1253,7 @@ class MainActivity : AppCompatActivity() {
     })
 
     private fun profileSummary(report: Snapshot, props: Map<String, String>): String {
-        val qhs = SnapdragonGuard.qhsNvmActive(props)
-        val source = CodecCatalog.sourceCodecs(report, qhs)
+        val source = CodecCatalog.sourceCodecs(report, props)
             .joinToString(", ").ifBlank { getString(R.string.unknown) }
         val sink = when (report.sinkMode) {
             true -> CodecCatalog.sinkCodecs(report).joinToString(" / ")
@@ -1252,7 +1264,7 @@ class MainActivity : AppCompatActivity() {
             append(getString(R.string.profile_summary, source, sink))
             for (domain in listOf(CodecDomain.LE_AUDIO, CodecDomain.HFP)) {
                 val codecs = CodecCatalog.entries.filter { it.domain == domain }.mapNotNull { entry ->
-                    when (CodecCatalog.state(entry, report, qhs)) {
+                    when (CodecCatalog.state(entry, report, props)) {
                         CodecState.DISABLED, CodecState.UNSUPPORTED -> null
                         else -> entry.name.removeSuffix(" (LE Audio)").removeSuffix(" (Broadcast)").removePrefix("HFP ")
                     }
@@ -1307,17 +1319,19 @@ class MainActivity : AppCompatActivity() {
             })
         }
         update = { report ->
-            val props = deviceProperties(report)
+            val props = report.deviceProperties()
             profiles.text = profileSummary(report, props)
-            val qhs = SnapdragonGuard.qhsNvmActive(props)
             note.text = getString(if (CodecDomain.entries.all { CodecCatalog.waiting(it, report) })
                 R.string.no_data else R.string.evidence)
             for ((entry, views) in panels) {
                 val (card, badge) = views
                 card.isVisible = filter == null || entry.category == filter
-                if (entry.category != Category.UNSUPPORTED && CodecCatalog.waiting(entry.domain, report)) {
+                val state = CodecCatalog.state(entry, report, props)
+                if (entry.category != Category.UNSUPPORTED && state == CodecState.UNSUPPORTED) {
+                    badge.pill(R.string.status_unsupported, Tone.NEUTRAL)
+                } else if (entry.category != Category.UNSUPPORTED && CodecCatalog.waiting(entry.domain, report)) {
                     badge.pill(R.string.unknown, Tone.NEUTRAL)
-                } else when (CodecCatalog.state(entry, report, qhs)) {
+                } else when (state) {
                     CodecState.ACTIVE_ADSP -> badge.pill(R.string.active_adsp, Tone.PRIMARY)
                     CodecState.ACTIVE_SW -> badge.pill(R.string.active_sw, Tone.SECONDARY)
                     CodecState.UNLOCKED_ADSP -> badge.pill(R.string.unlocked_adsp, Tone.PRIMARY)
@@ -1353,12 +1367,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun deviceProperties(snapshot: Snapshot) =
-        SnapdragonGuard.deviceProperties(SnapdragonGuard.properties(), snapshot.properties)
+    private fun socLabel(props: Map<String, String>) =
+        if (SnapdragonGuard.isSnapdragonSoc(props)) getString(R.string.supported)
+        else props["ro.soc.model"].orEmpty().ifBlank { getString(R.string.unknown) }
 
     private fun fullReport(): String {
         val snapshot = store.snapshot()
-        val props = deviceProperties(snapshot)
+        val props = snapshot.deviceProperties()
         val device = linkedMapOf(
             "Manufacturer" to Build.MANUFACTURER, "Model" to Build.MODEL, "Device" to Build.DEVICE,
             "Android" to Build.VERSION.RELEASE, "SDK" to Build.VERSION.SDK_INT.toString(),
@@ -1447,7 +1462,11 @@ class MainActivity : AppCompatActivity() {
             changeQhs(false, null)
             return
         }
-        val props = SnapdragonGuard.properties()
+        val props = store.snapshot().deviceProperties()
+        if (!SnapdragonGuard.hasQualcommBluetooth(props)) {
+            message(R.string.status_unsupported)
+            return
+        }
         if (!canStageQhs(props, pendingStage)) {
             val state = companionInstallState(props, modulePending)
             MaterialAlertDialogBuilder(this)
@@ -1758,8 +1777,11 @@ class MainActivity : AppCompatActivity() {
     private fun qhsStatusLabel(props: Map<String, String>) =
         when (SnapdragonGuard.qhsNvmState(props)) {
             QhsNvmState.ACTIVE -> R.string.qhs_active
-            QhsNvmState.DISABLED -> if (props[SnapdragonGuard.QHS_NVM_STATE] == "pending_mount")
-                R.string.qhs_verifying else R.string.qhs_disabled
+            QhsNvmState.DISABLED -> when {
+                props[SnapdragonGuard.QHS_NVM_STATE] == "pending_mount" -> R.string.qhs_verifying
+                !SnapdragonGuard.hasQualcommBluetooth(props) -> R.string.status_unsupported
+                else -> R.string.qhs_disabled
+            }
             QhsNvmState.PATCH_FAILED -> R.string.qhs_patch_failed
             QhsNvmState.UNRESOLVED_NVM -> R.string.qhs_unresolved
             QhsNvmState.NO_METAMODULE -> R.string.qhs_no_metamodule
@@ -1771,7 +1793,6 @@ class MainActivity : AppCompatActivity() {
     private fun qhsStatus(props: Map<String, String>): String {
         val label = qhsStatusLabel(props)
         val file = SnapdragonGuard.extractBtNvmFileName(props[SnapdragonGuard.QHS_NVM_FILE])
-            ?.takeUnless { it == "none" }
         return "QHS BT NVM · ${getString(label)}" + file?.let { " · $it" }.orEmpty()
     }
 
@@ -1870,7 +1891,7 @@ class MainActivity : AppCompatActivity() {
         return { props ->
             val operation = CompanionSession.operation.value
             val running = operation == CompanionOperation.ADSP_CAPTURE
-            capture.isEnabled = operation == null
+            capture.isEnabled = operation == null && SnapdragonGuard.hasQualcommBluetooth(props)
             capture.setText(if (running) R.string.adsp_capturing else R.string.adsp_capture)
             progress.isVisible = running
 
@@ -1971,11 +1992,10 @@ class MainActivity : AppCompatActivity() {
         update = { report ->
             restart.isEnabled = CompanionSession.operation.value == null
             val data = report.status
-            val props = deviceProperties(report)
+            val props = report.deviceProperties()
             updateAdsp(props)
-            val compatible = if (report.updatedAt > 0) report.snapdragonSupported else SnapdragonGuard.supported(props)
             hardware.text = DiagnosticText.clean(listOf(
-                getString(if (compatible) R.string.supported else R.string.unsupported),
+                socLabel(props),
                 getString(R.string.diagnostic_model, Build.MODEL, SnapdragonGuard.oneUi(props)),
                 profileSummary(report, props),
                 props.summary(),
@@ -2047,7 +2067,7 @@ class MainActivity : AppCompatActivity() {
                 appendLine("moduleVersionCode=${report.moduleVersionCode} (app=${BuildConfig.VERSION_CODE})")
                 appendLine("hookReady=${report.hookReady}")
                 appendLine("settingsState=${report.settingsState}")
-                appendLine("snapdragonSupported=${report.snapdragonSupported}")
+                appendLine("qualcommBluetooth=${SnapdragonGuard.hasQualcommBluetooth(props)}")
                 appendLine("nativeStatus=${report.nativeStatus}")
                 appendLine("\n[Adaptive Diagnosis]")
                 DiagnosticReportBuilder.diagnosisHints(settings, report).forEach { appendLine(it) }
@@ -2250,9 +2270,11 @@ class MainActivity : AppCompatActivity() {
         NEUTRAL(M.attr.colorSurfaceContainerHighest, M.attr.colorOnSurfaceVariant),
     }
 
-    private fun TextView.pill(title: Int, tone: Tone) {
+    private fun TextView.pill(title: Int, tone: Tone) = pill(getString(title), tone)
+
+    private fun TextView.pill(title: String, tone: Tone) {
         setTextAppearance(M.style.TextAppearance_Material3_LabelLarge)
-        setText(title)
+        text = title
         background = GradientDrawable().apply {
             cornerRadius = dp(20).toFloat()
             setColor(color(tone.background))

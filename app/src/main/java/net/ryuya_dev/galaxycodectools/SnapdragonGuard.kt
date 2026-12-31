@@ -2,30 +2,6 @@ package net.ryuya_dev.galaxycodectools
 
 import android.os.Build
 
-internal fun isSnapdragonEnvironment(
-    socManufacturer: String,
-    qcomBtSoc: String,
-    boardPlatform: String,
-): Boolean {
-    val vendor = socManufacturer.trim().lowercase()
-    val board = boardPlatform.trim().lowercase()
-    // 他社の SoC と Qualcomm 製の無線チップが組み合わされる場合を除く。
-    if (listOf("exynos", "mediatek", "tensor", "s5e", "mtk", "google", "samsung")
-            .any { vendor.contains(it) || board.startsWith(it) } ||
-        board.matches(Regex("mt[0-9].*|gs[0-9].*|zuma.*"))) return false
-    return vendor == "qti" || vendor.contains("qualcomm") || qcomBtSoc.isNotBlank()
-}
-
-internal fun isSamsungSnapdragon(manufacturer: String, props: Map<String, String>): Boolean {
-    if (!manufacturer.equals("samsung", true)) return false
-    val vendor = props["ro.soc.manufacturer"].orEmpty()
-    val radio = props["persist.vendor.qcom.bluetooth.soc"].orEmpty()
-    // 無線チップだけが Qualcomm 製の場合は型番やハードウェア名の除外判定も優先する。
-    return listOf("ro.board.platform", "ro.soc.model", "ro.hardware").all {
-        isSnapdragonEnvironment(vendor, radio, props[it].orEmpty())
-    }
-}
-
 internal enum class CompanionState { ACTIVE_R22, ACTIVE, NO_METAMODULE, MOUNT_FAILED, PATCH_FAILED, INACTIVE }
 internal enum class QhsNvmState {
     ACTIVE, DISABLED, PATCH_FAILED, UNRESOLVED_NVM, NO_METAMODULE, MOUNT_FAILED, AUTO_ROLLBACK, BT_FAILED,
@@ -40,6 +16,7 @@ internal object SnapdragonGuard {
     const val APM_FAST_SWITCH = "debug.galaxycodectools.apm_fast_switch"
     const val APM_FAST_SWITCH_STATE = "debug.galaxycodectools.apm_fast_switch_state"
     const val APM_FAST_SWITCH_PROC = "debug.galaxycodectools.apm_fast_switch_proc"
+    const val QCOM_BT_SOC = "persist.vendor.qcom.bluetooth.soc"
     const val APTX_R22 = "persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support"
     const val QHS_NVM = "debug.galaxycodectools.qhs_nvm"
     const val QHS_NVM_STATE = "debug.galaxycodectools.qhs_nvm_state"
@@ -49,9 +26,25 @@ internal object SnapdragonGuard {
     const val QHS_MIN_COMPANION_VERSION_CODE = 30
 
     private val nvmName = Regex("[A-Za-z0-9][A-Za-z0-9._-]*")
+    private val missingValues = setOf("", "none", "unknown", "null", "false", "disabled", "off", "0", "n/a")
+    private val bluetoothNvm = Regex(".*nvm?[0-9]*\\.(bin|b[0-9a-f]{2})", RegexOption.IGNORE_CASE)
+
+    // 旧版の診断キーと画面表示専用。SoC の情報をフックや設定の可否には使わない。
+    fun isSnapdragonSoc(props: Map<String, String>): Boolean {
+        val vendor = props["ro.soc.manufacturer"].orEmpty().trim().lowercase()
+        return vendor == "qti" || "qualcomm" in vendor
+    }
+
+    // 共通 HAL の適用でも R2.1 / R2.2 のプロパティが立つため、無線の根拠とは分ける。
+    fun hasQualcommBluetooth(props: Map<String, String>): Boolean {
+        if (props[QCOM_BT_SOC].orEmpty().trim().lowercase() !in missingValues || qhsNvmActive(props)) return true
+        if (extractBtNvmFileName(props[QHS_NVM_FILE]) != null) return true
+        // ベンダーのバージョン番号だけでは NVM の存在を確認できない。
+        return extractBtNvmFileName(props[BT_NV_VER])?.matches(bluetoothNvm) == true
+    }
 
     fun extractBtNvmFileName(raw: String?): String? = raw?.substringAfterLast('|')?.trim()?.takeIf {
-        it.matches(nvmName) && ".." !in it && !it.endsWith(".mbn", true) &&
+        it.lowercase() !in missingValues && it.matches(nvmName) && ".." !in it && !it.endsWith(".mbn", true) &&
             !it.endsWith(".so", true) && !it.contains(".so.", true)
     }
 
@@ -70,15 +63,18 @@ internal object SnapdragonGuard {
         }
     }
 
-    fun aptxAdaptiveCompanionActive(props: Map<String, String> = properties()) = props[COMPANION] == "1"
+    private fun audioHalActive(props: Map<String, String>) = props[COMPANION] == "1"
+
+    fun aptxAdaptiveCompanionActive(props: Map<String, String>) =
+        audioHalActive(props) && hasQualcommBluetooth(props)
 
     fun sbcXqOffloadCompanionActive(props: Map<String, String> = properties()) =
-        aptxAdaptiveCompanionActive(props) && props[SBC_XQ_HAL] == "1"
+        audioHalActive(props) && props[SBC_XQ_HAL] == "1"
 
     fun apmFastSwitchActive(props: Map<String, String> = properties()) = props[APM_FAST_SWITCH] == "1"
 
     fun companionActive(props: Map<String, String>) =
-        aptxAdaptiveCompanionActive(props) || apmFastSwitchActive(props)
+        audioHalActive(props) || apmFastSwitchActive(props)
 
     fun companionVersionCode(props: Map<String, String>): Int =
         props[COMPANION_VERSION]?.trim()?.toIntOrNull() ?: 0
@@ -94,7 +90,7 @@ internal object SnapdragonGuard {
 
     fun companionState(props: Map<String, String> = properties()): CompanionState = when {
         aptxLosslessR22Active(props) -> CompanionState.ACTIVE_R22
-        aptxAdaptiveCompanionActive(props) -> CompanionState.ACTIVE
+        audioHalActive(props) -> CompanionState.ACTIVE
         else -> when (props[COMPANION_STATE]) {
             "no_metamodule" -> CompanionState.NO_METAMODULE
             "mount_failed" -> CompanionState.MOUNT_FAILED
@@ -124,7 +120,7 @@ internal object SnapdragonGuard {
         BT_NV_VER, BT_SNOOP_LOG_MODE,
         "persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support", APTX_R22,
         "ro.soc.manufacturer", "ro.soc.model", "ro.board.platform",
-        "persist.vendor.qcom.bluetooth.soc", "vendor.bluetooth_fw_ver",
+        QCOM_BT_SOC, "vendor.bluetooth_fw_ver",
         "ro.build.version.oneui", "ro.product.model", "ro.product.device", "ro.hardware", "ro.build.display.id",
         "ro.bluetooth.a2dp_offload.supported", "persist.bluetooth.a2dp_offload.cap",
         "persist.bluetooth.samsung.a2dp_offload.cap", "persist.bluetooth.samsung.a2dp.cap",
@@ -154,6 +150,4 @@ internal object SnapdragonGuard {
         val code = raw.toIntOrNull() ?: return raw.ifBlank { "—" }
         return if (code >= 10000) "${code / 10000}.${code / 100 % 100} ($raw)" else raw
     }
-
-    fun supported(props: Map<String, String>) = isSamsungSnapdragon(Build.MANUFACTURER, props)
 }

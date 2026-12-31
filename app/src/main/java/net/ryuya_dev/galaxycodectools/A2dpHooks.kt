@@ -315,11 +315,22 @@ internal class OptionalCodecSync {
 private fun canNegotiateSbcXq(summary: String, dynamicOffloadGate: Boolean) =
     dynamicOffloadGate || (sbcOffloadPriority(summary) ?: -1) < 0
 
-internal data class BluetoothConfiguration(
-    val requested: CodecSettings, val companion: Boolean, val sbcXqOffloadCompanion: Boolean,
+@ConsistentCopyVisibility
+internal data class BluetoothConfiguration private constructor(
+    val requested: CodecSettings,
+    val qualcommBluetooth: Boolean,
+    val adaptiveCompanion: Boolean,
+    val sbcXqOffloadCompanion: Boolean,
 ) {
+    constructor(requested: CodecSettings, props: Map<String, String>) : this(
+        requested, SnapdragonGuard.hasQualcommBluetooth(props),
+        SnapdragonGuard.aptxAdaptiveCompanionActive(props), SnapdragonGuard.sbcXqOffloadCompanionActive(props),
+    )
+
+    // 保存済みの希望値はそのまま残し、無線に依存する項目だけを適用時に制限する。
     val native = requested.copy(
-        unlockAptxAdaptive = requested.unlockAptxAdaptive && companion,
+        unlockAptxAdaptive = requested.unlockAptxAdaptive && adaptiveCompanion,
+        ultraLowLatencyMode = requested.ultraLowLatencyMode && qualcommBluetooth,
         sbcXqOffloadSupported = false,
     )
 
@@ -664,13 +675,9 @@ internal class A2dpHooks(
     }
 
     private fun readSettings(): SettingsRead = runCatching {
-        val props = SnapdragonGuard.properties()
-        val read = if (!SnapdragonGuard.supported(props)) SettingsRead.Unsupported else {
-            val data = context.readConfiguration() ?: return SettingsRead.Unavailable
-            SettingsRead.Available(settingsFrom(data))
-        }
-        properties = props
-        read
+        val data = context.readConfiguration() ?: return SettingsRead.Unavailable
+        properties = SnapdragonGuard.properties()
+        SettingsRead.Available(settingsFrom(data))
     }.getOrDefault(SettingsRead.Unavailable)
 
     private fun rememberService(service: Any?) {
@@ -819,6 +826,7 @@ internal class A2dpHooks(
         val source = matching.firstOrNull() ?: return "not_selectable"
         // 表示後に接続先や能力が変わった場合も、現在選択できる値だけを要求する。
         val capability = mergeSelectableCapabilities(matching.map(::liveEntry)).first()
+        if (!capability.selectableOn(SnapdragonGuard.hasQualcommBluetooth(properties))) return "not_selectable"
         val current = status.codecConfig?.takeIf { index(it) == command.codecIndex }
         fun invalid(value: Int, mask: Int, previous: Int?) =
             value != 0 && value != previous && !supportsAudioValue(mask, value)
@@ -828,7 +836,7 @@ internal class A2dpHooks(
             return "not_selectable"
         }
         val builder = BluetoothCodecConfig.Builder()
-        CodecCompat.setType(builder, command.codecIndex, source, settings.lhdcv5Supported)
+        CodecCompat.setType(builder, command.codecIndex, source, settings)
         val config = builder.setCodecPriority(Config.CODEC_PRIORITY_HIGHEST)
             .setSampleRate(command.sampleRate).setBitsPerSample(command.bitsPerSample)
             .setChannelMode(command.channelMode).setCodecSpecific1(command.codecSpecific1)
@@ -899,26 +907,21 @@ internal class A2dpHooks(
 
     @Synchronized private fun refresh(requested: CodecSettings): Boolean {
         if (retired) return false
-        val props = properties
-        val companion = SnapdragonGuard.aptxAdaptiveCompanionActive(props)
-        val sbcXqOffloadCompanion = SnapdragonGuard.sbcXqOffloadCompanionActive(props)
-        val previous = configuration
-        val snapshot = previous?.takeIf {
-            it.requested == requested && it.companion == companion && it.sbcXqOffloadCompanion == sbcXqOffloadCompanion
-        } ?: BluetoothConfiguration(requested, companion, sbcXqOffloadCompanion)
-        if (snapshot !== previous) {
+        val snapshot = BluetoothConfiguration(requested, properties)
+        val changed = snapshot != configuration
+        if (changed) {
             reports.advance()
             leAudio.apply(requested)
             configuration = snapshot
         }
         // 個別の機器で失敗した LC3 の復元は、同じ設定の再通知でも再試行する。
         headset.apply(requested)
-        return updateNative(snapshot, changed = snapshot !== previous)
+        return updateNative(snapshot, changed)
     }
 
     private fun updateNative(snapshot: BluetoothConfiguration, changed: Boolean): Boolean {
         val requested = snapshot.requested
-        val companion = snapshot.companion
+        val companion = snapshot.adaptiveCompanion
         val sbcXqOffloadCompanion = snapshot.sbcXqOffloadCompanion
         val preStatus = bridge.status()
         val preDynamicGate = hasSbcXqDynamicOffloadGate(preStatus)
@@ -1015,7 +1018,7 @@ internal class A2dpHooks(
         nativeStatus = status, nativeEvents = bridge.events(), supportedCodecTypes = summaries.supported,
         profileDiag = profileDiag.get(), leAudioState = leAudio.stateSummary(), hfpState = headset.stateSummary(),
         prioritiesSummary = summaries.priorities, offloadingSummary = summaries.offloading,
-        hookReady = hookReady, snapdragonSupported = SnapdragonGuard.supported(properties),
+        hookReady = hookReady, snapdragonSupported = SnapdragonGuard.isSnapdragonSoc(properties),
         properties = properties.summary(), hooks = ids.joinToString(","), missingHooks = missingHooks, sinkMode = sinkMode,
         sinkOpusBaseline = sinkOpusBaseline, sinkAacBaseline = sinkAacBaseline,
     )
@@ -1195,7 +1198,6 @@ internal class A2dpHooks(
         runCatching {
             val startup = initial ?: when (val read = readSettings()) {
                 is SettingsRead.Available -> read.settings
-                SettingsRead.Unsupported -> disabled
                 SettingsRead.Unavailable -> previousSettings
             }
             if (startup != null) refresh(startup)
@@ -1526,7 +1528,7 @@ internal class A2dpHooks(
     ): Config? {
         if (!next.changed) return null
         val builder = BluetoothCodecConfig.Builder()
-        CodecCompat.setType(builder, type, source, settings.lhdcv5Supported)
+        CodecCompat.setType(builder, type, source, settings)
         return builder.setSampleRate(next.sampleRate).setBitsPerSample(next.bitsPerSample)
             .setChannelMode(next.channelMode).setCodecPriority(next.priority)
             .setCodecSpecific1(config.codecSpecific1).setCodecSpecific2(config.codecSpecific2)
@@ -1535,7 +1537,7 @@ internal class A2dpHooks(
 
     private fun lhdcConfig(config: Config, specific1: Long, specific2: Long): Config {
         val builder = BluetoothCodecConfig.Builder()
-        CodecCompat.setType(builder, 7, config, true)
+        CodecCompat.setType(builder, 7, config, settings)
         return builder.setSampleRate(config.sampleRate).setBitsPerSample(config.bitsPerSample)
             .setChannelMode(config.channelMode).setCodecPriority(config.codecPriority)
             .setCodecSpecific1(specific1).setCodecSpecific2(specific2)
@@ -1808,7 +1810,7 @@ internal class A2dpHooks(
 
     private fun build(index: Int, priority: Int, source: Config? = null, relaxed: Boolean = false): Config {
         val builder = BluetoothCodecConfig.Builder().setCodecPriority(priority)
-        CodecCompat.setType(builder, index, source, settings.lhdcv5Supported)
+        CodecCompat.setType(builder, index, source, settings)
         if (source != null) {
             builder.setSampleRate(if (relaxed) Config.SAMPLE_RATE_NONE else source.sampleRate)
                 .setBitsPerSample(if (relaxed) Config.BITS_PER_SAMPLE_NONE else source.bitsPerSample)
