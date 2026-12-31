@@ -82,6 +82,43 @@ internal data class Lhdcv5Ui(val stock: Boolean, val betaAvailable: Boolean) {
         if (betaAvailable && settings.masterEnabled) settings.copy(unlockLhdcv5Beta = true) else settings
 }
 
+internal fun Snapshot.offloadCapabilities(props: Map<String, String>): A2dpOffloadCapabilities {
+    val propsReported = properties.isNotBlank() ||
+        props[SnapdragonGuard.A2DP_OFFLOAD_SUPPORTED].orEmpty().isNotBlank() ||
+        props[SnapdragonGuard.A2DP_OFFLOAD_DISABLED].orEmpty().isNotBlank() ||
+        props[SnapdragonGuard.A2DP_OFFLOAD_CAP].orEmpty().isNotBlank()
+    return SnapdragonGuard.a2dpOffloadCapabilities(props, propsReported)
+}
+
+internal class OffloadToggleBinding(
+    private val token: String,
+    private val hint: Int,
+    private val change: (Boolean) -> Unit,
+    private val render: (checked: Boolean, enabled: Boolean, summary: Int) -> Unit,
+) {
+    private var updatingOffload = false
+
+    fun select(checked: Boolean) {
+        if (!updatingOffload) change(checked)
+    }
+
+    fun update(caps: A2dpOffloadCapabilities, requested: Boolean, available: Boolean) {
+        val allowed = caps.isToggleAllowed(token)
+        val summary = when {
+            allowed -> hint
+            caps.state == A2dpOffloadState.DISABLED -> R.string.offload_disabled
+            else -> R.string.offload_unsupported
+        }
+        // 一時的なオフ表示や復帰時のチェック変更をユーザー操作として保存しない。
+        updatingOffload = true
+        try {
+            render(allowed && requested, allowed && available, summary)
+        } finally {
+            updatingOffload = false
+        }
+    }
+}
+
 private val Snapshot.crashGuardActive get() =
     status["state"] == "crash_guard" || settingsState == "crash_guard" || systemState == "crash_guard"
 
@@ -196,7 +233,7 @@ class MainActivity : AppCompatActivity() {
     private var update: (Snapshot) -> Unit = {}
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         when (key) {
-            "updatedAt", "hookReady", "offloadingSummary", MODULE_VERSION_CODE_KEY,
+            "updatedAt", "hookReady", "offloadingSummary", "properties", MODULE_VERSION_CODE_KEY,
             "settingsState", "systemState", "leAudioState", HFP_STATE_KEY -> update(store.snapshot())
         }
     }
@@ -571,6 +608,13 @@ class MainActivity : AppCompatActivity() {
         update = { report ->
             val known = report.updatedAt > 0
             val props = report.deviceProperties()
+            val offloadCaps = report.offloadCapabilities(props)
+            val sanitized = SnapdragonGuard.sanitizeUnsupportedOffload(settings, offloadCaps)
+            if (sanitized != settings) {
+                // 通常の保存時に行う画面の再更新と再起動案内は不要。
+                persistSettings(sanitized)
+                requestRefresh(showFailure = false)
+            }
             val qualcommBluetooth = SnapdragonGuard.hasQualcommBluetooth(props)
             badge.pill(socLabel(props), Tone.PRIMARY)
             val state = report.status["state"]
@@ -635,7 +679,7 @@ class MainActivity : AppCompatActivity() {
             unavailable.isVisible = !lhdcUi.betaAvailable
             betaSwitch.isChecked = settings.unlockLhdcv5Beta
             betaSwitch.isEnabled = available && (lhdcUi.betaAvailable || settings.unlockLhdcv5Beta)
-            updateTuning(available)
+            updateTuning(available, offloadCaps)
             updatePriority(available, qualcommBluetooth)
             updateSink(available)
             // 一括設定の後で、処理中のスイッチと主スイッチに依存しない追加モジュールの操作可否を反映する。
@@ -1146,7 +1190,7 @@ class MainActivity : AppCompatActivity() {
         SbcXqMode.XQ_452 -> R.string.sbc_xq_452 to R.string.sbc_xq_452_summary
     }
 
-    private fun playbackTuningCard(hd: MaterialSwitch): (Boolean) -> Unit {
+    private fun playbackTuningCard(hd: MaterialSwitch): (Boolean, A2dpOffloadCapabilities) -> Unit {
         val panel = card(R.string.playback_tuning)
         val controls = panel.childColumn()
         val fast = controls.toggle(getString(R.string.fast_sample_rate_switch), R.string.fast_sample_rate_summary,
@@ -1155,25 +1199,41 @@ class MainActivity : AppCompatActivity() {
         }
         controls.divider()
         controls.subheading(R.string.offload)
-        controls.label(getString(R.string.offload_hint)).apply {
-            layoutParams.width = LayoutParams.MATCH_PARENT
-            fitSingleLine()
+        val offloadHint = controls.label(getString(R.string.offload_hint))
+        fun offloadToggle(title: String, token: String, hint: Int, change: (Boolean) -> Unit): OffloadToggleBinding {
+            val (toggle, summary) = controls.toggleWithSummary(title, hint, false)
+            val binding = OffloadToggleBinding(token, hint, change) { checked, enabled, description ->
+                toggle.isChecked = checked
+                toggle.isEnabled = enabled
+                summary.setText(description)
+            }
+            toggle.setOnCheckedChangeListener { _, checked -> binding.select(checked) }
+            return binding
         }
-        val hdOffload = controls.toggle("aptX HD", R.string.offload_hd, settings.offloadAptxHd) {
+        val hdOffload = offloadToggle("aptX HD", "aptxhd", R.string.offload_hd) {
             save(settings.copy(offloadAptxHd = it))
         }
-        controls.toggle("AAC", R.string.offload_aac, settings.offloadAac) {
+        val aac = offloadToggle("AAC", "aac", R.string.offload_aac) {
             save(settings.copy(offloadAac = it))
         }
-        val ldac = controls.toggle("LDAC", R.string.offload_ldac_summary, settings.offloadLdac) {
+        val ldac = offloadToggle("LDAC", "ldac", R.string.offload_ldac_summary) {
             save(settings.copy(offloadLdac = it))
         }
         panel.expandableDetails(R.string.details_show, listOf(
             fast.text to R.string.fast_sample_rate_hint,
-            ldac.text to R.string.offload_ldac,
+            "LDAC" to R.string.offload_ldac,
         ))
-        return panel.bindControls(controls) { available ->
-            hdOffload.isEnabled = available && hd.isChecked
+        val updateControls = panel.bindControls(controls)
+        return { available, offloadCaps ->
+            updateControls(available)
+            offloadHint.setText(when (offloadCaps.state) {
+                A2dpOffloadState.DISABLED -> R.string.offload_hint_disabled
+                A2dpOffloadState.UNSUPPORTED -> R.string.offload_hint_unsupported
+                else -> R.string.offload_hint
+            })
+            hdOffload.update(offloadCaps, settings.offloadAptxHd, available && hd.isChecked)
+            aac.update(offloadCaps, settings.offloadAac, available)
+            ldac.update(offloadCaps, settings.offloadLdac, available)
         }
     }
 
@@ -1295,9 +1355,20 @@ class MainActivity : AppCompatActivity() {
         info.label(getString(R.string.version, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE))
     }
 
-    private fun requestRefresh() = runCatching {
+    private fun requestRefresh(showFailure: Boolean = true) = runCatching {
         contentResolver.notifyChange(ConfigProvider.REFRESH, null, 0)
-    }.onFailure { message(R.string.refresh_failed) }
+    }.onFailure {
+        if (showFailure) message(R.string.refresh_failed) else appEvent("refresh_failed", it.javaClass.simpleName)
+    }
+
+    private fun persistSettings(next: CodecSettings): Map<String, Any> {
+        val previous = DiagnosticReportBuilder.settingsFields(settings)
+        val changes = DiagnosticReportBuilder.settingsFields(next).filter { (key, value) -> previous[key] != value }
+        settings = next
+        store.save(next)
+        appEvent("settings", changes.entries.joinToString())
+        return changes
+    }
 
     private fun save(next: CodecSettings, showMessage: Boolean = true) {
         if (next == settings) return
@@ -1306,11 +1377,7 @@ class MainActivity : AppCompatActivity() {
         val sinkChanged = settings.a2dpSinkMode != next.a2dpSinkMode ||
             settings.sinkCodecs != next.sinkCodecs
         val sbcXqChanged = next.sbcXqChangedFrom(settings)
-        val previous = DiagnosticReportBuilder.settingsFields(settings)
-        val changes = DiagnosticReportBuilder.settingsFields(next).filter { (key, value) -> previous[key] != value }
-        appEvent("settings", changes.entries.joinToString())
-        settings = next
-        store.save(next)
+        val changes = persistSettings(next)
         scroll.removeCallbacks(reminder)
         val report = if (showMessage) store.snapshot() else null
         if (report != null) update(report)
@@ -2369,20 +2436,28 @@ class MainActivity : AppCompatActivity() {
     private fun LinearLayout.toggle(
         title: String, hint: Int, checked: Boolean, singleLineHint: Boolean = false,
         change: ((Boolean) -> Unit)? = null,
-    ) = MaterialSwitch(context).also {
-        it.text = title
-        it.isChecked = checked
-        it.minHeight = dp(48)
-        it.setTextAppearance(M.style.TextAppearance_Material3_TitleMedium)
+    ) = toggleWithSummary(title, hint, checked, singleLineHint).first.also {
         if (change != null) it.setOnCheckedChangeListener { _, on -> change(on) }
-        addView(it, -1, -2)
-        label(getString(hint)).apply {
+    }
+
+    private fun LinearLayout.toggleWithSummary(
+        title: String, hint: Int, checked: Boolean, singleLineHint: Boolean = false,
+    ): Pair<MaterialSwitch, TextView> {
+        val toggle = MaterialSwitch(context).apply {
+            text = title
+            isChecked = checked
+            minHeight = dp(48)
+            setTextAppearance(M.style.TextAppearance_Material3_TitleMedium)
+        }
+        addView(toggle, -1, -2)
+        val summary = label(getString(hint)).apply {
             setPadding(0, 0, 0, dp(10))
             if (singleLineHint) {
                 layoutParams.width = LayoutParams.MATCH_PARENT
                 fitSingleLine()
             }
         }
+        return toggle to summary
     }
 
     private enum class Tone(val background: Int, val foreground: Int) {

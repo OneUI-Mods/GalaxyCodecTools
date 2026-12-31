@@ -272,6 +272,10 @@
     <string name="offload_ldac_summary">适用于骁龙 Galaxy 设备。安装 Companion 可启用全部音质档位。</string>
     <string name="offload">ADSP 硬件卸载</string>
     <string name="offload_hint">使用音频 DSP 进行编码。</string>
+    <string name="offload_hint_disabled">蓝牙 A2DP 硬件卸载已停用。请检查开发者选项。</string>
+    <string name="offload_hint_unsupported">此设备不支持 A2DP 硬件卸载。</string>
+    <string name="offload_disabled">硬件卸载已停用，原有设置会保留。</string>
+    <string name="offload_unsupported">此设备不支持对该编解码器进行硬件卸载。</string>
     <string name="offload_hd">需要先解锁 aptX HD。</string>
     <string name="offload_aac">将 AAC 加入卸载列表。</string>
     <string name="offload_ldac">适用于骁龙平台 Galaxy 设备（包括 S23–S26 系列），已在 Galaxy S26 Ultra 上验证。原厂 HAL 仅接受 HIGH；安装 Companion 的 LDAC 补丁后可支持 HIGH / MID / LOW / ABR。若原厂 HAL 拒绝所选档位，蓝牙会以 HIGH 重试。如出现卡顿或无声，请关闭此项。</string>

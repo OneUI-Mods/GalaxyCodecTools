@@ -272,6 +272,10 @@
     <string name="offload_ldac_summary">Snapdragon Galaxy 기기용. Companion을 설치하면 모든 음질 단계가 활성화됩니다.</string>
     <string name="offload">ADSP 하드웨어 오프로드</string>
     <string name="offload_hint">오디오 DSP로 인코딩합니다.</string>
+    <string name="offload_hint_disabled">블루투스 A2DP 하드웨어 오프로드가 꺼져 있습니다. 개발자 옵션을 확인하세요.</string>
+    <string name="offload_hint_unsupported">이 기기는 A2DP 하드웨어 오프로드를 지원하지 않습니다.</string>
+    <string name="offload_disabled">오프로드가 꺼져 있어도 설정은 유지됩니다.</string>
+    <string name="offload_unsupported">이 기기는 이 코덱의 오프로드를 지원하지 않습니다.</string>
     <string name="offload_hd">aptX HD 잠금 해제가 필요합니다.</string>
     <string name="offload_aac">AAC를 오프로드 목록에 추가합니다.</string>
     <string name="offload_ldac">S23–S26 시리즈 등 Snapdragon 탑재 Galaxy 기기가 대상이며 Galaxy S26 Ultra에서 검증되었습니다. 순정 HAL은 HIGH만 허용하며, Companion LDAC 패치 적용 시 HIGH / MID / LOW / ABR을 지원합니다. 순정 HAL이 선택을 거부하면 블루투스가 HIGH로 재시도합니다. 음 끊김이나 무음이 발생하면 끄세요.</string>

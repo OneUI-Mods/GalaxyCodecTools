@@ -43,7 +43,8 @@ class CodecPolicyTest {
         }
     }
 
-    private val adaptiveHal = mapOf(SnapdragonGuard.COMPANION to "1", SnapdragonGuard.QCOM_BT_SOC to "wcn")
+    private val adaptiveHal = fullA2dpOffloadProperties +
+        mapOf(SnapdragonGuard.COMPANION to "1", SnapdragonGuard.QCOM_BT_SOC to "wcn")
 
     @Test fun sbcXqCompanionCannotEnableHardwareOffloadOrReconfigureTheEncoder() {
         val requested = CodecSettings(sbcXqMode = SbcXqMode.AUTO, unlockAptxAdaptive = true,
@@ -74,7 +75,7 @@ class CodecPolicyTest {
     @Test fun dynamicGateKeepsSbcInStartupCapabilitiesWhileBlockingLiveOffload() {
         for (mode in SbcXqMode.entries) {
             val requested = CodecSettings(sbcXqMode = mode)
-            val configuration = BluetoothConfiguration(requested, emptyMap())
+            val configuration = BluetoothConfiguration(requested, fullA2dpOffloadProperties)
             val gated = requested.copy(sbcXqDynamicOffloadGate = true)
             for (summary in listOf("", "0=0", "1=2001,0=8501", "0=-1")) {
                 assertEquals(requested, configuration.nativeForOffloading(summary, dynamicOffloadGate = true))

@@ -7,7 +7,21 @@ internal enum class QhsNvmState {
     ACTIVE, DISABLED, PATCH_FAILED, UNRESOLVED_NVM, NO_METAMODULE, MOUNT_FAILED, AUTO_ROLLBACK, BT_FAILED,
 }
 
+internal enum class A2dpOffloadState { SUPPORTED, DISABLED, UNSUPPORTED, UNKNOWN }
+
+internal data class A2dpOffloadCapabilities(val state: A2dpOffloadState, val codecs: Set<String>) {
+    fun supportsCodec(token: String) = state == A2dpOffloadState.SUPPORTED && token.lowercase() in codecs
+
+    fun isPermanentlyUnsupported(token: String) = state == A2dpOffloadState.UNSUPPORTED ||
+        (state == A2dpOffloadState.SUPPORTED && token.lowercase() !in codecs)
+
+    fun isToggleAllowed(token: String) = state == A2dpOffloadState.UNKNOWN || supportsCodec(token)
+}
+
 internal object SnapdragonGuard {
+    const val A2DP_OFFLOAD_SUPPORTED = "ro.bluetooth.a2dp_offload.supported"
+    const val A2DP_OFFLOAD_DISABLED = "persist.bluetooth.a2dp_offload.disabled"
+    const val A2DP_OFFLOAD_CAP = "persist.bluetooth.a2dp_offload.cap"
     const val COMPANION = "debug.galaxycodectools.aptx_ad_hal"
     const val COMPANION_STATE = "debug.galaxycodectools.aptx_ad_hal_state"
     const val COMPANION_VERSION = "debug.galaxycodectools.aptx_ad_hal_ver"
@@ -28,6 +42,32 @@ internal object SnapdragonGuard {
     private val nvmName = Regex("[A-Za-z0-9][A-Za-z0-9._-]*")
     private val missingValues = setOf("", "none", "unknown", "null", "false", "disabled", "off", "0", "n/a")
     private val bluetoothNvm = Regex(".*nvm?[0-9]*\\.(bin|b[0-9a-f]{2})", RegexOption.IGNORE_CASE)
+    private val offloadSeparators = Regex("[-,\\s]+")
+
+    fun a2dpOffloadCapabilities(props: Map<String, String>, propsReported: Boolean): A2dpOffloadCapabilities {
+        // Samsung 独自の許可リストではなく、ハードウェアが広告する一覧を使う。
+        val codecs = props[A2DP_OFFLOAD_CAP].orEmpty().lowercase().split(offloadSeparators)
+            .filterTo(mutableSetOf()) { it.isNotBlank() }
+        val disabled = props[A2DP_OFFLOAD_DISABLED].orEmpty().trim().lowercase()
+        val supported = props[A2DP_OFFLOAD_SUPPORTED].orEmpty().trim().lowercase()
+        val state = when {
+            disabled == "true" || disabled == "1" -> A2dpOffloadState.DISABLED
+            supported == "false" || supported == "0" -> A2dpOffloadState.UNSUPPORTED
+            (supported == "true" || supported == "1") && codecs.isNotEmpty() -> A2dpOffloadState.SUPPORTED
+            // アプリからは SELinux で空欄に見えるため、報告を受け取るまでは非対応と確定しない。
+            propsReported -> A2dpOffloadState.UNSUPPORTED
+            else -> A2dpOffloadState.UNKNOWN
+        }
+        return A2dpOffloadCapabilities(state, codecs)
+    }
+
+    fun sanitizeUnsupportedOffload(settings: CodecSettings, capabilities: A2dpOffloadCapabilities): CodecSettings {
+        val aptxHd = settings.offloadAptxHd && !capabilities.isPermanentlyUnsupported("aptxhd")
+        val aac = settings.offloadAac && !capabilities.isPermanentlyUnsupported("aac")
+        val ldac = settings.offloadLdac && !capabilities.isPermanentlyUnsupported("ldac")
+        if (aptxHd == settings.offloadAptxHd && aac == settings.offloadAac && ldac == settings.offloadLdac) return settings
+        return settings.copy(offloadAptxHd = aptxHd, offloadAac = aac, offloadLdac = ldac)
+    }
 
     // 旧版の診断キーと画面表示専用。SoC の情報をフックや設定の可否には使わない。
     fun isSnapdragonSoc(props: Map<String, String>): Boolean {
@@ -128,13 +168,13 @@ internal object SnapdragonGuard {
         }
     }
 
-    private val keys = liveKeys + listOf(
+    // 文字数制限のある診断ログでもオフロードの判定根拠が欠けないよう先頭に置く。
+    private val keys = listOf(A2DP_OFFLOAD_SUPPORTED, A2DP_OFFLOAD_DISABLED, A2DP_OFFLOAD_CAP) + liveKeys + listOf(
         BT_NV_VER, BT_SNOOP_LOG_MODE,
         "persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support", APTX_R22,
         "ro.soc.manufacturer", "ro.soc.model", "ro.board.platform",
         QCOM_BT_SOC, "vendor.bluetooth_fw_ver",
         "ro.build.version.oneui", "ro.product.model", "ro.product.device", "ro.hardware", "ro.build.display.id",
-        "ro.bluetooth.a2dp_offload.supported", "persist.bluetooth.a2dp_offload.cap",
         "persist.bluetooth.samsung.a2dp_offload.cap", "persist.bluetooth.samsung.a2dp.cap",
     )
 

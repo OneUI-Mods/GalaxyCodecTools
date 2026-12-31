@@ -272,6 +272,10 @@
     <string name="offload_ldac_summary">Snapdragon Galaxy cihazlar için. Tüm kalite düzeylerini açmak için Companion\'ı kurun.</string>
     <string name="offload">ADSP donanım offload</string>
     <string name="offload_hint">Kodlama için ses DSP\'sini kullanın.</string>
+    <string name="offload_hint_disabled">Bluetooth A2DP donanım offload özelliği devre dışı. Geliştirici seçeneklerini kontrol edin.</string>
+    <string name="offload_hint_unsupported">Bu cihaz A2DP donanım offload özelliğini desteklemiyor.</string>
+    <string name="offload_disabled">Offload devre dışı. Ayarınız korunuyor.</string>
+    <string name="offload_unsupported">Bu cihaz bu codec için offload özelliğini desteklemiyor.</string>
     <string name="offload_hd">aptX HD kilidinin açık olmasını gerektirir.</string>
     <string name="offload_aac">AAC\'yi offload listesine ekler.</string>
     <string name="offload_ldac">S23–S26 serisi dahil Snapdragon Galaxy cihazlar içindir. Galaxy S26 Ultra\'da test edildi. Orijinal HAL yalnızca HIGH kabul eder. Companion LDAC yaması HIGH / MID / LOW / ABR düzeylerini açar. Orijinal HAL seçimi reddederse Bluetooth HIGH ile yeniden dener. Ses takılır veya kesilirse kapatın.</string>

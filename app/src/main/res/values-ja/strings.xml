@@ -272,6 +272,10 @@
     <string name="offload_ldac_summary">Snapdragon Galaxy 向け。Companion 導入で全品質に対応します。</string>
     <string name="offload">ADSP ハードウェアオフロード</string>
     <string name="offload_hint">音声の圧縮を DSP に任せます。</string>
+    <string name="offload_hint_disabled">Bluetooth A2DP ハードウェアオフロードが無効です。開発者向けオプションを確認してください。</string>
+    <string name="offload_hint_unsupported">この端末は A2DP ハードウェアオフロードに対応していません。</string>
+    <string name="offload_disabled">オフロードは無効ですが、設定は保持されます。</string>
+    <string name="offload_unsupported">この端末では、このコーデックをオフロードできません。</string>
     <string name="offload_hd">aptX HD の解放が必要です。</string>
     <string name="offload_aac">AAC をオフロード対象に追加します。</string>
     <string name="offload_ldac">Snapdragon 搭載の Galaxy（S23〜S26 シリーズなど）が対象です。Galaxy S26 Ultra で動作を確認しました。純正 HAL は HIGH のみ、Companion の LDAC パッチ適用後は HIGH / MID / LOW / ABR に対応します。純正 HAL が拒否した場合は HIGH で再試行します。音切れや無音が続く場合はオフにしてください。</string>

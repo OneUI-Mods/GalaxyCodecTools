@@ -232,7 +232,7 @@ class SnapdragonGuardTest {
             val bundled = props + (SnapdragonGuard.COMPANION_VERSION to BuildConfig.COMPANION_VERSION_CODE.toString())
             assertEquals(CompanionInstallState.CURRENT, companionInstallState(bundled, false))
             for (current in listOf(device, props)) {
-                val config = BluetoothConfiguration(requested, current)
+                val config = BluetoothConfiguration(requested, current + fullA2dpOffloadProperties)
                 assertEquals(requested, config.requested)
                 assertEquals(requested.copy(unlockAptxAdaptive = false, ultraLowLatencyMode = false), config.native)
                 assertTrue(config.native.sbcXqActive && config.native.lowLatencyEnabled)
@@ -273,7 +273,7 @@ class SnapdragonGuardTest {
             assertTrue(SnapdragonGuard.hasQualcommBluetooth(props))
             assertFalse(SnapdragonGuard.canSetAptxAdaptive(true, props))
             assertFalse(canStageQhs(props, null))
-            val active = props + hal
+            val active = props + hal + fullA2dpOffloadProperties
             assertTrue(SnapdragonGuard.canSetAptxAdaptive(true, active))
             assertTrue(canStageQhs(active, null))
             assertEquals(CompanionState.ACTIVE_R22, SnapdragonGuard.companionState(active))
@@ -284,7 +284,7 @@ class SnapdragonGuardTest {
 
     @Test fun snapdragonWithQualcommRadioKeepsCompanionAndOptInBehavior() {
         for (vendor in listOf("Qualcomm", " Qualcomm Technologies, Inc. ", "QTI")) {
-            val props = hal + mapOf("ro.soc.manufacturer" to vendor, "ro.hardware" to "qcom",
+            val props = hal + fullA2dpOffloadProperties + mapOf("ro.soc.manufacturer" to vendor, "ro.hardware" to "qcom",
                 SnapdragonGuard.QCOM_BT_SOC to "ganges", SnapdragonGuard.BT_NV_VER to "WCN7881 | 20 | gngbtnv20.b3f")
             assertTrue(SnapdragonGuard.isSnapdragonSoc(props))
             assertEquals(requested, BluetoothConfiguration(requested, props).native)

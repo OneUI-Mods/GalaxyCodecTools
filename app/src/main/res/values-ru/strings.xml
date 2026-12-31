@@ -272,6 +272,10 @@
     <string name="offload_ldac_summary">Для устройств Galaxy на Snapdragon. Установите Companion, чтобы разблокировать все уровни качества.</string>
     <string name="offload">Аппаратный оффлоад ADSP</string>
     <string name="offload_hint">Использовать аудио-DSP для кодирования.</string>
+    <string name="offload_hint_disabled">Аппаратный оффлоад Bluetooth A2DP отключён. Проверьте параметры разработчика.</string>
+    <string name="offload_hint_unsupported">Устройство не поддерживает аппаратный оффлоад A2DP.</string>
+    <string name="offload_disabled">Оффлоад отключён. Настройка сохранена.</string>
+    <string name="offload_unsupported">Устройство не поддерживает оффлоад для этого кодека.</string>
     <string name="offload_hd">Требуется разблокированный aptX HD.</string>
     <string name="offload_aac">Добавить AAC в список оффлоада.</string>
     <string name="offload_ldac">Для устройств Galaxy на Snapdragon, включая серию S23–S26. Проверено на Galaxy S26 Ultra. Штатный HAL принимает только HIGH. Патч LDAC в Companion открывает HIGH / MID / LOW / ABR. Если штатный HAL отклонит выбор, Bluetooth повторит попытку с HIGH. Отключите, если звук прерывается или пропадает.</string>

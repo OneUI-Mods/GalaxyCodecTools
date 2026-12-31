@@ -272,6 +272,10 @@
     <string name="offload_ldac_summary">Untuk perangkat Galaxy Snapdragon. Pasang Companion untuk mengaktifkan semua tingkat kualitas.</string>
     <string name="offload">Offload perangkat keras ADSP</string>
     <string name="offload_hint">Gunakan DSP audio untuk pengkodean.</string>
+    <string name="offload_hint_disabled">Offload perangkat keras A2DP Bluetooth dinonaktifkan. Periksa Opsi pengembang.</string>
+    <string name="offload_hint_unsupported">Perangkat ini tidak mendukung offload perangkat keras A2DP.</string>
+    <string name="offload_disabled">Offload dinonaktifkan. Setelan Anda tetap tersimpan.</string>
+    <string name="offload_unsupported">Perangkat ini tidak mendukung offload untuk codec ini.</string>
     <string name="offload_hd">Memerlukan aptX HD yang sudah dibuka kuncinya.</string>
     <string name="offload_aac">Tambahkan AAC ke daftar offload.</string>
     <string name="offload_ldac">Untuk perangkat Galaxy Snapdragon, termasuk seri S23–S26. Teruji pada Galaxy S26 Ultra. HAL bawaan hanya menerima HIGH. Patch LDAC Companion mengaktifkan HIGH / MID / LOW / ABR. Jika HAL bawaan menolak pilihan, Bluetooth akan mencoba lagi dengan HIGH. Matikan jika audio putus-putus atau hening.</string>

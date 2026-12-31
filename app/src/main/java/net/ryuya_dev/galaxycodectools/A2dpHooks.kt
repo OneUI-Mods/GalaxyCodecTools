@@ -459,16 +459,21 @@ internal data class BluetoothConfiguration private constructor(
     val qualcommBluetooth: Boolean,
     val adaptiveCompanion: Boolean,
     val sbcXqOffloadCompanion: Boolean,
+    val offloadCapabilities: A2dpOffloadCapabilities,
 ) {
     constructor(requested: CodecSettings, props: Map<String, String>) : this(
         requested, SnapdragonGuard.hasQualcommBluetooth(props),
         SnapdragonGuard.aptxAdaptiveCompanionActive(props), SnapdragonGuard.sbcXqOffloadCompanionActive(props),
+        SnapdragonGuard.a2dpOffloadCapabilities(props, propsReported = true),
     )
 
-    // 保存済みの希望値はそのまま残し、無線に依存する項目だけを適用時に制限する。
+    // 診断用の要求値は保持し、アプリの起動を待たずに端末の対応範囲で適用する。
     val native = requested.copy(
         unlockAptxAdaptive = requested.unlockAptxAdaptive && adaptiveCompanion,
         ultraLowLatencyMode = requested.ultraLowLatencyMode && qualcommBluetooth,
+        offloadAptxHd = requested.offloadAptxHd && offloadCapabilities.supportsCodec("aptxhd"),
+        offloadAac = requested.offloadAac && offloadCapabilities.supportsCodec("aac"),
+        offloadLdac = requested.offloadLdac && offloadCapabilities.supportsCodec("ldac"),
         sbcXqOffloadSupported = false,
     )
 

@@ -272,6 +272,10 @@
     <string name="offload_ldac_summary">適用於 Snapdragon Galaxy 裝置。安裝 Companion 即可啟用所有音質等級。</string>
     <string name="offload">ADSP 硬體卸載</string>
     <string name="offload_hint">使用音訊 DSP 進行編碼。</string>
+    <string name="offload_hint_disabled">藍牙 A2DP 硬體卸載已停用。請檢查開發人員選項。</string>
+    <string name="offload_hint_unsupported">此裝置不支援 A2DP 硬體卸載。</string>
+    <string name="offload_disabled">硬體卸載已停用，原有設定會保留。</string>
+    <string name="offload_unsupported">此裝置不支援此編解碼器的硬體卸載。</string>
     <string name="offload_hd">需先解鎖 aptX HD。</string>
     <string name="offload_aac">將 AAC 加入卸載清單。</string>
     <string name="offload_ldac">適用於包含 S23–S26 系列在內的 Snapdragon Galaxy 裝置，已於 Galaxy S26 Ultra 實測通過。原廠 HAL 僅接受 HIGH；Companion LDAC 修補可啟用 HIGH / MID / LOW / ABR。若原廠 HAL 拒絕所選模式，藍牙會自動以 HIGH 重試。如發生斷音或無聲，請關閉此選項。</string>
