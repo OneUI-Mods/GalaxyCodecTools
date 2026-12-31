@@ -128,6 +128,21 @@ internal class CodecSummaries(supported: String, priorities: String, offloading:
         if (types.isNotBlank()) supported = types
     }
 
+    // 探索完了前に保存した一覧を名前で補正する。優先度とオフロードの番号は変更しない。
+    @Synchronized fun reconcileSupportedIndexes(hasLhdcv5: Boolean) {
+        supported = supported.split(',').joinToString(",") { entry ->
+            val index = entry.substringBefore('=').toIntOrNull() ?: return@joinToString entry
+            val name = entry.substringAfter('=', "")
+            val type = SettingsCodecListPolicy.codecIndex(-1, name, !hasLhdcv5)
+            val corrected = when {
+                (index == 7 || index == 11) && (type == 7 || type == 11) -> type
+                index in 7..9 && type in 8..9 -> if (hasLhdcv5) type else type - 1
+                else -> index
+            }
+            if (corrected == index) entry else "$corrected=$name"
+        }
+    }
+
     // 初期化時の引数は確定値なので、空配列でも前回のオフロード対象などを残さない。
     @Synchronized fun recordInit(priorities: String, offloading: String, fallback: () -> String) {
         initialized = true
@@ -1018,7 +1033,9 @@ internal class A2dpHooks(
         // 初回の configure で常設フックが揃う場合があるので、登録後の状態で経路を確定する。
         val dynamicOffloadGate = hasSbcXqDynamicOffloadGate(status)
         val sbcXqRouteReady = canNegotiateSbcXq(summaries.offloading, dynamicOffloadGate)
-        val hasLhdcv5 = CodecPolicy.hasLhdcv5Gate(status)
+        val measuredGate = CodecPolicy.measuredLhdcv5Gate(status)
+        measuredGate?.let(summaries::reconcileSupportedIndexes)
+        val hasLhdcv5 = measuredGate == true
         val swReady = CodecPolicy.lhdcv5SoftwareReady(status)
         // 認識できなかったネイティブ経路に Java 側から新しい設定を渡さない。
         val effectiveSettings = if (!status.contains("is_supported=1")) disabled else next.copy(
@@ -1083,6 +1100,9 @@ internal class A2dpHooks(
         }
         return true
     }
+
+    private fun nativeLhdcv5Supported(status: String = nativeStatus()): Boolean =
+        CodecPolicy.measuredLhdcv5Gate(status) ?: settings.lhdcv5Supported
 
     private fun nativeStatus(): String {
         val status = bridge.status()
@@ -1376,7 +1396,7 @@ internal class A2dpHooks(
             }
             if (getter != null) runCatching {
                 getter.isAccessible = true
-                CodecCompat.types(getter.invoke(chain.thisObject), settings.lhdcv5Supported)
+                CodecCompat.types(getter.invoke(chain.thisObject), nativeLhdcv5Supported())
             }.getOrNull()?.let(summaries::recordSupported)
             context.diagnostic("A2dpNativeInterface.init",
                 "priorities=${summaries.priorities} offload=${summaries.offloading} supported=${summaries.supported}")
@@ -1384,7 +1404,7 @@ internal class A2dpHooks(
             result
         }
         registerNative(resolver, sourceOwner, "getSupportedCodecTypes", sync = true) { _, _, result ->
-            summaries.recordSupported(CodecCompat.types(result, settings.lhdcv5Supported))
+            summaries.recordSupported(CodecCompat.types(result, nativeLhdcv5Supported()))
             publish()
             result
         }

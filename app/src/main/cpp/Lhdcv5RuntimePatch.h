@@ -16,7 +16,8 @@ struct Lhdcv5OverflowChecks {
 };
 
 struct Lhdcv5SehSetupCodecPatch {
-  std::array<Lhdcv5Instruction, 5> instructions{};
+  std::array<Lhdcv5Instruction, 7> instructions{};
+  size_t count{};
   Address unknownPc{}, failPc{}, swPc{};
   unsigned fileReg{};
   bool conflict{};

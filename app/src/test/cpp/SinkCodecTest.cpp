@@ -1,8 +1,21 @@
+#include <cassert>
+#include <sys/mman.h>
+
+// ホストではテスト用の配列に命令を書き込むだけなので、実行権限は要求しない。
+static unsigned protectionCalls{};
+static int protectTestPage(void *, size_t, int mode) {
+  const bool writing = protectionCalls++ % 2 == 0;
+  assert(mode == (PROT_READ | PROT_EXEC | (writing ? PROT_WRITE : 0)));
+  return 0;
+}
+
 // 内部のフックを直接呼び、実機やフック用ライブラリを使わずに委譲を確認する。
+#define mprotect protectTestPage
 #include "BluetoothCodecHook.cpp"
+#undef mprotect
+#include "Lhdcv5PatchFixture.h"
 #include "LeAudioVoipContext.h"
 #include <array>
-#include <cassert>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -1172,6 +1185,7 @@ void clearVendorHooks() {
   originalRtp = nullptr;
   originalVendorCodecTypeEquals = originalA2dpCodecEquals = nullptr;
   originalHeader = nullptr;
+  originalPacketTimestamp = nullptr;
   originalEncoder = nullptr;
   originalAdjust = nullptr;
   originalName = nullptr;
@@ -1518,7 +1532,7 @@ void checkSourcePatchTransaction() {
 }
 
 void checkAptxLlHooks() {
-  static std::array<bool, 20> hooked{};
+  static std::array<bool, 21> hooked{};
   static Address failAt{};
   installHook = [](void *entry, void *, void **backup) {
     auto address = reinterpret_cast<Address>(entry);
@@ -1584,10 +1598,15 @@ void checkAptxLlHooks() {
   failAt = 17;
   installSoftwareCodecHooks(adaptive);
   assert(!count() && !originalIndex && !originalVendorInitCodecConfig && llFailRc == -7);
+  adaptive.a2dpGetPacketTimestamp = failAt = 20;
+  installSoftwareCodecHooks(adaptive);
+  assert(!count() && !originalIndex && !originalPacketTimestamp && llFailRc == -7);
+  assert(std::string_view(llFailStep.load()) == "a2dpGetPacketTimestamp");
   failAt = 0;
   image.executable[0] = {};
   installSoftwareCodecHooks(adaptive);
-  assert(!count() && !originalIndex && !aptxLlReady && !sourceLoopPatched);
+  assert(!count() && !originalIndex && !originalPacketTimestamp && !aptxLlReady && !sourceLoopPatched);
+  adaptive.a2dpGetPacketTimestamp = 0;
   image.executable[0] = {pc, pc + 4};
   protects = 0;
   assert(patchSourceLoop(image, targets, protect) && code == targets.inlineSourceLoopReplacement);
@@ -1700,8 +1719,9 @@ void checkAptxLlHooks() {
   protects = 0;
   sourceLoopPatched = false;
   assert(patchSourceLoop(image, targets, protect) && code == 0x7100327f);
+  adaptive.a2dpGetPacketTimestamp = 20;
   attemptPlaybackHooks();
-  assert(count() == 15 && lhdcv5SwReady && lhdcv5SwEnabled() && !llEnabled());
+  assert(count() == 16 && hooked[20] && originalPacketTimestamp && lhdcv5SwReady && lhdcv5SwEnabled() && !llEnabled());
   assert(supported(11) && !supported(10) && !supported(7));
   assert(!createCodec(10, 3501));
   Lhdcv5Info sw{};
@@ -1723,15 +1743,59 @@ void checkAptxLlHooks() {
   });
   auto software = createCodec(11, 5002);
   assert(software);
-  ::operator delete(software);
   readStatus();
   assert(status.find("lhdcv5_sw_ready=1;lhdcv5_sw_enabled=1;lhdcv5_sw_hits=1;") != status.npos);
   assert(status.find("lhdcv5_sw_init_hits=1;lhdcv5_sw_enc_hits=1;") != status.npos);
   assert(status.find("lhdcv5_sw_create_fail=0;") != status.npos);
   configure(true);
-  assert(llEnabled() && lhdcv5SwEnabled() && count() == 15);
+  assert(llEnabled() && lhdcv5SwEnabled() && count() == 16);
+  static unsigned delegated{};
+  originalPacketTimestamp = [](Info, const uint8_t *, uint32_t *timestamp) {
+    ++delegated;
+    *timestamp = 42;
+    return false;
+  };
+  const uint8_t data[]{0xff, 0x78, 0x56, 0x34, 0x12, 0x9a};
+  uint32_t timestamp{};
+  for (Info codecInfo : {Info(bytes), Info(info)}) {
+    assert(!a2dpGetPacketTimestampHook(codecInfo, nullptr, &timestamp));
+    assert(!a2dpGetPacketTimestampHook(codecInfo, data, nullptr));
+    timestamp = 0;
+    assert(a2dpGetPacketTimestampHook(codecInfo, data + 1, &timestamp) && timestamp == 0x12345678);
+  }
+  assert(!delegated && lhdcv5SwTsHits == 1 && aptxLlTsHits == 1);
+  assert(!a2dpGetPacketTimestampHook(aac.data(), data, &timestamp) && delegated == 1 && timestamp == 42);
+  image.baseAddress = 1;
+  readStatus();
+  const auto playback = status.find(";rva_offload_rsp=");
+  const auto timestampFields = status.find("rva_pkt_ts=0x13;rva_vendor_enc=0x6;"
+      "lhdcv5_sw_enc_init_hits=0;lhdcv5_sw_send_hits=0;lhdcv5_sw_ts_hits=1;lhdcv5_sw_hdr_hits=0;"
+      "lhdcv5_sw_enc_mtu=0;lhdcv5_sw_enc_err=none;aptx_ll_ts_hits=1;");
+  assert(timestampFields != status.npos && timestampFields > playback);
+  // 実エンコーダーの最初のパケットを時刻取得からヘッダ生成まで通す。
+  const EncoderPeerParams peer{0, true, true, 1000};
+  const auto encoder = lhdcv5SwEncoder();
+  encoder->encoder_init(&peer, software, [](uint8_t *pcm, uint32_t size) {
+    std::memset(pcm, 0, size);
+    return size;
+  }, [](BtHdr *packet, size_t, uint32_t) {
+    const auto codecInfo = lhdcv5SwSourceCaps().data();
+    uint32_t packetTime = UINT32_MAX;
+    assert(a2dpGetPacketTimestampHook(codecInfo, packet->data, &packetTime) && !packetTime);
+    assert(buildHeader(codecInfo, packet, packet->layer_specific));
+    assert(packet->data[packet->offset] == packet->layer_specific && !packet->data[packet->offset + 1]);
+    std::free(packet);
+    return false;
+  });
+  encoder->send_frames(0);
+  encoder->encoder_cleanup();
+  ::operator delete(software);
+  readStatus();
+  assert(status.find("lhdcv5_sw_enc_init_hits=1;lhdcv5_sw_send_hits=1;lhdcv5_sw_ts_hits=2;lhdcv5_sw_hdr_hits=1;"
+                     "lhdcv5_sw_enc_mtu=1000;lhdcv5_sw_enc_err=none;aptx_ll_ts_hits=1;") != status.npos);
   targets.hasLhdcv5Gate = true;
   assert(!lhdcv5SwEnabled() && !swInfo(bytes));
+  assert(!a2dpGetPacketTimestampHook(bytes, data, &timestamp) && delegated == 2);
   targets.hasLhdcv5Gate = false;
   beta(false);
   assert(llEnabled() && !lhdcv5SwEnabled() && !createCodec(11, 5002));
@@ -2524,13 +2588,16 @@ void checkGenericDisableCurrentCodec() {
 void checkLhdcv5Deferral() {
   image = {};
   targets = {};
+  unlockAptxLl = unlockLhdcv5Beta = lhdcv5HalExamined = false;
   ready = masterEnabled = unlockLhdcv5 = true;
+  attemptLhdcv5SehSetupCodecPatch();
   attemptLhdcv5RuntimePatches();
-  assert(!lhdcv5Examined);
+  assert(!lhdcv5Examined && !lhdcv5HalExamined);
   targets.hasLhdcv5Gate = true;
   unlockLhdcv5 = false;
+  attemptLhdcv5SehSetupCodecPatch();
   attemptLhdcv5RuntimePatches();
-  assert(!lhdcv5Examined);
+  assert(!lhdcv5Examined && !lhdcv5HalExamined);
   unlockLhdcv5 = true;
   auto build = +[](uint8_t **end, const void *cfg) {
     const auto bytes = static_cast<Info>(cfg);
@@ -2543,11 +2610,12 @@ void checkLhdcv5Deferral() {
   };
   uint8_t config[]{7, 13, 0, 0xff, 0x3a, 5, 0, 0, 0x35, 0x4c, 0x10, 2, 1, 1, 0};
   for (int mode = 0; mode < 3; ++mode) {
-    lhdcv5Examined = lhdcv5EnqExamined = false;
+    lhdcv5Examined = lhdcv5EnqExamined = lhdcv5HalExamined = false;
     originalAvdtBld = mode == 0 ? build : nullptr;
     originalAvdtPrs = mode == 1 ? parse : nullptr;
+    attemptLhdcv5SehSetupCodecPatch();
     attemptLhdcv5RuntimePatches();
-    assert(lhdcv5Examined && lhdcv5EnqExamined == (mode == 2));
+    assert(lhdcv5HalExamined && lhdcv5Examined && lhdcv5EnqExamined == (mode == 2));
     if (mode != 2) {
       readStatus();
       assert(status.find("lhdcv5_ovf_found=0;lhdcv5_ovf_patched=0;lhdcv5_ovf_err=not_found;"
@@ -2586,9 +2654,59 @@ void checkLhdcv5Deferral() {
            std::strstr(events.data(), "LHDCV5_ENQ ok=0"));
     recordEvent("TEST", "once");
     const auto before = nativeEvents.read();
+    attemptLhdcv5SehSetupCodecPatch();
     attemptLhdcv5RuntimePatches();
     attemptLhdcv5EnqueuePatch();
     assert(before == nativeEvents.read());
+  }
+}
+
+void checkLegacySehSetupCodec() {
+  using Fixture = codec::test::Lhdcv5PatchFixture;
+  const auto configure = Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure;
+  const auto beta = Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureLhdcv5Beta;
+  const auto lowLatency = Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxLl;
+  installHook = [](void *, void *, void **backup) {
+    *backup = reinterpret_cast<void *>(stockSupport);
+    return 0;
+  };
+  removeHook = [](void *) { return 0; };
+  enum class Order { MasterFirst, CodecFirst, BeforeCore };
+  for (auto enable : {beta, lowLatency}) for (auto order : {Order::MasterFirst, Order::CodecFirst, Order::BeforeCore}) {
+    protectionCalls = 0;
+    alignas(4096) Fixture fixture;
+    fixture.setup(400, 25, false);
+    fixture.code[100] = 0x7100267f;
+    image = fixture.image();
+    targets = {.supported = 29, .create = 30, .inlineSourceLoopPatch = fixture.pc(100),
+               .inlineSourceLoopOriginal = fixture.code[100], .inlineSourceLoopReplacement = 0x7100327f,
+               .sinkSbcIndex = 12};
+    adaptive = playbackTargets();
+    adaptive.aptxAdFoundMask = AptxAdaptiveTargets::llRequired;
+    adaptive.a2dpGetPacketTimestamp = 20;
+    clearVendorHooks();
+    ready = order != Order::BeforeCore;
+    examined = playbackScanned = standardExamined = true;
+    lhdcv5HalExamined = lhdcv5HalOk = lhdcv5Examined = lhdcv5EnqExamined = false;
+    aptxLlExamined = aptxLlReady = lhdcv5SwReady = sourceLoopPatched = false;
+    unlockAptxLl = unlockLhdcv5Beta = unlockAptxAdaptive = false;
+    configure(nullptr, nullptr, order != Order::CodecFirst, false, false, false, false, 4501, false);
+    enable(nullptr, nullptr, true);
+    if (order == Order::CodecFirst) {
+      assert(!lhdcv5HalExamined && !aptxLlExamined);
+      configure(nullptr, nullptr, true, false, false, false, false, 4501, false);
+    } else if (order == Order::BeforeCore) {
+      assert(!lhdcv5HalExamined && !aptxLlExamined);
+      installTargets();
+    }
+    assert(lhdcv5SwEnabled() == (enable == beta) && llEnabled() == (enable == lowLatency));
+    assert(lhdcv5HalExamined && lhdcv5HalOk && !lhdcv5Examined && !lhdcv5EnqExamined);
+    assert(fixture.code[400] == 0x51002908 && fixture.code[405] == codec::test::branch(45));
+    readStatus();
+    assert(status.find("lhdcv5_hal_ok=1;lhdcv5_hal_err=none;") != status.npos);
+    attempt();
+    assert(lhdcv5HalOk && protectionCalls == 4);
+    image = {};
   }
 }
 
@@ -2701,4 +2819,5 @@ int main() {
   checkSbcXqHooks();
   checkGenericDisableCurrentCodec();
   checkLhdcv5Deferral();
+  checkLegacySehSetupCodec();
 }

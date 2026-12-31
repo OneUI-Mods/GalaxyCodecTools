@@ -119,6 +119,7 @@ struct AptxAdaptiveTargets {
   Address codecName{}, getTrackSampleRate{}, getTrackBitsPerSample{}, getTrackChannelCount{};
   Address a2dpCodecToHalConfig{}, btaAvVendorOffloadStart{};
   Address vendorInitCodecConfig{}, a2dpCodecEquals{};
+  Address a2dpGetPacketTimestamp{};
   Address avdtMsgPrsCfg{}, avdtMsgBldCfg{};
   Address avdtSetconfigRej{}, avdtSetconfigRsp{};
   Address btmVendorSpecificCommand{};

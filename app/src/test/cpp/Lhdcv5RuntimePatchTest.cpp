@@ -1,4 +1,4 @@
-#include "Lhdcv5RuntimePatch.h"
+#include "Lhdcv5PatchFixture.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
@@ -17,41 +17,10 @@ constexpr uint32_t subs = 0x6b080108;
 constexpr uint32_t cmpSxtw = 0xeb2ac15f;
 constexpr uint32_t cmp = 0x6b14027f;
 
-uint32_t cond(int delta, unsigned condition) {
-  return 0x54000000 | ((uint32_t(delta) & 0x7ffff) << 5) | condition;
-}
+using codec::test::branch;
+using codec::test::cond;
 
-uint32_t branch(int delta) { return 0x14000000 | (uint32_t(delta) & 0x3ffffff); }
-
-struct Fixture {
-  uint32_t code[2048]{};
-  char data[4096]{};
-  size_t used{};
-
-  Address pc(int i) const { return reinterpret_cast<Address>(code + i); }
-  Image image() const {
-    Image im{};
-    im.executable[0] = im.readable[0] = {pc(0), pc(2048)};
-    im.constants[0] = im.readable[1] = {reinterpret_cast<Address>(data), reinterpret_cast<Address>(data + used)};
-    return im;
-  }
-  Address store(const void *bytes, size_t size) {
-    assert(used + size <= sizeof(data));
-    auto *dest = data + used;
-    std::memcpy(dest, bytes, size);
-    used += size;
-    return reinterpret_cast<Address>(dest);
-  }
-  void pair(int i, unsigned reg, Address address) {
-    const auto pages = uint32_t((address >> 12) - (pc(i) >> 12));
-    code[i] = 0x90000000 | ((pages & 3) << 29) | (((pages >> 2) & 0x7ffff) << 5) | reg;
-    code[i + 1] = 0x91000000 | ((address & 4095) << 10) | (reg << 5) | reg;
-  }
-  Address text(int i, const char *s, unsigned reg = 8) {
-    const auto address = store(s, std::strlen(s) + 1);
-    pair(i, reg, address);
-    return address;
-  }
+struct Fixture : codec::test::Lhdcv5PatchFixture {
   void thunk(int i, int kind) {
     constexpr const char *names[]{"add", "subtract", "multiply", "negate"};
     const auto s = std::string("attempt to ") + names[kind] + " with overflow";
@@ -73,24 +42,6 @@ struct Fixture {
   void check(int i, int block, uint32_t flags = adds, unsigned condition = 6) {
     code[i - 1] = flags;
     code[i] = cond(block - i, condition);
-  }
-  Address setup(int i, unsigned fileReg) {
-    code[i - 20] = 0x7100191f;
-    code[i - 19] = cond(10, 0);
-    code[i - 18] = 0x7100211f;
-    code[i - 17] = cond(17, 1);
-    code[i] = 0x52803088;
-    const auto file = text(i + 1,
-        "packages/modules/Bluetooth/system/audio_hal_interface/seh_aidl/a2dp/a2dp_encoding_aidl.cc", 9);
-    text(i + 5, "Unknown codec_type={}", 3);
-    code[i + 25] = branch(-65);
-    code[i - 40] = 0x94000001;
-    text(i - 35, "Failed to get SehCodecConfiguration", 3);
-    code[i + 50] = 0x52805768;
-    text(i + 51, "setup_codec", 12);
-    text(i + 54, "Switching BluetoothAudio HAL to Software", 3);
-    code[i + 58] = 0xa90783e0 | (12 << 10) | fileReg;
-    return file;
   }
   void enqueue(int i) {
     text(i - 5, "btif_a2dp_source_enqueue_callback", 22);
@@ -208,12 +159,15 @@ void checkRollback() {
   for (size_t i = 0; i < 3; ++i) assert(!writable[i] && memory[i * size / 4] == nop);
 }
 
-void checkHal() {
+void checkHal(bool stockLhdc, bool legacyPath = false) {
   Fixture f;
-  const auto file = f.setup(400, 25);
+  const auto file = f.setup(400, 25, stockLhdc, legacyPath);
+  const int count = stockLhdc ? 7 : 6;
+  const int message = 400 + count;
   const auto im = f.image();
   const auto hal = findLhdcv5SehSetupCodecPatch(im);
   assert(hal.unknownPc == f.pc(400) && hal.fileReg == 25 && hal.failPc == f.pc(361) && hal.swPc == f.pc(450));
+  assert(hal.count == size_t(count));
   const auto store = f.code[458];
   for (const auto op : {nop, store - 7, store + 4, store ^ 0x400, store ^ 0x20}) {
     f.code[458] = op;
@@ -227,25 +181,56 @@ void checkHal() {
     f.code[300] = op;
     assert(!findLhdcv5SehSetupCodecPatch(im).unknownPc);
   }
+  f.code[300] = branch(100 + count - 1);
+  assert(!findLhdcv5SehSetupCodecPatch(im).unknownPc);
+  f.code[300] = branch(100 + count);
+  assert(findLhdcv5SehSetupCodecPatch(im).unknownPc == hal.unknownPc);
   f.code[300] = branch(100);
-  for (auto i : {360, 365, 380, 381, 382, 383, 400, 401, 405, 425, 450, 451, 454}) {
+  // エラー文字列への参照が一命令でも上書き範囲に入る場合は除外する。
+  const auto originalMessage = f.code[message];
+  f.text(message - 1, "Unknown codec_type={}", 3);
+  assert(!findLhdcv5SehSetupCodecPatch(f.image()).unknownPc);
+  f.code[message - 1] = 0;
+  f.code[message] = originalMessage;
+  for (auto i : {360, 365, 380, 381, 382, 383, 400, 401, message, 425, 450, 451, 454}) {
     const auto original = f.code[i];
     f.code[i] = nop;
     assert(!findLhdcv5SehSetupCodecPatch(im).unknownPc);
     f.code[i] = original;
   }
-  f.setup(1100, 24);
+  f.setup(1100, 24, !stockLhdc);
   assert(findLhdcv5SehSetupCodecPatch(f.image()).conflict);
-  f.code[404] = adds;
+  auto invalid = hal;
+  for (auto length : {size_t{0}, hal.instructions.size() + 1}) {
+    invalid.count = length;
+    assert(applyLhdcv5SehSetupCodecPatch(im, invalid, allow));
+  }
+  // 最後の命令で競合した場合に先行する変更だけが元に戻ることを確かめる。
+  const int last = message - 1;
+  f.code[last] = adds;
   assert(std::string_view(applyLhdcv5SehSetupCodecPatch(im, hal, allow)) == "changed");
-  for (int i = 0; i < 4; ++i) assert(f.code[400 + i] == hal.instructions[i].original);
-  assert(f.code[404] == adds);
-  f.code[404] = hal.instructions[4].original;
+  for (int i = 0; i < count - 1; ++i) assert(f.code[400 + i] == hal.instructions[i].original);
+  assert(f.code[last] == adds);
+  f.code[last] = hal.instructions[count - 1].original;
   assert(!applyLhdcv5SehSetupCodecPatch(im, hal, allow));
-  assert(f.code[400] == 0x71001d1f && f.code[401] == cond(-40, 1) && f.code[404] == branch(46));
-  const auto page = f.code[402], add = f.code[403];
-  f.pair(402, 25, file);
-  assert(page == f.code[402] && add == f.code[403]);
+  assert(f.code[message] == originalMessage && f.code[last] == branch(450 - last));
+  if (stockLhdc) {
+    assert(f.code[400] == 0x71001d1f && f.code[401] == cond(3, 0));
+    assert(f.code[402] == 0x7100291f && f.code[403] == cond(361 - 403, 1));
+  } else {
+    assert(f.code[400] == 0x51002908 && f.code[401] == 0x7100051f);
+    assert(f.code[402] == cond(361 - 402, 8));
+  }
+  const auto page = f.code[last - 2], add = f.code[last - 1];
+  f.pair(last - 2, 25, file);
+  assert(page == f.code[last - 2] && add == f.code[last - 1]);
+  // 比較命令の即値から各コーデックの分岐条件を再現する。
+  const auto immediate = [&](int i) { return (f.code[i] >> 10) & 0xfff; };
+  for (unsigned type = 0; type <= 255; ++type) {
+    const bool software = stockLhdc ? type == immediate(400) || type == immediate(402)
+                                    : type - immediate(400) <= immediate(401);
+    assert(software == (type == 10 || type == (stockLhdc ? 7u : 11u)));
+  }
 }
 
 void checkEnqueue() {
@@ -335,7 +320,7 @@ void checkSnapdragonImage(const char *path) {
   std::fprintf(stderr, "LHDCV5_OVF=%zu LHDCV5_HAL=0x%zx fileReg=%u LHDCV5_ENQ=0x%zx\n",
                checks.count, size_t(im.rva(hal.unknownPc)), hal.fileReg, size_t(im.rva(enq.instruction.pc)));
   assert(!checks.overflowed && !checks.conflict && checks.count == 179);
-  assert(!hal.conflict && im.rva(hal.unknownPc) == 0x856898 && hal.fileReg == 24);
+  assert(!hal.conflict && hal.count == 7 && im.rva(hal.unknownPc) == 0x856898 && hal.fileReg == 24);
   assert(im.rva(hal.swPc) == 0x856b28 && im.rva(hal.failPc) == 0x8564d4);
   assert(!enq.conflict && im.rva(enq.instruction.pc) == 0x6931d0);
 }
@@ -348,6 +333,8 @@ int main(int argc, char **argv) {
   }
   checkOverflow();
   checkRollback();
-  checkHal();
+  checkHal(true);
+  checkHal(false);
+  checkHal(false, true);
   checkEnqueue();
 }

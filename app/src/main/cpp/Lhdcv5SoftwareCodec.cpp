@@ -184,21 +184,32 @@ void cleanup() {
   std::lock_guard lock(encoderMutex);
   closeEncoder();
 }
-void encoderError() {
+void encoderError(const char *reason) {
   closeEncoder();
   std::lock_guard lock(diagMutex);
   ++diag.encoderFailures;
+  diag.lastError = reason;
 }
 
 void startEncoder() {
   auto &e = encoder;
-  if (lhdcv5BT_get_handle(LHDC_VERSION_1, &e.handle) ||
-      lhdcv5BT_init_encoder(e.handle, e.rate, e.depth, e.quality, e.mtu - headerSize, e.interval, 0) ||
-      lhdcv5BT_set_max_bitrate(e.handle, e.ceiling) || lhdcv5BT_set_min_bitrate(e.handle, e.floor) ||
-      lhdcv5BT_set_bitrate(e.handle, e.quality) || lhdcv5BT_get_block_Size(e.handle, &e.samples) ||
-      !e.samples || e.samples > 960) encoderError();
+  if (lhdcv5BT_get_handle(LHDC_VERSION_1, &e.handle) || !e.handle) return encoderError("handle");
+  if (lhdcv5BT_init_encoder(e.handle, e.rate, e.depth, e.quality, e.mtu - headerSize, e.interval, 0))
+    return encoderError("init");
+  if (lhdcv5BT_set_max_bitrate(e.handle, e.ceiling)) return encoderError("max_br");
+  if (lhdcv5BT_set_min_bitrate(e.handle, e.floor)) return encoderError("min_br");
+  if (lhdcv5BT_set_bitrate(e.handle, e.quality)) return encoderError("set_br");
+  if (lhdcv5BT_get_block_Size(e.handle, &e.samples) || !e.samples || e.samples > 960)
+    return encoderError("block");
+  std::lock_guard lock(diagMutex);
+  diag.lastError = "none";
 }
 void encoderInit(const EncoderPeerParams *peer, void *self, SourceRead read, SourceEnqueue enqueue) {
+  {
+    std::lock_guard lock(diagMutex);
+    ++diag.encoderInitHits;
+    diag.lastMtu = peer ? int(peer->mtu) : -1;
+  }
   Lhdcv5Info info{};
   unsigned quality = 9;
   if (self && layout.valid()) {
@@ -212,8 +223,9 @@ void encoderInit(const EncoderPeerParams *peer, void *self, SourceRead read, Sou
   }
   std::lock_guard lock(encoderMutex);
   closeEncoder();
-  if (!peer || !read || !enqueue || !validConfig(info.data()) || peer->mtu < LHDC_MTU_MIN + headerSize)
-    return encoderError();
+  if (!peer || !self || !read || !enqueue) return encoderError("bad_args");
+  if (!validConfig(info.data())) return encoderError("bad_info");
+  if (peer->mtu < LHDC_MTU_MIN + headerSize) return encoderError("bad_mtu");
   auto &e = encoder;
   e.owner = self;
   e.format = info;
@@ -265,6 +277,10 @@ void queueLength(size_t length) {
 }
 
 void sendFrames(uint64_t nowUs) {
+  {
+    std::lock_guard lock(diagMutex);
+    ++diag.sendHits;
+  }
   // 読み出し中や送信中の再入で、同じ時間分の PCM を二重に消費しない。
   static std::atomic_flag sending;
   if (sending.test_and_set()) return;
@@ -291,7 +307,7 @@ void sendFrames(uint64_t nowUs) {
         startEncoder();
         if (!e.handle) return;
       } else if (lhdcv5BT_set_bitrate(e.handle, e.quality)) {
-        return encoderError();
+        return encoderError("set_br");
       }
     }
     std::unique_ptr<BtHdr, decltype(&std::free)> packet(static_cast<BtHdr *>(std::malloc(packetBytes)), std::free);
@@ -307,13 +323,15 @@ void sendFrames(uint64_t nowUs) {
     uint32_t written{}, frames{};
     if (lhdcv5BT_encode(e.handle, pcm.data(), size, packet->data + payloadOffset,
                         e.mtu - headerSize, &written, &frames) ||
-        written > e.mtu - headerSize || frames > 63 || bool(written) != bool(frames)) return encoderError();
+        written > e.mtu - headerSize || frames > 63 || bool(written) != bool(frames)) return encoderError("encode");
     if (!frames) continue;
     packet->event = 0;
     packet->offset = payloadOffset;
     packet->len = uint16_t(written);
-    packet->layer_specific = uint16_t((e.sequence++ << 8) | (frames << 2));
+    // Samsung はビット 8 で Dual Audio の送信先を選ぶ。連番は時刻の直後に退避する。
+    packet->layer_specific = uint16_t(frames << 2);
     std::memcpy(packet->data, &e.timestamp, sizeof(e.timestamp));
+    packet->data[4] = e.sequence++;
     e.timestamp += frames * e.samples;
     const auto bytes = e.pendingBytes;
     e.pendingBytes = 0;
@@ -393,7 +411,9 @@ bool buildLhdcv5Header(BtHdr *buffer, uint16_t frames) {
   buffer->offset -= headerSize;
   buffer->len += headerSize;
   buffer->data[buffer->offset] = uint8_t(frames);
-  buffer->data[buffer->offset + 1] = uint8_t(frames >> 8);
+  buffer->data[buffer->offset + 1] = buffer->data[4];
+  std::lock_guard lock(diagMutex);
+  ++diag.headerHits;
   return true;
 }
 Lhdcv5SwDiagSnapshot lhdcv5SwDiagSnapshot() {

@@ -20,6 +20,12 @@ class DiagnosticReportBuilderTest {
         assertEquals(setOf(8, 9, 11), snapshot.a2dpEvidence.supported)
         val entry = CodecCatalog.entries.first { it.index == 7 }
         assertEquals(CodecState.UNLOCKED_SW, CodecCatalog.state(entry, snapshot))
+        for (name in listOf("LHDC V5", "LHDCv5", "LHDC-V5")) {
+            val early = snapshot.copy(supportedCodecTypes = "7=$name,7=SSC")
+            assertEquals(setOf(8, 11), early.a2dpEvidence.supported)
+            assertFalse("lhdcv5_sw_bt_toggle_required" in DiagnosticReportBuilder.diagnosisHints(settings, early))
+            assertEquals(CodecState.UNLOCKED_SW, CodecCatalog.state(entry, early))
+        }
         val pending = snapshot.copy(supportedCodecTypes = "7=SSC")
         assertTrue("lhdcv5_sw_bt_toggle_required" in DiagnosticReportBuilder.diagnosisHints(settings, pending))
         assertEquals(CodecState.DISABLED, CodecCatalog.state(entry, pending))

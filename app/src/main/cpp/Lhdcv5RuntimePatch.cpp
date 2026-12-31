@@ -31,12 +31,15 @@ Address branchTarget(Address pc, uint32_t op) {
 }
 
 // 同じレジスタを使う隣接した ADRP と ADD だけを受け付ける。
-Address pairAddress(Address pc, unsigned reg) {
-  const auto page = word(pc), add = word(pc + 4);
+Address pairAddress(Address pc, unsigned reg, uint32_t page, uint32_t add) {
   if (reg == 31 || (page & 0x9f00001f) != (0x90000000 | reg) ||
       (add & 0xffc003ff) != (0x91000000 | (reg << 5) | reg)) return 0;
   const auto pages = signExtend(((page >> 3) & 0x1ffffc) | ((page >> 29) & 3), 21);
   return (pc & ~Address{4095}) + pages * 4096 + ((add >> 10) & 4095);
+}
+
+Address pairAddress(Address pc, unsigned reg) {
+  return pairAddress(pc, reg, word(pc), word(pc + 4));
 }
 
 bool matches(const Image &im, Address data, std::string_view text, bool terminated = true) {
@@ -198,12 +201,15 @@ unsigned setupFileRegister(const Image &im, Range code, Address swPc) {
 
 Lhdcv5SehSetupCodecPatch setupPatch(const Image &im, Range code, Address pc) {
   constexpr auto filePath = "packages/modules/Bluetooth/system/audio_hal_interface/seh_aidl/a2dp/a2dp_encoding_aidl.cc";
+  constexpr auto legacyFilePath = "packages/modules/Bluetooth/system/audio_hal_interface/seh_aidl/a2dp_encoding_aidl.cc";
+  const bool stockLhdc = word(pc + 8) == 0x7100211f;
+  const size_t count = stockLhdc ? 7 : 6;
   const auto unknown = branchTarget(pc + 12, word(pc + 12));
-  if (!code.contains(unknown, 20) || !movLine(word(unknown))) return {};
+  if (!code.contains(unknown, count * 4) || !movLine(word(unknown))) return {};
   const auto file = pairAddress(unknown + 4, 9);
-  if (!matches(im, file, filePath)) return {};
+  if (!matches(im, file, filePath) && !matches(im, file, legacyFilePath)) return {};
   const auto message = reference(im, code, unknown, unknown + 0x68, "Unknown codec_type={}");
-  if (!message) return {};
+  if (!message || unknown + count * 4 > message) return {};
   Address fail = 0;
   for (auto p = message + 8; p <= unknown + 0x68 && code.contains(p, 4); p += 4) {
     if ((word(p) & 0xfc000000) != b) continue;
@@ -229,25 +235,41 @@ Lhdcv5SehSetupCodecPatch setupPatch(const Image &im, Range code, Address pc) {
   // 既存の各入口は先頭の比較を通る必要がある。途中に直接飛ぶ経路があれば変更しない。
   for (auto p = std::max(code.start, pc - 0x300); p <= sw + 0x300 && code.contains(p, 4); p += 4) {
     const auto dest = branchTarget(p, word(p));
-    if (dest > unknown && dest <= unknown + 16) return {};
+    if (dest > unknown && dest < unknown + count * 4) return {};
   }
-  const auto pages = static_cast<uint32_t>((file >> 12) - ((unknown + 8) >> 12));
-  const uint32_t redirect[] = {
-      0x71001d1f,
-      0x54000001 | (uint32_t(((fail - (unknown + 4)) >> 2) & 0x7ffff) << 5),
-      0x90000000 | ((pages & 3) << 29) | (((pages >> 2) & 0x7ffff) << 5) | reg,
-      0x91000000 | (uint32_t(file & 4095) << 10) | (reg << 5) | reg,
-      b | uint32_t(((sw - (unknown + 16)) >> 2) & 0x3ffffff),
-  };
-  // 分岐の即値が表現範囲を超えて折り返す場合を除く。
-  if (branchTarget(unknown + 4, redirect[1]) != fail || branchTarget(unknown + 16, redirect[4]) != sw ||
-      ((unknown + 8) & ~Address{4095}) + signExtend(pages & 0x1fffff, 21) * 4096 != (file & ~Address{4095}))
-    return {};
   Lhdcv5SehSetupCodecPatch plan{.unknownPc = unknown, .failPc = fail, .swPc = sw, .fileReg = reg};
-  for (size_t i = 0; i < plan.instructions.size(); ++i) {
-    const auto p = unknown + 4 * i;
-    plan.instructions[i] = {p, word(p), redirect[i]};
+  const auto emit = [&](uint32_t op) {
+    const auto address = unknown + plan.count * 4;
+    plan.instructions[plan.count++] = {address, word(address), op};
+  };
+  // 分岐先とファイル名のアドレスは生成した命令から復元し、即値の折り返しを検出する。
+  const auto emitBranch = [&](uint32_t opcode, Address target) {
+    const auto address = unknown + plan.count * 4;
+    const auto delta = uint32_t((target - address) >> 2);
+    const auto op = opcode | (opcode == b ? delta & 0x3ffffff : (delta & 0x7ffff) << 5);
+    emit(op);
+    return branchTarget(address, op) == target;
+  };
+  const auto filePc = unknown + (count - 3) * 4;
+  if (stockLhdc) {
+    // One UI 9 は純正 LHDC V5（7）と aptX LL（10）だけをソフトウェアへ送る。
+    emit(0x71001d1f);
+    if (!emitBranch(0x54000000, filePc)) return {};
+    emit(0x7100291f);
+    if (!emitBranch(0x54000001, fail)) return {};
+  } else {
+    // One UI 7～8.5 は 10 を引いた符号なしの値で aptX LL（10）と LHDC V5 Beta（11）を選ぶ。
+    emit(0x51002908);
+    emit(0x7100051f);
+    if (!emitBranch(0x54000008, fail)) return {};
   }
+  const auto pages = uint32_t((file >> 12) - (filePc >> 12));
+  const auto page = 0x90000000 | ((pages & 3) << 29) | (((pages >> 2) & 0x7ffff) << 5) | reg;
+  const auto add = 0x91000000 | (uint32_t(file & 4095) << 10) | (reg << 5) | reg;
+  if (pairAddress(filePc, reg, page, add) != file) return {};
+  emit(page);
+  emit(add);
+  if (!emitBranch(b, sw) || plan.count != count) return {};
   return plan;
 }
 }
@@ -257,7 +279,8 @@ Lhdcv5SehSetupCodecPatch findLhdcv5SehSetupCodecPatch(const Image &im) {
   for (auto code : im.executable) {
     for (auto pc = code.start; code.contains(pc, 16); pc += 4) {
       if (word(pc) != 0x7100191f || (word(pc + 4) & 0xff00001f) != 0x54000000 ||
-          word(pc + 8) != 0x7100211f || (word(pc + 12) & 0xff00001f) != 0x54000001) continue;
+          (word(pc + 8) != 0x7100211f && word(pc + 8) != 0x71001d1f) ||
+          (word(pc + 12) & 0xff00001f) != 0x54000001) continue;
       const auto plan = setupPatch(im, code, pc);
       if (!plan.unknownPc) continue;
       if (result.unknownPc) return {.conflict = true};
@@ -389,8 +412,8 @@ const char *applyLhdcv5OverflowPatch(const Image &im, const Lhdcv5OverflowChecks
 const char *applyLhdcv5SehSetupCodecPatch(const Image &im, const Lhdcv5SehSetupCodecPatch &plan,
                                          Lhdcv5Protect protect) {
   if (plan.conflict) return "conflict";
-  if (!plan.unknownPc) return "not_found";
-  return apply(im, plan.instructions, protect);
+  if (!plan.unknownPc || !plan.count || plan.count > plan.instructions.size()) return "not_found";
+  return apply(im, {plan.instructions.data(), plan.count}, protect);
 }
 
 const char *applyLhdcv5EnqueueDualAudioPatch(const Image &im, const Lhdcv5EnqueueDualAudioPatch &plan,

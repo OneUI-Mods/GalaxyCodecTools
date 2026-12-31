@@ -5,6 +5,15 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class SettingsCodecListPolicyTest {
+    @Test fun lhdcNameFallbackFollowsTheFirmwareGeneration() {
+        for (name in listOf("LHDC V5", "LHDCv5", "lhdc-V5", " LHDC  V5 ")) {
+            assertEquals(11, SettingsCodecListPolicy.codecIndex(-1, name, lhdcV5Sw = true))
+            assertEquals(7, SettingsCodecListPolicy.codecIndex(-1, name, lhdcV5Sw = false))
+        }
+        assertEquals(8, SettingsCodecListPolicy.codecIndex(-1, "SSC", lhdcV5Sw = true))
+        assertEquals(-1, SettingsCodecListPolicy.codecIndex(-1, "LHDC", lhdcV5Sw = true))
+    }
+
     @Test fun softwareLhdcNeedsConfirmationAndRuntimeReadiness() {
         val flags = setOf("masterEnabled", "unlockLhdcv5Beta", "lhdcv5SwReady")
         for (absent in flags) assertEquals(false, DialogCodecTypes.read((flags - absent)::contains).lhdcV5Sw)

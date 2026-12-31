@@ -1819,6 +1819,20 @@ void checkAvdtScan() {
   assert(!scan().avdtMsgPrsCfg && scan().aptxAdConflictMask == (1u << 18));
 }
 
+void checkPacketTimestamp() {
+  Fixture f;
+  const auto start = f.next();
+  f.emit(paciasp);
+  f.reference("A2DP_GetPacketTimestamp");
+  f.reference("A2DP_GetPacketTimestamp");
+  auto result = resolveAptxAdaptive(f.image(), {});
+  assert(result.a2dpGetPacketTimestamp == start && !result.aptxAdFoundMask && !result.aptxAdConflictMask);
+  f.emit(paciasp);
+  f.reference("A2DP_GetPacketTimestamp");
+  result = resolveAptxAdaptive(f.image(), {});
+  assert(!result.a2dpGetPacketTimestamp && !result.aptxAdFoundMask && !result.aptxAdConflictMask);
+}
+
 void checkAdaptive() {
   Fixture f;
   std::array<Address, 11> slots{};
@@ -1969,7 +1983,7 @@ void checkAdaptive() {
   f.emit(0xd503201f);
   const auto channelTail = f.used;
   f.emit(tail(f.next(), channelHelper));
-  hd();
+  const auto timestamp = hd();
   const auto timestampLabel = f.bytes;
   f.reference("A2DP_GetPacketTimestamp");
   f.emit(tail(f.next(), channelHelper));
@@ -2046,6 +2060,7 @@ void checkAdaptive() {
   f.code[access] = f.code[sourceCall] = 0xd503201f;
   const auto software = resolveAptxAdaptive(image, legacyCore);
   assert(software.llComplete() && !software.complete() && !software.a2dpCodecToHalConfig);
+  assert(software.a2dpGetPacketTimestamp == timestamp);
   assert(!software.avdtMsgBldCfg && !software.avdtMsgPrsCfg && !software.btaAvVendorOffloadStart);
   image.executable[0].end = end;
   f.code[access] = 0xb9402008;
@@ -2128,6 +2143,7 @@ void checkAdaptive() {
   assert(t.vendorSourceCodecIndex == dispatch[0] && t.vendorUsesRtpHeader == dispatch[3]);
   assert(t.vendorIsSourceCodecValid == dispatch[1] && t.vendorIsPeerSinkCodecValid == dispatch[2]);
   assert(t.vendorBuildCodecHeader == dispatch[5] && t.vendorGetEncoderInterface == dispatch[6]);
+  assert(t.a2dpGetPacketTimestamp == timestamp);
   assert(t.vendorGetCodecBitForBigdata == dispatch[8] && t.codecName == name);
   assert(t.getTrackSampleRate == rate && t.getTrackBitsPerSample == depth);
   assert(t.getTrackChannelCount == channels && t.a2dpCodecToHalConfig == hal);
@@ -2172,6 +2188,7 @@ void checkAdaptive() {
   // ログを消して候補を競合させ、ビット深度の直後にある同一フレームの関数で絞り込む。
   f.strings[timestampLabel] = '_';
   t = scan();
+  assert(!t.a2dpGetPacketTimestamp);
   assert(t.complete() && t.getTrackChannelCount == channels); // 末尾分岐先だけで読む場合。
   f.code[channelByte] = 0x39405fe9;
   t = scan();
@@ -2445,5 +2462,6 @@ int main() {
   checkVendorTails();
   checkVendorFallbacks();
   checkAdaptiveSepAndEquals();
+  checkPacketTimestamp();
   checkAdaptive();
 }

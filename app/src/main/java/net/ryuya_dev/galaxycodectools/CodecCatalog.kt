@@ -45,8 +45,13 @@ internal data class CodecEvidence(
                 }
             fun pairs(text: String) = text.split(',').mapNotNull {
                 val key = it.substringBefore('=').toIntOrNull() ?: return@mapNotNull null
-                val displayIndex = if (legacy && key in 7..8) key + 1 else key
-                displayIndex to it.substringAfter('=', "")
+                val value = it.substringAfter('=', "")
+                val displayIndex = when {
+                    legacy && key == 7 && SettingsCodecListPolicy.codecIndex(-1, value, true) == 11 -> 11
+                    legacy && key in 7..8 -> key + 1
+                    else -> key
+                }
+                displayIndex to value
             }
             fun priorities(text: String) = pairs(text).mapNotNull { (key, value) ->
                 value.toIntOrNull()?.let { key to it }
@@ -54,7 +59,7 @@ internal data class CodecEvidence(
             val supported = pairs(snapshot.supportedCodecTypes).filter { (index, name) ->
                 (index != 5 || SettingsCodecListPolicy.codecIndex(-1, name) == 5) &&
                     (index != 10 || SettingsCodecListPolicy.codecIndex(-1, name) == 10) &&
-                    (index != 11 || (legacy && name.replace(" ", "").equals("LHDCV5", true)))
+                    (index != 11 || (legacy && SettingsCodecListPolicy.codecIndex(-1, name, true) == 11))
             }.map { it.first }.toSet()
             val priority = priorities(snapshot.prioritiesSummary)
             val offloaded = priorities(snapshot.offloadingSummary).filterValues { it > 0 }.keys

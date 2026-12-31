@@ -12,13 +12,20 @@ using Lhdcv5Info = std::array<uint8_t, avdtCodecSize>;
 
 struct Lhdcv5SwDiagSnapshot {
   uint64_t setPeerOk{}, setPeerFail{}, setConfigOk{}, setConfigFail{}, frames{}, encoderFailures{};
-  int rate{};
+  uint64_t encoderInitHits{}, sendHits{}, headerHits{};
+  int rate{}, lastMtu{};
+  const char *lastError{"none"};
 };
 
+// Samsung のピア情報は EDR フラグの前に独自の 4 バイトを持つ。
 struct EncoderPeerParams {
-  bool edr, supports3Mbps;
-  uint16_t mtu;
+  uint32_t reserved{};
+  bool edr{}, supports3Mbps{};
+  uint16_t mtu{};
 };
+static_assert(offsetof(EncoderPeerParams, edr) == 4 &&
+              offsetof(EncoderPeerParams, supports3Mbps) == 5 &&
+              offsetof(EncoderPeerParams, mtu) == 6);
 using SourceRead = uint32_t (*)(uint8_t *, uint32_t);
 using SourceEnqueue = bool (*)(BtHdr *, size_t, uint32_t);
 struct A2dpEncoderInterface {
@@ -31,7 +38,7 @@ struct A2dpEncoderInterface {
   void (*send_frames)(uint64_t);
   void (*set_transmit_queue_length)(size_t);
 };
-static_assert(sizeof(A2dpEncoderInterface) == 8 * sizeof(void *) && offsetof(EncoderPeerParams, mtu) == 2);
+static_assert(sizeof(A2dpEncoderInterface) == 8 * sizeof(void *));
 
 const Lhdcv5Info &lhdcv5SwSourceCaps();
 bool isLhdcv5CodecInfo(const uint8_t *info);

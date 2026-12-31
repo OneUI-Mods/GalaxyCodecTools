@@ -42,7 +42,8 @@ bool enqueue(BtHdr *buf, size_t count, uint32_t bytes) {
   std::memcpy(&timestamp, buf->data, 4);
   assert(timestamp == samples);
   const unsigned frames = (buf->layer_specific & 255) >> 2;
-  assert(frames && frames <= 4 && (buf->layer_specific >> 8) == (sequence++ & 255));
+  assert(frames && frames <= 4 && !(buf->layer_specific & 0x0100));
+  assert(buf->layer_specific == (frames << 2) && buf->data[4] == (sequence & 255));
   const auto block = std::max(48000u, rate) / 200;
   samples += frames * block;
   assert(bytes == block * frames * 2 * (depth / 8) / (shortRead ? 2 : 1));
@@ -51,7 +52,8 @@ bool enqueue(BtHdr *buf, size_t count, uint32_t bytes) {
   assert(buf->offset == 30 && buf->len == length + 2 && buf->len <= api->get_effective_frame_size());
   assert(!buildLhdcv5Header(buf, buf->layer_specific));
   auto data = buf->data + buf->offset;
-  assert(data[0] == frames << 2 && data[1] == ((sequence - 1) & 255));
+  assert(data[0] == frames << 2 && data[1] == buf->data[4] && data[1] == (sequence & 255));
+  ++sequence;
   // Rust が出力した各フレームの先頭 10 ビットは片チャンネルのバイト数。
   unsigned pos = 2;
   for (unsigned i = 0; i < frames; ++i) {
@@ -71,7 +73,8 @@ bool enqueue(BtHdr *buf, size_t count, uint32_t bytes) {
   return !stop;
 }
 void exercise(void *obj, bool ll, uint16_t mtu) {
-  EncoderPeerParams peer{true, true, mtu};
+  const auto initial = lhdcv5SwDiagSnapshot();
+  EncoderPeerParams peer{0, true, true, mtu};
   samples = packets = sequence = readCount = 0;
   api->encoder_init(&peer, obj, readPcm, enqueue);
   assert(api->get_effective_frame_size() == mtu);
@@ -95,6 +98,10 @@ void exercise(void *obj, bool ll, uint16_t mtu) {
   api->send_frames(20000);
   assert(packets > before);
   stop = shortRead = false;
+  const auto diag = lhdcv5SwDiagSnapshot();
+  assert(diag.encoderInitHits == initial.encoderInitHits + 1 && diag.lastMtu == mtu);
+  assert(diag.sendHits == initial.sendHits + 17 && diag.headerHits == initial.headerHits + packets);
+  assert(std::string_view(diag.lastError) == "none" && diag.encoderFailures == initial.encoderFailures);
   api->encoder_cleanup();
   api->encoder_cleanup();
   assert(!api->get_effective_frame_size());
@@ -155,7 +162,11 @@ int main() {
     }
   }
   // 同一接続で再初期化せずにビットレートを切り替え、実フレームのサイズと連番を検査する。
-  EncoderPeerParams peer{true, true, 1000};
+  static_assert(sizeof(EncoderPeerParams) == 8);
+  const uint8_t samsungPeer[]{0, 0, 0, 0, 1, 1, 0xe8, 0x03};
+  EncoderPeerParams peer{};
+  std::memcpy(&peer, samsungPeer, sizeof(peer));
+  assert(!peer.reserved && peer.edr && peer.supports3Mbps && peer.mtu == 1000);
   samples = packets = sequence = readCount = 0;
   api->encoder_init(&peer, obj, readPcm, enqueue);
   stop = reenter = true;
@@ -169,6 +180,9 @@ int main() {
     api->send_frames(before * 10000);
     assert(packets == before + 1);
   }
+  // 連番が 255 から 0 に戻る前後も時刻、フレーム数、送信先を検査する。
+  for (unsigned i = 5; i <= 256; ++i) api->send_frames(i * 10000);
+  assert(sequence == 257);
   api->encoder_cleanup();
   stop = false;
   auto restricted = source;
@@ -194,9 +208,23 @@ int main() {
   const auto diag = lhdcv5SwDiagSnapshot();
   assert(diag.frames == totalFrames && diag.frames > 1000 && diag.setPeerFail && diag.setConfigFail);
   assert(!diag.encoderFailures);
-  EncoderPeerParams tiny{false, false, 2};
+  EncoderPeerParams tiny{0, false, false, 2};
   api->encoder_init(&tiny, obj, readPcm, enqueue);
   assert(!api->get_effective_frame_size());
+  api->send_frames(0);
+  auto failure = lhdcv5SwDiagSnapshot();
+  assert(failure.encoderInitHits == diag.encoderInitHits + 1 && failure.lastMtu == 2);
+  assert(failure.sendHits == diag.sendHits + 1 && failure.headerHits == diag.headerHits);
+  assert(failure.encoderFailures == 1 && std::string_view(failure.lastError) == "bad_mtu");
+  api->encoder_init(nullptr, obj, readPcm, enqueue);
+  failure = lhdcv5SwDiagSnapshot();
+  assert(failure.lastMtu == -1 && std::string_view(failure.lastError) == "bad_args");
+  obj[layout.localOtaOff] ^= 1;
+  api->encoder_init(&peer, obj, readPcm, enqueue);
+  failure = lhdcv5SwDiagSnapshot();
+  assert(failure.encoderFailures == 3 && failure.lastMtu == 1000 && std::string_view(failure.lastError) == "bad_info");
+  obj[layout.localOtaOff] ^= 1;
+  exercise(obj, false, 660);
   std::free(obj);
   std::printf("LHDC v5: %u frames\n", totalFrames);
 }

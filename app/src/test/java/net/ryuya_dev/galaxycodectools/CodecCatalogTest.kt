@@ -127,6 +127,20 @@ class CodecCatalogTest {
         }
     }
 
+    @Test fun legacyLhdcAndSscCanShareAnEarlyReportedIndex() {
+        val report = Snapshot(pid = 1, nativeStatus = "state=installed;gates=0x9",
+            prioritiesSummary = "7=8001,8=9001,11=5002", offloadingSummary = "7=8001")
+        for (name in listOf("LHDC V5", "LHDCv5", "lhdc-V5")) {
+            val evidence = CodecEvidence.from(report.copy(supportedCodecTypes = "7=$name,7=SSC,8=SSC UHQ"))
+            assertEquals(setOf(8, 9, 11), evidence.supported)
+            assertEquals(mapOf(8 to 8001, 9 to 9001, 11 to 5002), evidence.priorities)
+            assertEquals(setOf(8), evidence.offloaded)
+            assertEquals(setOf(11), CodecEvidence.from(report.copy(supportedCodecTypes = "7=$name")).supported)
+        }
+        assertEquals(setOf(7, 8), CodecEvidence.from(report.copy(
+            nativeStatus = "gates=0xf", supportedCodecTypes = "7=LHDC V5,8=SSC")).supported)
+    }
+
     @Test fun legacySscIsNotLhdcv5() {
         val report = Snapshot(pid = 1, nativeStatus = "inline_gates=1;gates=0x9",
             supportedCodecTypes = "7=SSC", prioritiesSummary = "7=8001", offloadingSummary = "7=8001")

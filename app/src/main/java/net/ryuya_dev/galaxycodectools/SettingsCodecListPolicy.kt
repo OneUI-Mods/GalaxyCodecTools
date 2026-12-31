@@ -67,7 +67,8 @@ internal object SettingsCodecListPolicy {
     fun codecIndex(id: Long, name: String, lhdcV5Sw: Boolean = false): Int {
         if (id == CODEC_ID_LHDCV5) return if (lhdcV5Sw) 11 else 7
         if (comparisonId(id) == CODEC_ID_SONY_LDAC) return 4
-        val normalized = name.uppercase().replace(" ", "")
+        val normalized = name.uppercase().filterNot { it.isWhitespace() }
+        if (normalized == "LHDCV5" || normalized == "LHDC-V5") return if (lhdcV5Sw) 11 else 7
         if (normalized == "APTX-ADAPTIVE" || normalized == "APTXADAPTIVE") return 5
         if (normalized == "APTX-LL" || normalized == "APTXLL" || normalized == "APTXLOWLATENCY") return 10
         if (normalized == "SSCUHQ" || normalized == "SSC_UHQ") return 9

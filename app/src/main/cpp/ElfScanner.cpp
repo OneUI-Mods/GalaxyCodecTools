@@ -1715,6 +1715,7 @@ struct AdaptiveScan {
       {CodecEquals, Equals}, {NameCaller, Name}, {SampleRateCaller, SampleRate},
       {DepthCaller, Depth}, {ChannelsCaller, Channels}}};
   Candidate sourceCaller{}, channelSibling{};
+  Candidate packetTimestamp{};
   Address previousHd{}, previousFrame{};
   std::array<Address, 16> starts{};
   size_t startCount{};
@@ -1757,6 +1758,7 @@ struct AdaptiveScan {
 
   void inspect(Range fn, uint64_t mask, bool hd) {
     if (!fn.start || fn.end - fn.start > 0x4000) return;
+    if (mask & (1ULL << PacketTimestamp)) packetTimestamp.record(fn.start);
     if (mask & (1ULL << CodecEquals)) {
       // 比較関数にも aptX HD の識別子があるが、トラック情報の取得関数ではない。
       if (readsBothCodecTypes(fn)) matches[CodecEquals].record(fn.start);
@@ -2028,6 +2030,7 @@ AptxAdaptiveTargets resolveAptxAdaptive(const Image &image, const Targets &core,
   AdaptiveScan scan{image};
   for (auto segment : image.executable)
     if (segment.start) scan.scan(segment);
+  out.a2dpGetPacketTimestamp = scan.packetTimestamp.unique();
   // 個別の HAL 変換しかない旧版でも、独立して照合できるセッション開始は探索する。
   const bool sessionOnly = core.inlineGates() && !scan.matches[HalConfig].value;
   if (sessionOnly && !core.hasSourceLoopPatch() && !scan.matches[StartSession].unique()) return out;

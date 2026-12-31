@@ -11,6 +11,17 @@ import org.junit.Test
 import java.time.LocalDateTime
 
 class CodecStatusChangesTest {
+    @Test fun measuredGateRepairsOnlySupportedCodecIndexes() {
+        val initial = "0=SBC,7=LHDC V5,8=SSC,9=SSC UHQ,10=aptX LL"
+        val summaries = CodecSummaries(initial, "7=8001,11=5002", "7=8001")
+        repeat(2) { summaries.reconcileSupportedIndexes(hasLhdcv5 = false) }
+        assertEquals("0=SBC,11=LHDC V5,7=SSC,8=SSC UHQ,10=aptX LL", summaries.supported)
+        assertEquals("7=8001,11=5002", summaries.priorities)
+        assertEquals("7=8001", summaries.offloading)
+        summaries.reconcileSupportedIndexes(hasLhdcv5 = true)
+        assertEquals(initial, summaries.supported)
+    }
+
     private val adaptive = CodecDiagnostic(5, "AptX-Adaptive", 0xad00d7ffL, 2, 2, 2, 4201)
     private val aptx = CodecDiagnostic(2, "aptX", 16797695L, 2, 1, 2, 3001)
 

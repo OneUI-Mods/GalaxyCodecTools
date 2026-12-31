@@ -86,6 +86,7 @@ std::atomic<uint64_t> aptxAdInitHits{}, aptxAdEqualsHits{}, aptxAdLosslessHits{}
 std::atomic<int> aptxAdRate{0};
 std::atomic<bool> unlockLhdcv5Beta{}, lhdcv5SwReady{};
 std::atomic<uint64_t> lhdcv5SwHits{}, lhdcv5SwInitHits{}, lhdcv5SwEncoderHits{}, lhdcv5SwCreateFail{};
+std::atomic<uint64_t> lhdcv5SwTsHits{}, aptxLlTsHits{};
 std::atomic<bool> unlockAptxLl{}, aptxLlReady{}, aptxLlExamined{}, sourceLoopPatched{};
 std::atomic<bool> sourceListSplitPatched{}, sourceSepLoopPatched{};
 std::atomic<uint64_t> aptxLlHits{}, aptxLlInitHits{}, aptxLlEqualsHits{}, aptxLlEncoderHits{}, llCreateFail{};
@@ -101,6 +102,7 @@ std::atomic<bool (*)(bool, Info)> originalRtp{};
 std::atomic<bool (*)(Info, Info)> originalVendorCodecTypeEquals{}, originalA2dpCodecEquals{};
 std::atomic<bool (*)(int, uint8_t *)> originalVendorInitCodecConfig{};
 std::atomic<bool (*)(Info, void *, uint16_t)> originalHeader{};
+std::atomic<bool (*)(Info, const uint8_t *, uint32_t *)> originalPacketTimestamp{};
 std::atomic<const void *(*)(Info)> originalEncoder{};
 std::atomic<bool (*)(uint8_t *)> originalAdjust{};
 std::atomic<const char *(*)(Info)> originalName{};
@@ -510,7 +512,7 @@ constexpr uint64_t vendorCodec(uint32_t vendor, uint16_t codec) {
 }
 
 constexpr auto lhdcv5Id = vendorCodec(0x53a, 0x4c35);
-std::atomic<bool> lhdcv5Examined{}, lhdcv5HalOk{}, lhdcv5EnqOk{};
+std::atomic<bool> lhdcv5Examined{}, lhdcv5HalExamined{}, lhdcv5HalOk{}, lhdcv5EnqOk{};
 std::atomic<size_t> lhdcv5OvfFound{}, lhdcv5OvfPatched{};
 std::atomic<const char *> lhdcv5OvfError{"none"}, lhdcv5HalError{"none"}, lhdcv5EnqError{"none"};
 std::mutex lhdcv5EnqMutex;
@@ -529,6 +531,21 @@ void attemptLhdcv5EnqueuePatch() {
   recordEvent("LHDCV5_ENQ", "ok=%d err=%s", !error, lhdcv5EnqError.load());
 }
 
+// SEH の分岐は純正 LHDC の有無にかかわらず、ソフトウェア再生でも必要になる。
+bool needsLhdcv5SehSetupCodecPatch() {
+  return enabled() && !lhdcv5HalExamined &&
+      ((targets.hasLhdcv5Gate && unlockLhdcv5) || lhdcv5SwEnabled() || llEnabled());
+}
+
+void attemptLhdcv5SehSetupCodecPatch() {
+  if (!needsLhdcv5SehSetupCodecPatch() || lhdcv5HalExamined.exchange(true)) return;
+  const auto hal = findLhdcv5SehSetupCodecPatch(image);
+  const auto halError = applyLhdcv5SehSetupCodecPatch(image, hal);
+  lhdcv5HalError = halError ? halError : "none";
+  lhdcv5HalOk = !halError;
+  recordEvent("LHDCV5_HAL", "ok=%d reg=%u err=%s", !halError, hal.fileReg, lhdcv5HalError.load());
+}
+
 void attemptLhdcv5RuntimePatches() {
   if (!enabled() || !unlockLhdcv5 || !targets.hasLhdcv5Gate || lhdcv5Examined.exchange(true)) return;
   const auto checks = findLhdcv5OverflowChecks(image);
@@ -538,11 +555,6 @@ void attemptLhdcv5RuntimePatches() {
   lhdcv5OvfError = ovfError ? ovfError : "none";
   recordEvent("LHDCV5_OVF", "found=%zu patched=%zu err=%s", checks.count, lhdcv5OvfPatched.load(),
               lhdcv5OvfError.load());
-  const auto hal = findLhdcv5SehSetupCodecPatch(image);
-  const auto halError = applyLhdcv5SehSetupCodecPatch(image, hal);
-  lhdcv5HalError = halError ? halError : "none";
-  lhdcv5HalOk = !halError;
-  recordEvent("LHDCV5_HAL", "ok=%d reg=%u err=%s", !halError, hal.fileReg, lhdcv5HalError.load());
   // 通常は LHDC v5 の設定交渉まで Dual Audio の分岐を残す。
   if (originalAvdtBld.load() || originalAvdtPrs.load()) {
     std::lock_guard lock(lhdcv5EnqMutex);
@@ -1205,6 +1217,15 @@ bool a2dpCodecEqualsHook(Info a, Info b) {
   ++aptxAdEqualsHits;
   return aptxAdaptiveCodecEquals(a, b);
 }
+bool a2dpGetPacketTimestampHook(Info info, const uint8_t *data, uint32_t *timestamp) {
+  const bool softwareLhdc = swInfo(info);
+  if (!softwareLhdc && !llInfo(info)) return delegate(originalPacketTimestamp, info, data, timestamp);
+  if (!data || !timestamp) return false;
+  std::memcpy(timestamp, data, sizeof(uint32_t));
+  ++(softwareLhdc ? lhdcv5SwTsHits : aptxLlTsHits);
+  return true;
+}
+
 bool buildHeader(Info info, void *buffer, uint16_t frames) {
   if (swInfo(info)) return buildLhdcv5Header(static_cast<BtHdr *>(buffer), frames);
   return llInfo(info) || adaptiveInfo(info) || delegate(originalHeader, info, buffer, frames);
@@ -1480,6 +1501,7 @@ HookBackend callAudioBackend() noexcept {
 struct Transaction {
   HookBackend backend{};
   static constexpr size_t capacity = AptxAdaptiveTargets::hookCount + 4;
+  static_assert(capacity >= 16);
   void *installed[capacity]{};
   struct SharedSlot {
     void *slot{};
@@ -1724,7 +1746,10 @@ void installSoftwareCodecHooks(const AptxAdaptiveTargets &t) noexcept {
   }
   Transaction tx{};
   try {
-    if (installVendorHooks(tx, t, false) && tx.count + tx.reused == 15) {
+    if (installVendorHooks(tx, t, false) &&
+        (!t.a2dpGetPacketTimestamp || tx.ensure("a2dpGetPacketTimestamp", t.a2dpGetPacketTimestamp,
+                                               a2dpGetPacketTimestampHook, originalPacketTimestamp)) &&
+        tx.count + tx.reused == 15u + (t.a2dpGetPacketTimestamp ? 1u : 0u)) {
       tx.step = "loop_patch";
       tx.rc = -1;
       const bool sw = t.canInjectLhdcv5(targets);
@@ -1733,6 +1758,7 @@ void installSoftwareCodecHooks(const AptxAdaptiveTargets &t) noexcept {
         llFailRc = 0;
         aptxLlReady = true;
         lhdcv5SwReady = sw;
+        attemptLhdcv5SehSetupCodecPatch();
         recordEvent("HOOK", "ll=installed lhdcv5_sw=%d", sw);
         return;
       }
@@ -1758,12 +1784,16 @@ void installSbcXqHooks(const Transaction &required) noexcept {
                       hooks[i], originalIsCodecOffloading[i], required);
 }
 
+bool needsSoftwareCodecHooks() {
+  const bool wantLhdc = unlockLhdcv5Beta && !targets.hasLhdcv5Gate && targets.sinkSbcIndex >= 12;
+  return targets.create && (unlockAptxLl || wantLhdc) && !aptxLlExamined;
+}
+
 // どの機能を先に有効にしても、フック前の探索結果を再利用する。
 void attemptPlaybackHooks() noexcept {
   if (!enabled()) return;
   const bool wantAdaptive = targets.create && unlockAptxAdaptive && !adaptiveExamined;
-  const bool wantLhdc = unlockLhdcv5Beta && !targets.hasLhdcv5Gate && targets.sinkSbcIndex >= 12;
-  const bool wantLl = targets.create && (unlockAptxLl || wantLhdc) && !aptxLlExamined;
+  const bool wantLl = needsSoftwareCodecHooks();
   const bool wantLdac = offloadLdac && !ldacExamined;
   const bool wantStandard = !standardExamined && adaptiveDiagSnapshot().llRequested;
   const bool wantSbc = sbcXqMode != SbcXqMode::Off;
@@ -1907,6 +1937,7 @@ void installTargets() noexcept {
       // 起動時にオフでも、後から SBC の経路を切り替えられるようにする。
       installSbcXqHooks(tx);
       attemptPlaybackHooks();
+      attemptLhdcv5SehSetupCodecPatch();
       attemptLhdcv5RuntimePatches();
       return;
     }
@@ -1924,6 +1955,7 @@ void attempt() noexcept {
   if (!masterEnabled || !installHook.load()) return;
   if (examined) {
     attemptPlaybackHooks();
+    attemptLhdcv5SehSetupCodecPatch();
     attemptLhdcv5RuntimePatches();
     return;
   }
@@ -1995,7 +2027,8 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure(
   offloadLdac = ldac;
   masterEnabled = master;
   refreshAvdtAbortTarget();
-  if (master && (!examined || (ldac && !ldacExamined) || (lhdc && targets.hasLhdcv5Gate && !lhdcv5Examined)))
+  if (master && (!examined || (ldac && !ldacExamined) || (lhdc && targets.hasLhdcv5Gate && !lhdcv5Examined) ||
+                 needsSoftwareCodecHooks() || needsLhdcv5SehSetupCodecPatch()))
     requestInstall();
 }
 
@@ -2059,14 +2092,15 @@ extern "C" JNIEXPORT void JNICALL
 Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureLhdcv5Beta(
     JNIEnv *, jclass, jboolean enable) {
   unlockLhdcv5Beta = enable;
-  if (enable && !aptxLlExamined && (!examined || !targets.hasLhdcv5Gate)) requestInstall();
+  if (enable && ((!aptxLlExamined && (!examined || !targets.hasLhdcv5Gate)) || needsLhdcv5SehSetupCodecPatch()))
+    requestInstall();
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxLl(
     JNIEnv *, jclass, jboolean enable) {
   unlockAptxLl = enable;
-  if (enable && !aptxLlExamined) requestInstall();
+  if (enable && (!aptxLlExamined || needsLhdcv5SehSetupCodecPatch())) requestInstall();
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -2179,6 +2213,10 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "rva_sbc_setcfg=0x%llx;rva_sbc_enc_init=0x%llx;"
       "rva_offload_rsp=0x%llx;rva_a2dp_started=0x%llx;rva_hal_start_req=0x%llx;"
       "rva_hal_upd_cfg=0x%llx;rva_hal_start_ses=0x%llx;"
+      "rva_pkt_ts=0x%llx;rva_vendor_enc=0x%llx;"
+      "lhdcv5_sw_enc_init_hits=%" PRIu64 ";lhdcv5_sw_send_hits=%" PRIu64 ";"
+      "lhdcv5_sw_ts_hits=%" PRIu64 ";lhdcv5_sw_hdr_hits=%" PRIu64 ";"
+      "lhdcv5_sw_enc_mtu=%d;lhdcv5_sw_enc_err=%s;aptx_ll_ts_hits=%" PRIu64 ";"
       "rva_btm_vsc=0x%llx;qti_offload_start_hits=%" PRIu64 ";qti_offload_start_fail=%" PRIu64 ";"
       "qti_offload_stop_hits=%" PRIu64 ";qti_offload_last_status=0x%x;"
       "std_offload_ll_hits=%llu;std_offload_ll_fb=%d;std_offload_ll_fb_hits=%llu;"
@@ -2275,6 +2313,9 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       rva(originalOffloadRsp ? ad.btaAvOffloadRsp : 0), rva(originalA2dpStarted ? ad.btifA2dpOnStarted : 0),
       rva(originalStartRequest ? ad.a2dpTransportStartRequest : 0),
       rva(originalUpdateConfig ? ad.halClientUpdateAudioConfig : 0), rva(originalStartSession ? ad.halClientStartSession : 0),
+      rva(originalPacketTimestamp ? ad.a2dpGetPacketTimestamp : 0), rva(originalEncoder ? ad.vendorGetEncoderInterface : 0),
+      sw.encoderInitHits, sw.sendHits, lhdcv5SwTsHits.load(), sw.headerHits,
+      sw.lastMtu, sw.lastError, aptxLlTsHits.load(),
       rva(originalVsc ? ad.btmVendorSpecificCommand : 0), qtiStartHits.load(), qtiStartFail.load(),
       qtiStopHits.load(), qtiLastStatus.load(),
       static_cast<unsigned long long>(stdOffloadLlHits.load()), stdOffloadLlFallbackEpoch == diag.standardEpoch,
