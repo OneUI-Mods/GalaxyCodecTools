@@ -4,6 +4,8 @@ package android.os
 class Bundle {
     private val values = mutableMapOf<String, Any?>()
 
+    fun putBundle(key: String, value: Bundle?) { values[key] = value }
+    fun getBundle(key: String) = values[key] as? Bundle
     fun putString(key: String, value: String?) { values[key] = value }
     fun putBoolean(key: String, value: Boolean) { values[key] = value }
     fun putInt(key: String, value: Int) { values[key] = value }

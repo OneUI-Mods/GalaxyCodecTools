@@ -348,10 +348,16 @@ class LeAudioHooksTest {
         val disconnects = mutableListOf<BluetoothDevice>()
         var rejectPolicy: BluetoothDevice? = null
         var rejectDisconnect: BluetoothDevice? = null
+        val activations = mutableListOf<BluetoothDevice>()
 
         fun getActiveDevices() = active
+        fun setActiveDevice(device: BluetoothDevice) = activations.add(device)
         fun getConnectedDevices() = connected
-        fun getGroupId(device: BluetoothDevice) = if (device.address == other.address) 8 else group
+        fun getGroupId(device: BluetoothDevice) = when (device.address) {
+            other.address -> 8
+            left.address, right.address -> group
+            else -> -1
+        }
         fun getConnectionPolicy(device: BluetoothDevice) =
             currentPolicies[device] ?: LeAudioPolicy.CONNECTION_POLICY_FORBIDDEN
         fun setConnectionPolicy(device: BluetoothDevice, policy: Int): Boolean {
@@ -379,6 +385,33 @@ class LeAudioHooksTest {
         assertEquals(listOf(left, right).map { it to LeAudioPolicy.CONNECTION_POLICY_FORBIDDEN }, policies)
         assertEquals(listOf(left, right), disconnects)
         assertTrue(connects.isEmpty())
+    }
+
+    @Test fun explicitToggleNeverFallsBackToTheActiveGroup() = with(ToggleService()) {
+        val hooks = toggleHooks()
+        assertEquals("no_device", hooks.setDeviceLeAudioEnabled(this, false, null, explicitTarget = true))
+        val classic = BluetoothDevice("00:00:00:00:00:04")
+        assertEquals("unsupported", hooks.setDeviceLeAudioEnabled(this, false, classic, explicitTarget = true))
+        assertTrue(policies.isEmpty())
+        assertTrue(disconnects.isEmpty())
+        assertEquals("", hooks.setDeviceLeAudioEnabled(this, false, other, explicitTarget = true))
+        assertEquals(listOf(other to LeAudioPolicy.CONNECTION_POLICY_FORBIDDEN), policies)
+        assertEquals(listOf(other), disconnects)
+        assertEquals("", hooks.setDeviceLeAudioEnabled(this, true, other, explicitTarget = true))
+        assertEquals(listOf(other, other), policies.map { it.first })
+        assertTrue(connects.isEmpty())
+        adapterService.uuids[classic] = dualUuids
+        assertEquals("", hooks.setDeviceLeAudioEnabled(this, true, classic, explicitTarget = true))
+        assertEquals(classic to LeAudioPolicy.CONNECTION_POLICY_ALLOWED, policies.last())
+        assertEquals(listOf(other), disconnects)
+    }
+
+    @Test fun explicitToggleOfOneEarChangesOnlyItsOwnGroup() = with(ToggleService()) {
+        active = listOf(other)
+        connected = listOf(other, left, right, BluetoothDevice(left.address))
+        assertEquals("", toggleHooks().setDeviceLeAudioEnabled(this, false, right, explicitTarget = true))
+        assertEquals(listOf(left, right), disconnects)
+        assertEquals(listOf(left, right), policies.map { it.first })
     }
 
     @Test fun disablingLeAudioRestoresOnlyTheClassicProfilesAdvertisedByEachEar() = with(ToggleService()) {
@@ -808,6 +841,150 @@ class LeAudioHooksTest {
             assertEquals(group, hooks.profileField("manualGroupId"))
         }
     }
+
+    @Test fun inactiveGroupKeepsItsOwnCachedCodecsAndBothEars() = with(ManualSession(LeAudioMode.AUTO)) {
+        val id = mService.group
+        groups[id] = groups.getValue(id).copy(currentOutput = manual, currentInput = voice)
+        groups[8] = groups.getValue(8).copy(currentOutput = short)
+        hooks.activeDeviceChanged(true)
+        val playing = hooks.liveSnapshots().single { it.active }
+        assertSame(mService.left, playing.device)
+        assertEquals(listOf(mService.left, mService.right), playing.memberDevices)
+        mService.active = emptyList()
+        hooks.activeDeviceChanged(false)
+        assertNull(hooks.profileField("selected"))
+        val snapshots = hooks.liveSnapshots()
+        assertEquals(2, snapshots.size)
+        assertTrue(snapshots.none { it.active })
+        val idle = snapshots.single { it.groupId == id }
+        assertTrue(idle.connected)
+        assertSame(mService.right, idle.device)
+        assertEquals(playing.key, idle.key)
+        assertEquals(manual, idle.currentOutput)
+        assertEquals(voice, idle.currentInput)
+        assertEquals(groups.getValue(id).selectableOutputs, idle.selectableOutputs)
+        assertEquals(short, snapshots.single { it.groupId == 8 }.currentOutput)
+        assertEquals(idle, hooks.snapshotForDevice(mService.left))
+        mService.active = listOf(mService.other)
+        hooks.activeDeviceChanged(true)
+        assertEquals(manual, hooks.snapshotForDevice(mService.right).currentOutput)
+        assertEquals(short, hooks.liveSnapshot(null).currentOutput)
+    }
+
+    @Test fun unknownLeGroupsDeduplicateOnlyByAddressAndNeverUseAddressesAsLabels() =
+        with(ManualSession(LeAudioMode.AUTO)) {
+            val first = BluetoothDevice("00:00:00:00:00:AB", alias = "00:00:00:00:00:ab")
+            val second = BluetoothDevice("00:00:00:00:00:CD")
+            mService.active = listOf(null, first)
+            mService.connected = listOf(second, BluetoothDevice(first.address.lowercase()), second)
+            val snapshots = hooks.liveSnapshots()
+            assertEquals(listOf(first, second), snapshots.map { it.device })
+            assertTrue(snapshots.all { it.groupId == -1 && it.currentOutput == null })
+            val state = collectLiveAudioState(1L, null, null, hooks) { error("A2DP は未接続です") }
+            assertEquals(listOf(true, false), state.devices.map { it.leAudioActive })
+            assertEquals(listOf("", ""), state.devices.map { it.label })
+            assertEquals("", hooks.setDeviceLeAudioEnabled(mService, false, second, explicitTarget = true))
+            assertEquals(listOf(second), mService.disconnects)
+        }
+
+    @Test fun targetedManualOutputRejectsStandbyAndChangedGroupsEvenForAuto() = with(ManualSession(LeAudioMode.AUTO)) {
+        fun request(groupId: Int, output: LeAudioCodecSpec?): Pair<Boolean, String>? {
+            var result: Pair<Boolean, String>? = null
+            hooks.requestManualOutput(output, groupId) { success, reason -> result = success to reason }
+            return result
+        }
+        assertEquals(false to "no_device", request(8, manual))
+        assertEquals(false to "no_device", request(8, null))
+        mService.active = listOf(mService.other)
+        assertEquals(false to "no_device", request(mService.group, manual))
+        assertTrue(sent.isEmpty())
+        hooks.activeDeviceChanged(true)
+        assertEquals(true to "", request(8, manual))
+        assertEquals(8, sent.single().group)
+    }
+
+    private class MusicService(val connected: List<BluetoothDevice>) {
+        fun getConnectedDevices() = connected
+    }
+
+    @Test fun activeClassicAndStandbyLeAudioNeverShareStateOrCommands() = with(ManualSession(LeAudioMode.AUTO)) {
+        val buds = BluetoothDevice("00:00:00:00:00:AB", name = "Galaxy Buds2")
+        val earphones = BluetoothDevice(mService.right.address, alias = "EarFun Air Pro 4")
+        val service = MusicService(listOf(BluetoothDevice(buds.address.lowercase())))
+        groups[mService.group] = groups.getValue(mService.group).copy(currentOutput = manual, currentInput = voice)
+        mService.active = emptyList()
+        mService.connected = listOf(earphones)
+        hooks.activeDeviceChanged(false)
+        val codec = A2dpCodecEntry(0, "SBC")
+        val state = collectLiveAudioState(1L, service, buds, hooks) {
+            assertSame(buds, it)
+            codec to listOf(codec)
+        }
+        assertEquals(listOf(buds.name, earphones.alias), state.devices.map { it.label })
+        val first = state.devices.first()
+        assertTrue(first.a2dpActive)
+        assertEquals(codec, first.a2dpCurrent)
+        assertFalse(first.leAudioDeviceSupported || first.leAudioDeviceEnabled || first.leAudioConnected)
+        assertNull(first.leAudioCurrentOut)
+        assertFalse(state.leAudioConnected || state.leAudioDeviceEnabled || state.leAudioDeviceSupported)
+        assertEquals(-1, state.leAudioGroupId)
+        val second = state.devices.last()
+        assertFalse(second.isActive || second.a2dpConnected)
+        assertTrue(second.useLeAudio && second.leAudioDeviceEnabled && second.leAudioDeviceSupported)
+        assertEquals(manual, second.leAudioCurrentOut)
+        val classic = connectedA2dpDevices(service, buds)
+        assertEquals(listOf(buds), classic)
+        val connected = hooks.liveSnapshots()
+        assertEquals(LiveAudioTarget(buds, false), resolveAudioTarget(first.key, classic, connected))
+        assertNull(resolveAudioTarget(second.key, classic))
+        assertNull(resolveAudioTarget("absent", classic, connected))
+        val target = requireNotNull(resolveAudioTarget(second.key, classic, connected))
+        assertTrue(target.useLeAudio)
+        var result: Pair<Boolean, String>? = null
+        hooks.activateDevice(target.device) { ok, reason -> result = ok to reason }
+        assertEquals(true to "", result)
+        assertEquals(listOf(earphones), mService.activations)
+    }
+
+    @Test fun bothClassicEarsMergeIntoTheirSharedLeGroupAndPreferTheActiveEar() = with(ManualSession(LeAudioMode.AUTO)) {
+        val service = MusicService(listOf(mService.left, mService.right))
+        val state = collectLiveAudioState(1L, service, mService.right, hooks) {
+            assertSame(mService.right, it)
+            null to emptyList()
+        }
+        assertEquals(2, state.devices.size)
+        val merged = state.devices.first()
+        assertTrue(merged.leAudioActive && merged.a2dpActive && merged.useLeAudio)
+        assertEquals(mService.right.address, merged.key)
+        assertEquals(mService.group, merged.leAudioGroupId)
+        assertEquals("", merged.label)
+        assertEquals(8, state.devices.last().leAudioGroupId)
+        assertEquals(LiveAudioTarget(mService.right, true),
+            resolveAudioTarget(merged.key, service.connected, hooks.liveSnapshots()))
+    }
+
+    @Test fun multipleClassicDevicesKeepTheirOwnCodecAndPolicyAndSortByActivityThenLabel() =
+        with(ManualSession(LeAudioMode.AUTO)) {
+            mService.active = emptyList()
+            mService.connected = emptyList()
+            hooks.activeDeviceChanged(false)
+            val first = BluetoothDevice("01", name = "Zulu")
+            val second = BluetoothDevice("02", name = "beta")
+            val third = BluetoothDevice("03", name = "Alpha")
+            mService.adapterService.uuids[second] = mService.dualUuids
+            mService.setConnectionPolicy(second, LeAudioPolicy.CONNECTION_POLICY_ALLOWED)
+            val service = MusicService(listOf(second, third, BluetoothDevice(second.address)))
+            val state = collectLiveAudioState(1L, service, first, hooks) {
+                A2dpCodecEntry(it.address.toInt(), "AAC") to emptyList()
+            }
+            assertEquals(listOf("Zulu", "Alpha", "beta"), state.devices.map { it.label })
+            assertEquals(listOf(1, 3, 2), state.devices.map { it.a2dpCurrent?.index })
+            assertEquals(listOf(false, false, true), state.devices.map { it.leAudioDeviceEnabled })
+            assertEquals(listOf(false, false, true), state.devices.map { it.leAudioDeviceSupported })
+            val idle = collectLiveAudioState(2L, null, null, hooks) { error("A2DP は未接続です") }
+            assertTrue(idle.devices.isEmpty())
+            assertTrue(idle.leAudioServiceAvailable && idle.leAudioGameModeAvailable)
+        }
 
     @Test fun liveSnapshotOmitsInvalidCodecsOnlyForUnusedDirections() = with(ManualSession(LeAudioMode.AUTO)) {
         val group = groups.getValue(mService.group)

@@ -245,6 +245,82 @@ internal fun ClassLoader.profileService(
     return if (service is Optional<*>) service.orElse(null) else service
 }
 
+internal fun Any?.profileDevices(method: String): List<BluetoothDevice> = runCatching {
+    (profileCall(method) as? Collection<*>)?.filterIsInstance<BluetoothDevice>().orEmpty()
+}.getOrDefault(emptyList())
+
+// アドレスもグループも不明な場合は、同じオブジェクトを参照できる間だけ照合する。
+internal fun BluetoothDevice.audioKey(groupId: Int = -1) =
+    liveAudioDeviceKey(address, groupId).ifEmpty { "device:${System.identityHashCode(this)}" }
+
+internal fun connectedA2dpDevices(service: Any?, active: BluetoothDevice?): List<BluetoothDevice> =
+    (listOfNotNull(active) + service.profileDevices("getConnectedDevices")).distinctBy { it.audioKey() }
+
+internal data class LiveAudioTarget(val device: BluetoothDevice, val useLeAudio: Boolean)
+
+// 表示時と接続状態が変わっていても、キーに一致する機器だけを操作する。
+internal fun resolveAudioTarget(
+    key: String, a2dp: List<BluetoothDevice>, leAudio: List<LeAudioLiveSnapshot> = emptyList(),
+): LiveAudioTarget? {
+    leAudio.firstNotNullOfOrNull { it.deviceForKey(key) }?.let { return LiveAudioTarget(it, true) }
+    return a2dp.firstOrNull { it.audioKey() == key }?.let { LiveAudioTarget(it, false) }
+}
+
+// 機器名はライブ表示に限り、取得できない場合もアドレスで代用しない。
+@SuppressLint("MissingPermission")
+private fun BluetoothDevice.liveLabel(): String? {
+    fun valid(value: String?) = value?.takeUnless { it.isBlank() || it.trim().equals(address, ignoreCase = true) }
+    return valid(runCatching { alias }.getOrNull()) ?: valid(runCatching { name }.getOrNull())
+}
+
+internal fun collectLiveAudioState(
+    now: Long, service: Any?, active: BluetoothDevice?, leAudio: LeAudioHooks,
+    readCodecs: (BluetoothDevice) -> Pair<A2dpCodecEntry?, List<A2dpCodecEntry>>,
+): LiveAudioState {
+    val snapshots = leAudio.liveSnapshots()
+    val merged = mutableSetOf<String>()
+    val devices = mutableListOf<LiveAudioDevice>()
+    var common = snapshots.firstOrNull()
+    fun addDevice(a2dp: BluetoothDevice?, le: LeAudioLiveSnapshot) {
+        if (le.connected && !merged.add(le.key)) return
+        if (common == null) common = le
+        val sources = listOfNotNull(le.device?.takeIf { le.active }, a2dp, le.device).distinct()
+        val codecs = a2dp?.let(readCodecs)
+        devices.add(LiveAudioDevice(
+            key = a2dp?.audioKey() ?: le.key,
+            label = sources.firstNotNullOfOrNull { it.liveLabel() }.orEmpty(),
+            a2dpConnected = a2dp != null,
+            a2dpActive = a2dp != null && a2dp.audioKey() == active?.audioKey(),
+            a2dpCurrent = codecs?.first,
+            a2dpSelectable = mergeSelectableCapabilities(codecs?.second.orEmpty()),
+            leAudioDeviceSupported = le.supported,
+            leAudioDeviceEnabled = le.enabled,
+            leAudioConnected = le.connected,
+            leAudioActive = le.active,
+            leAudioGroupId = le.groupId,
+            leAudioCurrentOut = le.currentOutput,
+            leAudioCurrentIn = le.currentInput,
+            leAudioSelectableOut = le.selectableOutputs,
+        ))
+    }
+    // 両耳が A2DP にも現れる場合は、先に処理したアクティブ側のコーデックを残す。
+    for (device in connectedA2dpDevices(service, active)) {
+        addDevice(device, leAudio.snapshotForDevice(device, snapshots))
+    }
+    for (snapshot in snapshots) addDevice(null, snapshot)
+    devices.sortWith(compareByDescending<LiveAudioDevice> { it.isActive }
+        .thenByDescending { it.a2dpConnected }.thenByDescending { it.leAudioConnected }
+        .thenBy { it.label.lowercase() }.thenBy { it.key })
+    val shared = common ?: leAudio.liveSnapshot(null)
+    return LiveAudioState(
+        updatedAt = now, bluetoothOn = true, devices = devices,
+        dualPlayActive = service.profileCall("isDualPlayEnabled") == true,
+        leAudioServiceAvailable = shared.serviceAvailable,
+        leAudioGameModeAvailable = shared.gameModeAvailable,
+        leAudioInGame = shared.inGame,
+    ).withPrimaryDevice(devices.firstOrNull() ?: LiveAudioDevice())
+}
+
 internal fun readProfileDiagnostics(
     loader: ClassLoader, service: Any?, helper: Any?, target: BluetoothDevice?,
     active: Result<BluetoothDevice?>, level: Int?,
@@ -707,41 +783,22 @@ internal class A2dpHooks(
             config.codecSpecific3, config.codecSpecific4, codec.priority)
     }
 
-    // 機器名はこの報告だけで扱う。名前が取れなくてもアドレスや機器の文字列表現で代用しない。
-    @SuppressLint("MissingPermission")
     private fun readLiveAudioState(): LiveAudioState {
         val now = System.currentTimeMillis()
         if (!adapterOn) return LiveAudioState(updatedAt = now)
         val service = a2dpService()
-        val active = activeDevice(service).getOrNull()
-        val device = a2dpDevice(service, active)
-        val status = liveCodecStatus(service, device)
-        val le = leAudio.liveSnapshot(device)
-        val target = if (le.active) le.device else active ?: le.device ?: device
-        val name = runCatching { target?.alias }.getOrNull()?.takeIf { it.isNotBlank() }
-            ?: runCatching { target?.name }.getOrNull().orEmpty()
-        return LiveAudioState(
-            updatedAt = now,
-            bluetoothOn = true,
-            deviceLabel = name,
-            a2dpConnected = device != null,
-            a2dpActive = active != null,
-            dualPlayActive = service.profileCall("isDualPlayEnabled") == true,
-            a2dpCurrent = status?.codecConfig?.let(::liveEntry),
-            a2dpSelectable = mergeSelectableCapabilities(status?.codecsSelectableCapabilities.orEmpty().map(::liveEntry)),
-            leAudioServiceAvailable = le.serviceAvailable,
-            leAudioDeviceSupported = le.supported,
-            leAudioDeviceEnabled = le.enabled,
-            leAudioGameModeAvailable = le.gameModeAvailable,
-            leAudioInGame = le.inGame,
-            leAudioConnected = le.connected,
-            leAudioActive = le.active,
-            leAudioGroupId = le.groupId,
-            leAudioCurrentOut = le.currentOutput,
-            leAudioCurrentIn = le.currentInput,
-            leAudioSelectableOut = le.selectableOutputs,
-        )
+        return collectLiveAudioState(now, service, activeDevice(service).getOrNull(), leAudio) { device ->
+            // 待機側の能力を取得できなくても、他の機器の状態は報告する。
+            runCatching {
+                val status = liveCodecStatus(service, device)
+                status?.codecConfig?.let(::liveEntry) to status?.codecsSelectableCapabilities.orEmpty().map(::liveEntry)
+            }.getOrDefault(null to emptyList())
+        }
     }
+
+    private fun audioTarget(key: String, service: Any?, includeLeAudio: Boolean = true): LiveAudioTarget? =
+        resolveAudioTarget(key, connectedA2dpDevices(service, activeDevice(service).getOrNull()),
+            if (includeLeAudio) leAudio.liveSnapshots() else emptyList())
 
     private val liveReport = Runnable { publishLiveAudioState() }
     private fun scheduleLiveAudioState() {
@@ -788,18 +845,38 @@ internal class A2dpHooks(
                     val reason = runCatching { applyLivePreference(command) }.getOrDefault("failed")
                     complete(reason.isEmpty(), reason, 500L)
                 }
-                is AudioControlCommand.SetLeAudioDeviceEnabled ->
-                    leAudio.setDeviceLeAudioEnabled(command.enabled, a2dpDevice(a2dpService())) { ok, reason ->
+                is AudioControlCommand.SetLeAudioDeviceEnabled -> {
+                    val service = a2dpService()
+                    val explicit = command.targetKey.isNotEmpty()
+                    val device = if (explicit) audioTarget(command.targetKey, service)?.device else a2dpDevice(service)
+                    if (explicit && device == null) return@runCatching complete(false, "no_device", 600L)
+                    leAudio.setDeviceLeAudioEnabled(command.enabled, device, explicitTarget = explicit) { ok, reason ->
                         complete(ok, reason, 600L)
                         // LE Audio の切断後、A2DP の再接続が完了した状態も反映する。
                         handler.postDelayed({ publishLiveAudioState() }, 1800L)
                     }
+                }
+                is AudioControlCommand.SetActiveDevice -> {
+                    val service = a2dpService()
+                    val target = audioTarget(command.targetKey, service)
+                    fun activated(ok: Boolean, reason: String) {
+                        complete(ok, reason, 300L)
+                        handler.postDelayed({ publishLiveAudioState() }, 1000L)
+                    }
+                    when {
+                        target == null -> activated(false, "no_device")
+                        target.useLeAudio -> leAudio.activateDevice(target.device, ::activated)
+                        service.profileCall("setActiveDevice", target.device) == true -> activated(true, "")
+                        else -> activated(false, "failed")
+                    }
+                }
                 is AudioControlCommand.SetLeAudioGameMode -> leAudio.requestManualGameMode(command.enabled) { ok, reason ->
                     complete(ok, reason, 300L)
                 }
-                is AudioControlCommand.SetLeAudioOutput -> leAudio.requestManualOutput(command.output) { ok, reason ->
-                    complete(ok, reason, 500L)
-                }
+                is AudioControlCommand.SetLeAudioOutput ->
+                    leAudio.requestManualOutput(command.output, command.groupId) { ok, reason ->
+                        complete(ok, reason, 500L)
+                    }
             }
         }.onFailure { publishLiveAudioState(command.seq, false, "failed") }
     }
@@ -811,7 +888,9 @@ internal class A2dpHooks(
 
     private fun applyLivePreference(command: AudioControlCommand.SetA2dpPreference): String {
         val service = a2dpService() ?: return "no_device"
-        val device = a2dpDevice(service) ?: return "no_device"
+        val device = if (command.targetKey.isEmpty()) a2dpDevice(service)
+            else audioTarget(command.targetKey, service, includeLeAudio = false)?.device
+        if (device == null) return "no_device"
         if (service.profileCall("isDualPlayEnabled") == true) return "dual_play"
         val sscIndex = settings.sscIndex
         val checkIndex = when (command.codecIndex) {

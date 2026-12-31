@@ -8,6 +8,9 @@
     <string name="compile_only">コンパイル時のみ参照</string>
     <string name="audio_no_device">Bluetooth オーディオ機器が未接続です。</string>
     <string name="audio_connected">接続中</string>
+    <string name="audio_device_selector">接続中の機器</string>
+    <string name="audio_standby">待機中</string>
+    <string name="audio_activate_device">出力先にする</string>
     <string name="audio_disconnected">未接続</string>
     <string name="audio_enabled">有効</string>
     <string name="audio_bluetooth_off">Bluetooth がオフです。</string>
@@ -43,6 +46,7 @@
     <string name="status_protected">クラッシュ保護中</string>
     <string name="status_system_waiting">高速切替（system_server）報告待ち</string>
     <string name="supported">Snapdragon 対応</string>
+    <string name="soc_exynos_beta">Exynos (Beta)</string>
     <string name="unsupported">対象外の端末</string>
     <string name="awaiting">Bluetooth からの報告を待っています。Vector で com.android.bluetooth を対象に有効化してください。</string>
     <string name="running">モジュール稼働中</string>

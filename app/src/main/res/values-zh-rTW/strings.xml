@@ -8,6 +8,9 @@
     <string name="compile_only">僅供編譯期參考</string>
     <string name="audio_no_device">尚未連接藍牙音訊裝置。</string>
     <string name="audio_connected">已連線</string>
+    <string name="audio_device_selector">已連線的裝置</string>
+    <string name="audio_standby">待命中</string>
+    <string name="audio_activate_device">設為輸出裝置</string>
     <string name="audio_disconnected">未連線</string>
     <string name="audio_enabled">已啟用</string>
     <string name="audio_bluetooth_off">藍牙已關閉。</string>
@@ -43,6 +46,7 @@
     <string name="status_protected">當機保護</string>
     <string name="status_system_waiting">快速切換 · 等待 system_server</string>
     <string name="supported">Snapdragon</string>
+    <string name="soc_exynos_beta">Exynos (Beta)</string>
     <string name="unsupported">不支援的裝置</string>
     <string name="awaiting">正在等待藍牙。請在 Vector 中為 com.android.bluetooth 啟用此模組。</string>
     <string name="running">模組運作中</string>

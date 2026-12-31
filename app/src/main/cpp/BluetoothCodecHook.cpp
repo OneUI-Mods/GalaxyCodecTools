@@ -87,6 +87,7 @@ std::atomic<int> aptxAdRate{0};
 std::atomic<bool> unlockLhdcv5Beta{}, lhdcv5SwReady{};
 std::atomic<uint64_t> lhdcv5SwHits{}, lhdcv5SwInitHits{}, lhdcv5SwEncoderHits{}, lhdcv5SwCreateFail{};
 std::atomic<bool> unlockAptxLl{}, aptxLlReady{}, aptxLlExamined{}, sourceLoopPatched{};
+std::atomic<bool> sourceListSplitPatched{}, sourceSepLoopPatched{};
 std::atomic<uint64_t> aptxLlHits{}, aptxLlInitHits{}, aptxLlEqualsHits{}, aptxLlEncoderHits{}, llCreateFail{};
 std::atomic<const char *> llFailStep{"none"}, sourceLoopPatchError{"none"};
 std::atomic<int> llFailRc{};
@@ -1627,43 +1628,96 @@ void installAdaptiveHooks(const AptxAdaptiveTargets &t) noexcept {
 }
 
 using Protect = int (*)(void *, size_t, int);
+struct SourceInstruction {
+  Address pc;
+  uint32_t original, replacement;
+  const char *invalidError, *writeError, *changedError, *restoreError, *rollbackError;
+  static constexpr int rx = PROT_READ | PROT_EXEC;
+
+  bool replace(uint32_t before, uint32_t after) const noexcept {
+    if (!__atomic_compare_exchange_n(reinterpret_cast<uint32_t *>(pc), &before, after, false,
+                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return false;
+    __builtin___clear_cache(reinterpret_cast<char *>(pc), reinterpret_cast<char *>(pc + 4));
+    return true;
+  }
+
+  // 復旧時の保護変更は一度再試行し、他者が変更した命令は上書きしない。
+  bool rollback(size_t size, Protect protect, bool writable = false) const noexcept {
+    auto page = reinterpret_cast<void *>(pc - pc % size);
+    const auto restore = [&](int mode) {
+      return protect(page, size, mode) == 0 || protect(page, size, mode) == 0;
+    };
+    if (!writable && !restore(rx | PROT_WRITE)) return false;
+    const bool restored = replace(replacement, original);
+    return restore(rx) && restored;
+  }
+
+  const char *apply(size_t size, Protect protect) const noexcept {
+    auto page = reinterpret_cast<void *>(pc - pc % size);
+    if (protect(page, size, rx | PROT_WRITE) != 0) return writeError;
+    const bool written = replace(original, replacement);
+    if (protect(page, size, rx) == 0) return written ? nullptr : changedError;
+    // RX に戻せなかったページは書き込み可能なうちに元の命令へ戻す。
+    const bool restored = written ? rollback(size, protect, true) : protect(page, size, rx) == 0;
+    return restored ? restoreError : rollbackError;
+  }
+};
+
 bool patchSourceLoop(const Image &im, const Targets &t, Protect protect = mprotect) noexcept {
   if (sourceLoopPatched) return true;
   sourceLoopPatchError = "invalid_target";
-  const auto pc = t.inlineSourceLoopPatch;
   const auto pageSize = sysconf(_SC_PAGESIZE);
-  if (!t.hasSourceLoopPatch() || pageSize <= 0 || !im.isCode(pc)) return false;
-  auto page = reinterpret_cast<void *>(pc - pc % pageSize);
-  auto instruction = reinterpret_cast<uint32_t *>(pc);
-  const auto rx = PROT_READ | PROT_EXEC;
-  sourceLoopPatchError = "protect_write";
-  if (protect(page, pageSize, rx | PROT_WRITE) != 0) return false;
-  const auto swap = [&](uint32_t before, uint32_t after) {
-    if (!__atomic_compare_exchange_n(instruction, &before, after, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-      return false;
-    __builtin___clear_cache(reinterpret_cast<char *>(pc), reinterpret_cast<char *>(pc + 4));
-    return true;
+  if (!t.hasSourceLoopPatch() || pageSize <= 0 || !protect) return false;
+  // 純正 LHDC v5 がある世代では全箇所で従来の aptX LL 用の上限を維持する。
+  const auto limit = t.hasLhdcv5Gate ? 11u : t.sourceLoopLimit();
+  const SourceInstruction patches[] = {
+      {t.inlineSourceLoopPatch, t.inlineSourceLoopOriginal,
+       (t.inlineSourceLoopOriginal & ~(0xfffu << 10)) | (limit << 10),
+       "invalid_target", "protect_write", "changed", "restore_rx", "rollback_failed"},
+      {t.inlineSourceListSplitPatch, t.inlineSourceListSplitOriginal,
+       (t.inlineSourceListSplitOriginal & ~(0xfffu << 10)) | ((limit - 1) << 10),
+       "split_invalid_target", "split_protect_write", "split_changed", "split_restore_rx", "split_rollback_failed"},
+      {t.sourceSepLoopPatch, t.sourceSepLoopOriginal,
+       (t.sourceSepLoopOriginal & ~(0xffffu << 5)) | (limit << 5),
+       "sep_invalid_target", "sep_protect_write", "sep_changed", "sep_restore_rx", "sep_rollback_failed"},
   };
-  sourceLoopPatchError = "changed";
-  // 純正 LHDC v5 がある世代では従来の aptX LL 用の上限を維持する。
-  const auto replacement = t.hasLhdcv5Gate
-      ? (t.inlineSourceLoopOriginal & ~(0xfffu << 10)) | (11u << 10) : t.inlineSourceLoopReplacement;
-  if (swap(t.inlineSourceLoopOriginal, replacement)) {
-    if (protect(page, pageSize, rx) == 0) {
-      sourceLoopPatched = true;
-      sourceLoopPatchError = "none";
-      return true;
+  for (size_t i = 0; i < std::size(patches); ++i) {
+    if (!patches[i].pc) continue;
+    const auto pc = patches[i].pc;
+    if (!im.isCode(pc) || std::any_of(patches, patches + i, [pc](const auto &p) { return p.pc == pc; })) {
+      sourceLoopPatchError = patches[i].invalidError;
+      return false;
     }
-    sourceLoopPatchError = "restore_rx";
-    swap(replacement, t.inlineSourceLoopOriginal);
   }
-  if (protect(page, pageSize, rx) != 0) sourceLoopPatchError = "restore_rx";
-  return false;
+  for (size_t i = 0; i < std::size(patches); ++i) {
+    if (!patches[i].pc) continue;
+    if (auto error = patches[i].apply(pageSize, protect)) {
+      while (i) {
+        const auto &previous = patches[--i];
+        if (previous.pc && !previous.rollback(pageSize, protect)) error = previous.rollbackError;
+      }
+      sourceLoopPatchError = error;
+      return false;
+    }
+  }
+  sourceListSplitPatched = t.inlineSourceListSplitPatch != 0;
+  sourceSepLoopPatched = t.sourceSepLoopPatch != 0;
+  sourceLoopPatchError = "none";
+  sourceLoopPatched = true;
+  return true;
 }
 
 void installSoftwareCodecHooks(const AptxAdaptiveTargets &t) noexcept {
-  if (!targets.hasSourceLoopPatch() || !t.llComplete()) {
-    llFailStep = targets.hasSourceLoopPatch() ? "resolve" : "loop_patch";
+  const bool loopReady = targets.hasSourceLoopPatch();
+  if (!loopReady || !t.llComplete()) {
+    llFailStep = loopReady ? "resolve" : "loop_patch";
+    if (!loopReady) {
+      if (targets.sourceLoopConflict) sourceLoopPatchError = "loop_conflict";
+      else if (targets.sourceSepRequired && !targets.sourceSepReady)
+        sourceLoopPatchError = targets.sourceSepCapacity && targets.sourceSepCapacity < targets.sourceLoopLimit()
+            ? "sep_capacity" : "sep_unverified";
+      else sourceLoopPatchError = "invalid_target";
+    }
     llFailRc = -1;
     recordEvent("HOOK", "ll=%s mask=%x conflicts=%x", llFailStep.load(), t.aptxAdFoundMask, t.aptxAdConflictMask);
     return;
@@ -2111,6 +2165,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "ll_create_fail=%" PRIu64 ";ll_fail_step=%s;ll_fail_rc=%d;loop_patch=%d;rva_loop_patch=0x%llx;"
       "aptx_ll_setpeer_ok=%llu;aptx_ll_setpeer_fail=%llu;aptx_ll_setcfg_ok=%llu;aptx_ll_setcfg_fail=%llu;"
       "aptx_ll_rate=%d;aptx_ll_new_caps=%d;loop_patch_err=%s;"
+      "split_patch=%d;rva_split_patch=0x%llx;sep_patch=%d;rva_sep_patch=0x%llx;sep_limit=%u;sep_cap=%u;"
       "lhdcv5_sw_ready=%d;lhdcv5_sw_enabled=%d;lhdcv5_sw_hits=%" PRIu64 ";lhdcv5_sw_init_hits=%" PRIu64 ";"
       "lhdcv5_sw_enc_hits=%" PRIu64 ";lhdcv5_sw_frames=%" PRIu64 ";lhdcv5_sw_rate=%d;"
       "lhdcv5_sw_setpeer_ok=%" PRIu64 ";lhdcv5_sw_setpeer_fail=%" PRIu64 ";"
@@ -2204,6 +2259,8 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       static_cast<unsigned long long>(ll.setPeerOk), static_cast<unsigned long long>(ll.setPeerFail),
       static_cast<unsigned long long>(ll.setConfigOk), static_cast<unsigned long long>(ll.setConfigFail),
       ll.negotiatedRateHz, ll.hasNewCaps, sourceLoopPatchError.load(),
+      sourceListSplitPatched.load(), rva(scan.inlineSourceListSplitPatch),
+      sourceSepLoopPatched.load(), rva(scan.sourceSepLoopPatch), scan.sourceSepStockLimit, scan.sourceSepCapacity,
       lhdcv5SwReady.load(), lhdcv5SwEnabled(), lhdcv5SwHits.load(), lhdcv5SwInitHits.load(),
       lhdcv5SwEncoderHits.load(), sw.frames, sw.rate, sw.setPeerOk, sw.setPeerFail,
       sw.setConfigOk, sw.setConfigFail, lhdcv5SwCreateFail.load(), sw.encoderFailures,

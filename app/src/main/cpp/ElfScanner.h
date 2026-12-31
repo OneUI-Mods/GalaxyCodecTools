@@ -74,8 +74,21 @@ struct Targets {
   uint32_t inlineAptxHdReplacement{}, inlineLc3Replacement{}, inlineAptxHdOriginal{}, inlineLc3Original{};
   Address inlineSourceLoopPatch{};
   uint32_t inlineSourceLoopOriginal{}, inlineSourceLoopReplacement{};
+  // 送受信を同じループで初期化する世代だけ、リストの振り分けも変更する。
+  Address inlineSourceListSplitPatch{};
+  uint32_t inlineSourceListSplitOriginal{}, inlineSourceListSplitReplacement{};
+  Address sourceSepLoopPatch{};
+  uint32_t sourceSepLoopOriginal{}, sourceSepLoopReplacement{};
+  // 純正の送信 SEP 登録上限と配列の最小境界値。未検出は 0。
+  uint32_t sourceSepStockLimit{}, sourceSepCapacity{};
+  // 登録ログのある版では、既存の上限か安全に拡張できることの確認を必須とする。
+  bool sourceSepRequired{}, sourceSepReady{}, sourceLoopConflict{};
+  unsigned sourceLoopLimit() const { return sinkSbcIndex >= 12 ? 12u : 11u; }
   bool hasSourceLoopPatch() const {
-    return sinkSbcIndex > 10 && inlineSourceLoopPatch && inlineSourceLoopOriginal && inlineSourceLoopReplacement;
+    return sinkSbcIndex > 10 && inlineSourceLoopPatch && inlineSourceLoopOriginal && inlineSourceLoopReplacement &&
+        !sourceLoopConflict && (!sourceSepRequired || sourceSepReady) &&
+        (!inlineSourceListSplitPatch || (inlineSourceListSplitOriginal && inlineSourceListSplitReplacement)) &&
+        (!sourceSepLoopPatch || (sourceSepLoopOriginal && sourceSepLoopReplacement));
   }
   bool inlineGates() const {
     return !supported && create && inlineAptxHdPatch && inlineLc3Patch &&

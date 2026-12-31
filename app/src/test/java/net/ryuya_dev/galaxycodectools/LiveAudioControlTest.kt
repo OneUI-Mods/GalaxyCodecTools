@@ -41,6 +41,81 @@ class LiveAudioControlTest {
     private val output = LeAudioCodecSpec(255, 1_000_000, 512, 8, 2, 2, 130, 30, 150, "aptX Adaptive LE")
     private val input = LeAudioCodecSpec(0, -1, 32, 1, 1, 1, 60)
 
+    private val buds = LiveAudioDevice(
+        key = "00:00:00:00:00:AA", label = "Galaxy Buds2", a2dpConnected = true, a2dpActive = true,
+        a2dpCurrent = sbc, a2dpSelectable = listOf(sbc, ldac),
+    )
+    private val earphones = LiveAudioDevice(
+        key = "00:00:00:00:00:BB", label = "EarFun Air Pro 4",
+        leAudioDeviceSupported = true, leAudioDeviceEnabled = true, leAudioConnected = true, leAudioGroupId = 1,
+        leAudioCurrentOut = output, leAudioCurrentIn = input, leAudioSelectableOut = listOf(output, input),
+    )
+
+    @Test fun multiDeviceStatePreservesIndependentProfilesAndStandbyCodecs() {
+        val state = LiveAudioState(bluetoothOn = true, leAudioServiceAvailable = true,
+            devices = listOf(buds, earphones)).withPrimaryDevice(buds)
+        val data = state.toBundle()
+        assertNull(data.getString("key"))
+        assertEquals(earphones.key, data.getBundle("dev1")?.getString("key"))
+        val restored = LiveAudioState.fromBundle(data)
+        assertEquals(state, restored)
+        assertEquals(buds.label, restored.deviceLabel)
+        assertEquals(false, restored.leAudioDeviceEnabled)
+        assertEquals(-1, restored.leAudioGroupId)
+        assertNull(restored.leAudioCurrentOut)
+        assertEquals(true, earphones.isConnected)
+        assertEquals(false, earphones.isActive)
+        assertEquals(true, earphones.useLeAudio)
+        assertEquals(false, earphones.copy(a2dpActive = true).useLeAudio)
+        assertEquals(true, earphones.copy(a2dpActive = true, leAudioActive = true).useLeAudio)
+    }
+
+    @Test fun deviceAndCapabilityLimitsApplyInBothDirections() {
+        val device = earphones.copy(a2dpSelectable = List(65) { sbc.copy(index = it) },
+            leAudioSelectableOut = List(65) { output.copy(octetsPerFrame = it) })
+        val data = LiveAudioState(devices = List(17) { device.copy(key = "device$it") }).toBundle()
+        val first = requireNotNull(data.getBundle("dev0"))
+        assertNull(data.getBundle("dev16"))
+        assertNull(first.getLongArray("a2dp64"))
+        assertNull(first.getIntArray("le64"))
+        data.putBundle("dev16", first)
+        first.putLongArray("a2dp64", first.getLongArray("a2dp0"))
+        first.putIntArray("le64", first.getIntArray("le0"))
+        val restored = LiveAudioState.fromBundle(data).devices
+        assertEquals(16, restored.size)
+        assertEquals(device.a2dpSelectable.take(64), restored.first().a2dpSelectable)
+        assertEquals(device.leAudioSelectableOut.take(64), restored.first().leAudioSelectableOut)
+    }
+
+    @Test fun selectionPrefersTheRequestedDeviceThenActiveThenFirst() {
+        val state = LiveAudioState(devices = listOf(earphones, buds))
+        assertEquals(earphones, state.selectedDevice(earphones.key))
+        for (key in listOf(null, "", "absent")) assertEquals(buds, state.selectedDevice(key))
+        val idle = state.copy(devices = listOf(earphones, buds.copy(a2dpActive = false)))
+        assertEquals(earphones, idle.selectedDevice("absent"))
+        assertEquals(buds, state.copy(devices = listOf(buds)).selectedDevice(earphones.key))
+        assertNull(LiveAudioState().selectedDevice(buds.key))
+        assertEquals(buds.copy(key = ""), LiveAudioState().withPrimaryDevice(buds).resolveDevices().single())
+        for (legacy in listOf(LiveAudioState(deviceLabel = "機器"), LiveAudioState(leAudioDeviceSupported = true),
+            LiveAudioState(leAudioDeviceEnabled = true), LiveAudioState(leAudioConnected = true))) {
+            assertEquals("", legacy.resolveDevices().single().key)
+        }
+    }
+
+    @Test fun inlineSettingsUseOnlyTheSelectedDevice() {
+        val headphones = buds.copy(key = "second", a2dpActive = false, a2dpCurrent = A2dpCodecEntry(11, "LHDC V5"))
+        val state = LiveAudioState(devices = listOf(headphones, buds, earphones))
+        assertEquals(A2dpSetting.SBC_XQ, state.inlineA2dpSetting)
+        assertEquals(A2dpSetting.LHDC_BITRATE, state.selectedDevice(headphones.key)?.inlineA2dpSetting)
+        assertNull(state.selectedDevice(earphones.key)?.inlineA2dpSetting)
+    }
+
+    @Test fun targetKeysAreNormalizedAndCanUseAnAddresslessGroup() {
+        assertEquals(buds.key, liveAudioDeviceKey(" 00:00:00:00:00:aa ", 7))
+        assertEquals("le:0", liveAudioDeviceKey("", 0))
+        assertEquals("le:7", liveAudioDeviceKey(null, 7))
+    }
+
     @Test fun onlyAdaptiveNeedsQualcommBluetoothForLiveSelection() {
         for (entry in listOf(sbc, ldac, A2dpCodecEntry(5, "LC3"), A2dpCodecEntry(3, "aptX HD"))) {
             assertEquals(true, entry.selectableOn(false))
@@ -164,6 +239,30 @@ class LiveAudioControlTest {
         val manual = AudioControlCommand.SetLeAudioOutput(2L, output).toBundle()
         manual.putIntArray("output", intArrayOf(0))
         assertNull(AudioControlCommand.fromBundle(manual))
+    }
+
+    @Test fun commandsKeepTheirTargetsAndReadLegacyRequests() {
+        val preference = AudioControlCommand.SetA2dpPreference(1L, 4, 8, 4, 2, 0, 0, 0, 0, buds.key)
+        val toggle = AudioControlCommand.SetLeAudioDeviceEnabled(2L, false, earphones.key)
+        val manual = AudioControlCommand.SetLeAudioOutput(3L, output, 1)
+        val automatic = AudioControlCommand.SetLeAudioOutput(4L, null, 0)
+        val activate = AudioControlCommand.SetActiveDevice(5L, earphones.key)
+        for (command in listOf(preference, toggle, manual, automatic, activate)) {
+            assertEquals(command, AudioControlCommand.fromBundle(command.toBundle()))
+        }
+        assertEquals("activate", activate.toBundle().getString("command"))
+        fun legacy(command: AudioControlCommand, field: String) =
+            AudioControlCommand.fromBundle(command.toBundle().apply { remove(field) })
+        assertEquals(preference.copy(targetKey = ""), legacy(preference, "targetKey"))
+        assertEquals(toggle.copy(targetKey = ""), legacy(toggle, "targetKey"))
+        assertEquals(manual.copy(groupId = -1), legacy(manual, "groupId"))
+        assertNull(legacy(activate, "targetKey"))
+        for (key in listOf("", " ", null)) {
+            assertNull(AudioControlCommand.fromBundle(activate.toBundle().apply { putString("targetKey", key) }))
+        }
+        assertNull(AudioControlCommand.fromBundle(toggle.toBundle().apply { putInt("targetKey", 1) }))
+        assertNull(AudioControlCommand.fromBundle(manual.toBundle().apply { putString("groupId", "1") }))
+        assertNull(AudioControlCommand.fromBundle(automatic.copy(groupId = -2).toBundle()))
     }
 
     @Test fun duplicateIndicesMergeMasksInOriginalOrder() {

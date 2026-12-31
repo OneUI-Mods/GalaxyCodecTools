@@ -88,6 +88,9 @@ private val Snapshot.crashGuardActive get() =
 internal enum class A2dpSetting { SBC_XQ, LHDC_BITRATE, LATENCY }
 
 internal val LiveAudioState.inlineA2dpSetting: A2dpSetting?
+    get() = selectedDevice(null)?.inlineA2dpSetting
+
+internal val LiveAudioDevice.inlineA2dpSetting: A2dpSetting?
     get() {
         val current = a2dpCurrent?.takeIf { a2dpConnected } ?: return null
         // 旧世代の端末では番号 7 は SSC、番号 5 は LC3 の場合がある。
@@ -202,6 +205,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(state)
         settings = settingsFrom(store.read())
         filter = CodecCatalog.categories.find { it.name == state?.getString("filter") }
+        selectedAudioDeviceKey = state?.getString("selectedAudioDeviceKey")
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val root = column()
         val surface = color(M.attr.colorSurface)
@@ -298,6 +302,7 @@ class MainActivity : AppCompatActivity() {
         outState.putInt("tab", navigation.selectedItemId)
         outState.putInt("scroll", scroll.scrollY)
         outState.putString("filter", filter?.name)
+        outState.putString("selectedAudioDeviceKey", selectedAudioDeviceKey)
         super.onSaveInstanceState(outState)
     }
 
@@ -655,6 +660,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private var selectedAudioDeviceKey: String? = null
     private var pendingAudioSeq = 0L
     private var audioTimedOut = false
     private val audioTimeout = Runnable {
@@ -699,11 +705,15 @@ class MainActivity : AppCompatActivity() {
         codec: Int? = null, rate: Int? = null, bits: Int? = null, channel: Int? = null, quality: Long? = null,
     ) {
         val state = LiveAudioStore.current
-        val next = buildA2dpPreferenceParams(state.a2dpCurrent, state.a2dpSelectable, codec, rate, bits, channel, quality)
-        if (next == null || state.dualPlayActive || !state.a2dpConnected) {
+        // 描画後に機器が切断されても、新しい出力先の設定を変更しない。
+        val selected = state.resolveDevices().firstOrNull { it.key == selectedAudioDeviceKey }
+        val next = selected?.let {
+            buildA2dpPreferenceParams(it.a2dpCurrent, it.a2dpSelectable, codec, rate, bits, channel, quality)
+        }
+        if (selected?.a2dpConnected != true || next == null || state.dualPlayActive) {
             update(store.snapshot())
             message(when {
-                !state.a2dpConnected -> R.string.audio_no_device
+                selected?.a2dpConnected != true -> R.string.audio_no_device
                 state.dualPlayActive -> R.string.audio_dual_play
                 else -> R.string.audio_not_selectable
             })
@@ -711,7 +721,7 @@ class MainActivity : AppCompatActivity() {
         }
         sendAudioCommand(AudioControlCommand.SetA2dpPreference(SystemClock.elapsedRealtimeNanos(), next.index,
             next.sampleRate, next.bitsPerSample, next.channelMode, next.codecSpecific1, next.codecSpecific2,
-            next.codecSpecific3, next.codecSpecific4))
+            next.codecSpecific3, next.codecSpecific4, targetKey = selected.key))
     }
 
     // 候補が同じならビューを作り直さず、選択と有効状態だけを更新する。
@@ -777,6 +787,12 @@ class MainActivity : AppCompatActivity() {
     private fun audioControl() {
         val syncBanner = bluetoothSyncBanner()
         val status = sectionCard(R.string.status_title)
+        val selector = AudioChoices<LiveAudioDevice>(status, R.string.audio_device_selector, {
+            it.label.ifBlank { getString(R.string.audio_connected) }
+        }) { item ->
+            selectedAudioDeviceKey = item.key
+            update(store.snapshot())
+        }
         val transport = status.label("")
         val device = status.label("", M.style.TextAppearance_Material3_TitleLarge, M.attr.colorOnSurface)
         device.isSaveEnabled = false
@@ -784,28 +800,41 @@ class MainActivity : AppCompatActivity() {
         val warning = status.label("", attr = androidx.appcompat.R.attr.colorError)
         val actions = status.row()
         actions.rowButton(R.string.refresh, M.attr.materialButtonTonalStyle, ::requestLiveAudioRefresh)
-        actions.rowButton(R.string.open_bt) { open(Settings.ACTION_BLUETOOTH_SETTINGS) }
+        val bluetoothSettings = actions.rowButton(R.string.open_bt) { open(Settings.ACTION_BLUETOOTH_SETTINGS) }
+        val activate = actions.rowButton(R.string.audio_activate_device, M.attr.materialButtonStyle) {
+            val key = selectedAudioDeviceKey?.takeIf { it.isNotEmpty() } ?: return@rowButton
+            sendAudioCommand(AudioControlCommand.SetActiveDevice(SystemClock.elapsedRealtimeNanos(), key))
+        }
+        // 画面幅が狭い場合も、長い訳語を途中で切らずに表示する。
+        bluetoothSettings.maxLines = 2
+        activate.maxLines = 2
         val updateA2dp = a2dpControlCard()
         val updateLe = leAudioControlCard()
         update = { report ->
             val state = LiveAudioStore.current
-            val connected = state.leAudioConnected || state.a2dpConnected
-            val useLe = state.leAudioActive || (!state.a2dpActive && state.leAudioConnected)
+            val devices = state.resolveDevices()
+            val selected = state.selectedDevice(selectedAudioDeviceKey)
+            // 初回の報告を待つ間は画面再作成前の選択を保持する。
+            if ((selected != null || state.updatedAt > 0L) && selected?.key != selectedAudioDeviceKey &&
+                devices.none { it.key == selectedAudioDeviceKey }) {
+                selectedAudioDeviceKey = selected?.key
+            }
+            selector.bind(if (devices.size >= 2) devices else emptyList(), selected, enabled = true)
             val blocked = report.status["state"] == "crash_guard"
             syncBanner(report, report.crashGuardActive)
-            transport.pill(when {
-                useLe -> R.string.domain_le_audio
-                state.a2dpConnected -> R.string.domain_a2dp
-                else -> R.string.audio_disconnected
-            }, if (connected) Tone.PRIMARY else Tone.NEUTRAL)
-            device.text = when {
-                !connected -> getString(R.string.audio_no_device)
-                else -> state.deviceLabel.ifBlank { getString(R.string.audio_connected) }
+            if (selected?.isConnected == true) {
+                val domain = getString(if (selected.useLeAudio) R.string.domain_le_audio else R.string.domain_a2dp)
+                if (selected.isActive) transport.pill(domain, Tone.PRIMARY)
+                else transport.pill("$domain · ${getString(R.string.audio_standby)}", Tone.NEUTRAL)
+                device.text = selected.label.ifBlank { getString(R.string.audio_connected) }
+            } else {
+                transport.pill(R.string.audio_disconnected, Tone.NEUTRAL)
+                device.text = getString(R.string.audio_no_device)
             }
             summary.text = when {
-                useLe -> state.leAudioCurrentOut?.takeIf { it.codecType != LeAudioPolicy.CODEC_INVALID }
+                selected?.useLeAudio == true -> selected.leAudioCurrentOut?.takeIf { it.codecType != LeAudioPolicy.CODEC_INVALID }
                     ?.let { LeAudioPolicy.outputLabel(it) }
-                state.a2dpConnected -> state.a2dpCurrent?.let(::a2dpSummary)
+                selected?.a2dpConnected == true -> selected.a2dpCurrent?.let(::a2dpSummary)
                 state.updatedAt > 0 && !state.bluetoothOn -> getString(R.string.audio_bluetooth_off)
                 else -> null
             }.orEmpty()
@@ -822,13 +851,15 @@ class MainActivity : AppCompatActivity() {
             }.joinToString("\n")
             warning.isVisible = warning.text.isNotEmpty()
             val available = !blocked && !audioTimedOut && state.bluetoothOn
-            updateA2dp(state, report, available)
-            updateLe(state, available)
+            activate.isVisible = available && selected?.isConnected == true && !selected.isActive
+            activate.isEnabled = !selected?.key.isNullOrEmpty()
+            updateA2dp(selected, report, available && !state.dualPlayActive)
+            updateLe(state, selected, available)
         }
         if (started) requestLiveAudioRefresh()
     }
 
-    private fun a2dpControlCard(): (LiveAudioState, Snapshot, Boolean) -> Unit {
+    private fun a2dpControlCard(): (LiveAudioDevice?, Snapshot, Boolean) -> Unit {
         val panel = sectionCard(R.string.section_a2dp)
         val live = panel.childColumn()
         val codecs = AudioChoices<A2dpCodecEntry>(live, R.string.audio_codec, { it.name }) {
@@ -843,25 +874,26 @@ class MainActivity : AppCompatActivity() {
             setA2dpPreference(quality = it)
         }
         val updateSettings = panel.a2dpSettings(live)
-        return { state, report, available ->
+        return { selected, report, available ->
             val props = report.deviceProperties()
             val qualcommBluetooth = SnapdragonGuard.hasQualcommBluetooth(props)
-            live.isVisible = state.a2dpConnected
-            val enabled = available && state.a2dpConnected && !state.dualPlayActive
-            val current = state.a2dpCurrent
-            val capability = state.a2dpSelectable.firstOrNull { it.index == current?.index }
-            codecs.bind(state.a2dpSelectable, capability, enabled) { it.selectableOn(qualcommBluetooth) }
+            live.isVisible = selected?.a2dpConnected == true
+            val enabled = available && selected?.a2dpConnected == true
+            val current = selected?.a2dpCurrent
+            val selectable = selected?.a2dpSelectable.orEmpty()
+            val capability = selectable.firstOrNull { it.index == current?.index }
+            codecs.bind(selectable, capability, enabled) { it.selectableOn(qualcommBluetooth) }
             val editable = enabled && capability?.selectableOn(qualcommBluetooth) == true
             rates.bind(a2dpSampleRates, current?.sampleRate, editable) { supportsAudioValue(capability?.sampleRate ?: 0, it) }
             depths.bind(a2dpBitDepths, current?.bitsPerSample, editable) { supportsAudioValue(capability?.bitsPerSample ?: 0, it) }
             modes.bind(a2dpChannelModes, current?.channelMode, editable) { supportsAudioValue(capability?.channelMode ?: 0, it) }
             quality.bind(if (current?.index == 4) ldac.keys.toList() else emptyList(),
                 current?.codecSpecific1?.takeIf { it in ldac } ?: LDAC_QUALITY_ABR, editable)
-            updateSettings(state, report, enabled, props)
+            updateSettings(selected, report, enabled, props)
         }
     }
 
-    private fun LinearLayout.a2dpSettings(live: LinearLayout): (LiveAudioState, Snapshot, Boolean, Map<String, String>) -> Unit {
+    private fun LinearLayout.a2dpSettings(live: LinearLayout): (LiveAudioDevice?, Snapshot, Boolean, Map<String, String>) -> Unit {
         val binding = A2dpSettingsBinding({ settings }) { save(it) }
         val activePanel = live.childColumn()
         val lossless = live.label("")
@@ -898,9 +930,9 @@ class MainActivity : AppCompatActivity() {
             A2dpSetting.LHDC_BITRATE to lhdc,
             A2dpSetting.LATENCY to adaptive,
         )
-        return { state, report, liveEnabled, props ->
+        return { selected, report, liveEnabled, props ->
             val qualcommBluetooth = SnapdragonGuard.hasQualcommBluetooth(props)
-            val active = state.inlineA2dpSetting?.let(sections::getValue)
+            val active = selected?.inlineA2dpSetting?.let(sections::getValue)
             // コーデックが変わったときだけ同じ操作欄を移し、折り畳みの開閉状態は保つ。
             if (activePanel.getChildAt(0) !== active) {
                 activePanel.removeAllViews()
@@ -934,12 +966,24 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun leAudioControlCard(): (LiveAudioState, Boolean) -> Unit {
+    private fun leAudioControlCard(): (LiveAudioState, LiveAudioDevice?, Boolean) -> Unit {
         val panel = sectionCard(R.string.section_le_audio)
         val summary = panel.label("")
         var updating = false
+        var boundDevice: LiveAudioDevice? = null
+        var outputEnabled = false
+        fun setOutput(spec: LeAudioCodecSpec?) {
+            val selected = boundDevice ?: return
+            if (!outputEnabled || spec?.matchesManualOutput(selected.leAudioCurrentOut) == true) return
+            sendAudioCommand(AudioControlCommand.SetLeAudioOutput(SystemClock.elapsedRealtimeNanos(), spec,
+                groupId = selected.leAudioGroupId))
+        }
         val device = panel.toggle(getString(R.string.audio_le_device), R.string.audio_le_device_hint, false) {
-            if (!updating) sendAudioCommand(AudioControlCommand.SetLeAudioDeviceEnabled(SystemClock.elapsedRealtimeNanos(), it))
+            if (!updating) {
+                val selected = boundDevice ?: return@toggle
+                sendAudioCommand(AudioControlCommand.SetLeAudioDeviceEnabled(SystemClock.elapsedRealtimeNanos(), it,
+                    targetKey = selected.key))
+            }
         }
         panel.divider()
         val gameMode = panel.toggle(getString(R.string.audio_le_game_mode), R.string.audio_le_game_mode_hint, false) {
@@ -954,9 +998,9 @@ class MainActivity : AppCompatActivity() {
         }) {
             if (it != settings.leAudioMode) {
                 save(settings.copy(leAudioMode = it))
-            } else if (it == LeAudioMode.AUTO && LiveAudioStore.current.leAudioConnected) {
-                // 接続中に「自動」を再選択した場合だけ、手動の出力指定を解除する。
-                sendAudioCommand(AudioControlCommand.SetLeAudioOutput(SystemClock.elapsedRealtimeNanos(), null))
+            } else if (it == LeAudioMode.AUTO) {
+                // 「自動」の再選択で手動指定を解除する場合も、出力先の確認を通す。
+                setOutput(null)
             }
         }
         val probe = panel.button(R.string.le_audio_probe, ::requestLeAudioProbe)
@@ -964,48 +1008,57 @@ class MainActivity : AppCompatActivity() {
             it?.second ?: getString(R.string.audio_auto)
         }) {
             // 再生中の構成を再送すると CIS が再構成される。「自動」は手動指定の解除に必要。
-            if (it != null && it.first.matchesManualOutput(LiveAudioStore.current.leAudioCurrentOut)) return@AudioChoices
-            sendAudioCommand(AudioControlCommand.SetLeAudioOutput(SystemClock.elapsedRealtimeNanos(), it?.first))
+            setOutput(it?.first)
         }
         panel.expandableDetails(R.string.details_show, listOf(
             getString(R.string.le_audio_mode) to R.string.le_audio_mode_hint,
             probe.text to R.string.le_audio_probe_hint,
         ))
-        return { state, available ->
+        return { state, selected, available ->
             updating = true
             try {
-                val connection = getString(if (state.leAudioConnected) R.string.audio_connected else R.string.audio_disconnected)
-                val policy = getString(if (state.leAudioDeviceEnabled) R.string.audio_enabled else R.string.disabled)
+                boundDevice = selected
+                outputEnabled = available && selected?.leAudioActive == true && selected.leAudioGroupId >= 0
+                val connected = selected?.leAudioConnected == true
+                val supported = selected?.leAudioDeviceSupported == true || connected
+                val enabled = selected?.leAudioDeviceEnabled == true
+                val connection = getString(if (connected) R.string.audio_connected else R.string.audio_disconnected)
+                val policy = getString(if (enabled) R.string.audio_enabled else R.string.disabled)
                 val details = buildList {
                     add("$policy · $connection")
-                    if (state.bluetoothOn && !state.leAudioServiceAvailable) add(getString(R.string.audio_unsupported))
-                    state.leAudioCurrentOut?.takeIf { it.codecType != LeAudioPolicy.CODEC_INVALID }?.let {
+                    if (state.bluetoothOn && (!state.leAudioServiceAvailable || selected != null && !supported)) {
+                        add(getString(R.string.audio_unsupported))
+                    }
+                    selected?.leAudioCurrentOut?.takeIf { it.codecType != LeAudioPolicy.CODEC_INVALID }?.let {
                         add(getString(R.string.audio_output, LeAudioPolicy.outputLabel(it)))
                     }
-                    state.leAudioCurrentIn?.takeIf { it.codecType != LeAudioPolicy.CODEC_INVALID }?.let {
+                    selected?.leAudioCurrentIn?.takeIf { it.codecType != LeAudioPolicy.CODEC_INVALID }?.let {
                         add(getString(R.string.audio_input, LeAudioPolicy.outputLabel(it)))
                     }
                 }
                 summary.text = getString(R.string.le_audio_state, details.joinToString("\n"))
-                device.isChecked = state.leAudioDeviceEnabled
-                device.isEnabled = available && (state.leAudioDeviceSupported || state.leAudioConnected)
-                gameMode.isChecked = state.leAudioInGame
-                gameMode.isEnabled = available && state.leAudioGameModeAvailable && state.leAudioServiceAvailable
+                device.isChecked = enabled
+                device.isEnabled = available && state.leAudioServiceAvailable && supported
+                // ゲームモードはサービス全体に作用するため、別の LE 機器を操作することになる場合は無効にする。
+                val gameApplies = selected?.leAudioActive == true ||
+                    state.devices.none { it.leAudioConnected && it.key != selected?.key }
+                gameMode.isChecked = gameApplies && state.leAudioInGame
+                gameMode.isEnabled = gameApplies && available && state.leAudioGameModeAvailable && state.leAudioServiceAvailable
                 // プロファイルの保存と再検出の要求には、現在の接続や応答を必要としない。
                 modes.bind(LeAudioMode.entries, settings.leAudioMode, settings.leAudioActive)
                 probe.isEnabled = settings.assistantActive
-                val specs = LeAudioPolicy.manualOutputs(state.leAudioSelectableOut, state.leAudioCurrentOut)
+                val specs = LeAudioPolicy.manualOutputs(selected?.leAudioSelectableOut.orEmpty(), selected?.leAudioCurrentOut)
                 val labels = specs.associateWith { LeAudioPolicy.outputLabel(it, bitrate = false) }
                 val counts = labels.values.groupingBy { it }.eachCount()
                 val choices = labels.map { (spec, label) ->
                     spec to if (counts[label] == 1) label else "$label · ${spec.channelCount}ch · ${spec.octetsPerFrame}B"
                 }
-                val selected = choices.firstOrNull { (spec, _) -> spec.matchesManualOutput(state.leAudioCurrentOut) }
+                val current = choices.firstOrNull { (spec, _) -> spec.matchesManualOutput(selected?.leAudioCurrentOut) }
                 val options = buildList<Pair<LeAudioCodecSpec, String>?> {
                     if (choices.isNotEmpty()) add(null)
                     addAll(choices)
                 }
-                outputs.bind(options, selected, available && state.leAudioConnected && state.leAudioGroupId >= 0)
+                outputs.bind(options, current, outputEnabled)
             } finally {
                 updating = false
             }
@@ -1424,9 +1477,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun socLabel(props: Map<String, String>) =
-        if (SnapdragonGuard.isSnapdragonSoc(props)) getString(R.string.supported)
-        else props["ro.soc.model"].orEmpty().ifBlank { getString(R.string.unknown) }
+    private fun socLabel(props: Map<String, String>) = when {
+        SnapdragonGuard.isSnapdragonSoc(props) -> getString(R.string.supported)
+        SnapdragonGuard.isExynosSoc(props) -> getString(R.string.soc_exynos_beta)
+        else -> props["ro.soc.model"].orEmpty().ifBlank { getString(R.string.unknown) }
+    }
 
     private fun fullReport(): String {
         val snapshot = store.snapshot()

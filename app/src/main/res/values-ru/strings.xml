@@ -8,6 +8,9 @@
     <string name="compile_only">Только ссылка времени компиляции</string>
     <string name="audio_no_device">Нет подключённых аудиоустройств Bluetooth.</string>
     <string name="audio_connected">Подключено</string>
+    <string name="audio_device_selector">Подключённые устройства</string>
+    <string name="audio_standby">Ожидание</string>
+    <string name="audio_activate_device">Выбрать для вывода</string>
     <string name="audio_disconnected">Нет подключения</string>
     <string name="audio_enabled">Включено</string>
     <string name="audio_bluetooth_off">Bluetooth выключен.</string>
@@ -43,6 +46,7 @@
     <string name="status_protected">Защита от сбоев</string>
     <string name="status_system_waiting">Быстрое переключение · Ожидание system_server</string>
     <string name="supported">Snapdragon</string>
+    <string name="soc_exynos_beta">Exynos (Beta)</string>
     <string name="unsupported">Неподдерживаемое устройство</string>
     <string name="awaiting">Ожидание Bluetooth. Включите этот модуль для com.android.bluetooth в Vector.</string>
     <string name="running">Модуль активен</string>

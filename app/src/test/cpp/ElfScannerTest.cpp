@@ -1034,6 +1034,205 @@ void checkScheduledHal() {
   assert(!f.scan().update);
 }
 
+struct SourceRegistration : Fixture {
+  static constexpr char log[] = "Skipping the codec index for codec index {}";
+  static constexpr uint32_t nop = 0xd503201f;
+  size_t loop{}, split{}, uuid{}, zero{}, sep{}, increment{}, bound{}, secondBound{};
+  Address at(size_t i) const { return reinterpret_cast<Address>(code + i); }
+
+  explicit SourceRegistration(unsigned first = 12) {
+    const auto alloc = next();
+    emit(paciasp);
+    emit(0xd65f03c0);
+    const auto ctor = next();
+    emit(paciasp);
+    emit(0xd65f03c0);
+    const auto support = next();
+    emit(paciasp);
+    reference("Disable APTX HD");
+    reference("Disable LC3");
+    const auto create = next();
+    emit(paciasp);
+    for (unsigned i = first; i < first + 3; ++i) {
+      emit(0x710002bf | (i << 10));
+      emit(condition(next(), next() + 4, 0));
+      emit(movSize(0x1b8));
+      emit(call(next(), alloc));
+      emit(call(next(), ctor));
+      emit(0xd65f03c0);
+    }
+    const auto init = next();
+    emit(paciasp);
+    emit(0x11000739); // w25 を 1 増やして 8 と比較する。
+    loop = used;
+    emit(0x7100233f);
+    emit(condition(next(), next() + 12, 0));
+    reference("OPUS codec disabled, updated priority to {}");
+    emit(call(next(), support));
+    emit(call(next(), create));
+    // 上限 11 の試験では旧探索範囲の外に振り分けを置く。
+    if (first == 11) while (next() < init + 0x640) emit(nop);
+    emit(movSize(0x18));
+    emit(call(next(), alloc));
+    split = used;
+    emit(0x71001eff); // w23 が 7 を超えたら受信側へ進む。
+    emit(0xf9000814);
+    emit(condition(next(), next() + 8, 0xc));
+    emit(nop);
+    emit(0xd65f03c0);
+    for (unsigned i = 0; i < 6; ++i) emit(nop);
+
+    const auto registration = next();
+    emit(paciasp);
+    // 登録処理の手前に早期リターンがあり、ログまで 0x1000 を超える実装を再現する。
+    if (first == 12) {
+      emit(0xd65f03c0);
+      while (next() < registration + 0x1100) emit(nop);
+    }
+    uuid = used;
+    emit(movSize(0x110b) | 8);
+    emit(movSize(0x110a) | 8);
+    emit(movSize(15) | 23);
+    emit(movSize(12) | 24);
+    emit(tail(next(), next() + 12));
+    zero = used;
+    emit(0x2a1f03f8); // 送信側の開始番号は 0。
+    sep = used;
+    emit(movSize(8) | 23);
+    reference(log, 3);
+    increment = used;
+    emit(0x11000718);
+    emit(0x6b1802ff); // w23 と w24 を比較する。
+    emit(0);
+    bound = used;
+    emit(0x71004d1f); // 添字 w8 の上限は 19。
+    emit(condition(next(), next() + 8 * 4, 2));
+    emit(0x8b0816c1);
+    secondBound = used;
+    emit(0x71004d1f);
+    emit(0xb801212a); // 比較と分岐の間にストアが入る。
+    emit(0x3c802120);
+    emit(condition(next(), next() + 8, 2));
+    emit(0x8b0816c8);
+    code[increment + 2] = condition(at(increment + 2), next(), 0);
+    emit(0xd65f03c0);
+    assert(used <= std::size(code));
+  }
+};
+
+void checkSourceRegistration() {
+  AptxAdaptiveTargets software{};
+  software.aptxAdFoundMask = AptxAdaptiveTargets::llRequired;
+  software.layout = {0x1b8, 0x38, 0x58, 0x60, 0x98, 0xd0, 0x108, 0x178, 0x18c, 0x1a0, 10, 4, 7, 8, 9, true};
+  assert(software.llComplete());
+  for (auto limit : {11u, 12u}) {
+    SourceRegistration f(limit);
+    const auto t = f.scan();
+    assert(t.hasSourceLoopPatch() && !t.sourceLoopConflict && t.sourceSepRequired && t.sourceSepReady);
+    assert(software.canInjectLhdcv5(t) == (limit == 12));
+    assert(t.inlineSourceLoopPatch == f.at(f.loop) && t.inlineSourceLoopOriginal == 0x7100233f);
+    assert(t.inlineSourceLoopReplacement == (0x7100033f | (limit << 10)));
+    assert(t.inlineSourceListSplitPatch == f.at(f.split) && t.inlineSourceListSplitOriginal == 0x71001eff);
+    assert(t.inlineSourceListSplitReplacement == (0x710002ff | ((limit - 1) << 10)));
+    assert(t.sourceSepStockLimit == 8 && t.sourceSepCapacity == 19);
+    assert(t.sourceSepLoopPatch == f.at(f.sep) && t.sourceSepLoopOriginal == (movSize(8) | 23));
+    assert(t.sourceSepLoopReplacement == (movSize(limit) | 23));
+    f.code[f.increment + 1] = 0x6b17031f; // 比較の左右が逆でも上限レジスタは同じ。
+    assert(f.scan().sourceSepLoopPatch == f.at(f.sep));
+  }
+  // One UI 7 の固定長配列は拡張せず、生成・登録を両方とも止める。
+  SourceRegistration legacy;
+  legacy.code[legacy.increment] = 0x110006f7;
+  legacy.code[legacy.increment + 1] = 0x710022ff;
+  legacy.code[legacy.bound] = legacy.code[legacy.secondBound] = 0x7100211f;
+  const auto old = legacy.scan();
+  assert(old.sourceSepRequired && !old.sourceSepReady && !old.sourceSepLoopPatch);
+  assert(old.sourceSepStockLimit == 8 && old.sourceSepCapacity == 8);
+  assert(!old.hasSourceLoopPatch() && !software.canInjectLhdcv5(old));
+  legacy.code[legacy.increment + 1] = 0x710036ff;
+  assert(legacy.scan().sourceSepReady && !legacy.scan().sourceSepLoopPatch);
+
+  // 純正で 13 まで登録できる版は、振り分けも配列検査もなくてよい。
+  SourceRegistration stock;
+  stock.code[stock.split] = stock.nop;
+  stock.code[stock.sep] = movSize(13) | 23;
+  stock.code[stock.bound] = stock.code[stock.secondBound] = stock.nop;
+  const auto current = stock.scan();
+  assert(current.hasSourceLoopPatch() && !current.inlineSourceListSplitPatch && current.sourceSepReady);
+  assert(current.sourceSepStockLimit == 13 && !current.sourceSepLoopPatch && !current.sourceSepCapacity);
+}
+
+void checkSourceSepBranches() {
+  SourceRegistration f;
+  // A25 は送信 UUID と一致した経路と既定経路に別々の上限設定を持つ。
+  const auto mov = f.uuid;
+  f.code[mov - 5] = movSize(0x110b) | 8;
+  f.code[mov - 4] = movSize(0x110a) | 8;
+  f.code[mov - 3] = 0x6b08015f;
+  f.code[mov - 2] = condition(f.at(mov - 2), f.at(f.zero), 1);
+  f.code[mov - 1] = 0x2a1f03f8;
+  f.code[mov] = movSize(8) | 23;
+  f.code[mov + 1] = tail(f.at(mov + 1), f.at(f.sep + 1));
+  assert(f.scan().sourceSepLoopPatch == f.at(mov));
+  const auto skip = f.code[mov - 2];
+  f.code[mov - 2] = f.nop;
+  const auto conflict = f.scan();
+  assert(conflict.sourceLoopConflict && !conflict.sourceSepReady && !conflict.hasSourceLoopPatch());
+  // S24 はゼロ初期化後に受信側を飛び越えて上限設定に合流する。
+  f.code[mov - 2] = skip;
+  f.code[mov] = 0x39036bff;
+  f.code[mov + 1] = tail(f.at(mov + 1), f.at(f.sep));
+  f.code[f.zero] = f.nop;
+  assert(f.scan().sourceSepLoopPatch == f.at(f.sep));
+  f.code[mov + 1] = tail(f.at(mov + 1), f.at(mov + 2));
+  assert(!f.scan().hasSourceLoopPatch());
+}
+
+void checkSourceRegistrationFailures() {
+  SourceRegistration f;
+  const auto reject = [&] {
+    const auto t = f.scan();
+    assert(t.sourceSepRequired && !t.sourceSepReady && !t.sourceSepLoopPatch && !t.hasSourceLoopPatch());
+    return t;
+  };
+  f.code[f.secondBound] = 0x71002d1f;
+  assert(reject().sourceSepCapacity == 11);
+  f.code[f.secondBound] = 0x71004d3f; // 別の添字の検査では代用できない。
+  reject();
+  f.code[f.secondBound] = f.nop;
+  reject();
+  f.code[f.bound] = f.nop;
+  assert(!reject().sourceSepCapacity);
+  f.code[f.bound] = f.code[f.secondBound] = 0x71004d1f;
+  f.code[f.zero] = movSize(12) | 24;
+  reject();
+  f.code[f.zero] = 0x2a1f03f8;
+  f.code[f.uuid] = f.nop;
+  reject();
+  f.code[f.uuid] = movSize(0x110b) | 8;
+  f.code[f.increment + 1] = 0x6b1902ff;
+  reject();
+  f.code[f.increment + 1] = 0x6b1802ff;
+  assert(f.scan().hasSourceLoopPatch());
+  // ログは存在するが参照元が検証できなければ拡張しない。
+  const auto adrp = f.code[f.sep + 1];
+  f.code[f.sep + 1] = f.nop;
+  reject();
+  f.code[f.sep + 1] = adrp;
+  const auto branch = f.code[f.split + 2];
+  f.code[f.split + 2] = condition(f.at(f.split + 2), f.at(f.split), 0xc);
+  assert(!f.scan().inlineSourceListSplitPatch);
+  f.code[f.split + 2] = branch;
+  std::copy_n(f.code + f.split - 2, 5, f.code + f.split + 4);
+  const auto conflict = f.scan();
+  assert(conflict.sourceLoopConflict && !conflict.hasSourceLoopPatch() && !conflict.conflictMask);
+  f.code[f.split + 4] = f.nop;
+  assert(f.scan().hasSourceLoopPatch());
+  f.emit(paciasp);
+  f.reference(f.log);
+  assert(reject().sourceLoopConflict);
+}
+
 void checkSinkCtor(unsigned first = 13) {
   Fixture f;
   const auto alloc = f.next();
@@ -2068,6 +2267,9 @@ int main() {
   checkAidl16();
   checkScheduledHal();
   checkPlaybackDiagnostics();
+  checkSourceRegistration();
+  checkSourceSepBranches();
+  checkSourceRegistrationFailures();
   checkSinkCtor();
   checkSinkCtor(11);
   checkSinkCtor(12);

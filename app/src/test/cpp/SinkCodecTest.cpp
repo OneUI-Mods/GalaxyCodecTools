@@ -5,6 +5,7 @@
 #include <cassert>
 #include <string>
 #include <tuple>
+#include <vector>
 
 AacSinkDiagSnapshot codec::aacSinkDiagSnapshot() noexcept { return {}; }
 
@@ -1417,6 +1418,105 @@ void checkAdaptiveHooks() {
   assert(aptxAdHalHits == 3);
 }
 
+void checkSourcePatchTransaction() {
+  const size_t pageSize = sysconf(_SC_PAGESIZE);
+  const size_t stride = pageSize / sizeof(uint32_t);
+  std::vector<uint32_t> code(3 * stride);
+  constexpr std::array<uint32_t, 3> originals{0x7100233f, 0x71001eff, 0x52800117};
+  const auto pc = reinterpret_cast<Address>(code.data());
+  image = {};
+  image.baseAddress = pc - 16;
+  static std::array<Address, 3> pages{};
+  static std::array<bool, 3> writable{};
+  static unsigned calls{}, failAt{};
+  for (size_t i = 0; i < originals.size(); ++i) {
+    code[i * stride] = originals[i];
+    const auto address = pc + i * pageSize;
+    image.executable[i] = {address, address + 4};
+    pages[i] = address - address % pageSize;
+  }
+  targets = {.inlineSourceLoopPatch = pc, .inlineSourceLoopOriginal = originals[0],
+             .inlineSourceLoopReplacement = 0x7100333f, .inlineSourceListSplitPatch = pc + pageSize,
+             .inlineSourceListSplitOriginal = originals[1], .inlineSourceListSplitReplacement = 0x71002eff,
+             .sourceSepLoopPatch = pc + 2 * pageSize, .sourceSepLoopOriginal = originals[2],
+             .sourceSepLoopReplacement = 0x52800197, .sourceSepStockLimit = 8, .sourceSepCapacity = 19,
+             .sourceSepRequired = true, .sourceSepReady = true, .sinkSbcIndex = 12};
+  const auto protect = +[](void *page, size_t size, int mode) {
+    assert(size == pages[1] - pages[0]);
+    const auto it = std::find(pages.begin(), pages.end(), reinterpret_cast<Address>(page));
+    assert(it != pages.end());
+    auto &open = writable[it - pages.begin()];
+    assert(mode == (PROT_READ | PROT_EXEC | (open ? 0 : PROT_WRITE)));
+    if (++calls == failAt) return -1;
+    open = !open;
+    return 0;
+  };
+  const auto expectFailure = [&](unsigned failure, const char *error, size_t changed = 3) {
+    calls = 0;
+    failAt = failure;
+    if (changed < 3) code[changed * stride] ^= 1;
+    assert(!patchSourceLoop(image, targets, protect));
+    assert(!sourceLoopPatched && !sourceListSplitPatched && !sourceSepLoopPatched);
+    assert(std::string_view(sourceLoopPatchError.load()) == error);
+    for (size_t i = 0; i < originals.size(); ++i) {
+      assert(!writable[i]);
+      // 競合した命令は変更せず、それより前の命令はすべて元に戻す。
+      assert(code[i * stride] == (originals[i] ^ unsigned(i == changed)));
+    }
+    if (changed < 3) code[changed * stride] ^= 1;
+  };
+  targets.inlineSourceListSplitPatch = pc;
+  expectFailure(0, "split_invalid_target");
+  assert(!calls);
+  targets.inlineSourceListSplitPatch = pc + pageSize;
+  targets.sourceSepLoopPatch += 4;
+  expectFailure(0, "sep_invalid_target");
+  assert(!calls);
+  targets.sourceSepLoopPatch -= 4;
+  expectFailure(3, "split_protect_write");
+  expectFailure(4, "split_restore_rx");
+  expectFailure(0, "split_changed", 1);
+  expectFailure(5, "sep_protect_write");
+  expectFailure(6, "sep_restore_rx");
+  expectFailure(0, "sep_changed", 2);
+  // 復旧中に前のページの保護変更が一度失敗しても、最後まで巻き戻す。
+  expectFailure(7, "sep_changed", 2);
+  targets.inlineSourceListSplitPatch = 0;
+  expectFailure(3, "sep_protect_write");
+  targets.inlineSourceListSplitPatch = pc + pageSize;
+  targets.sourceSepReady = false;
+  targets.sourceSepCapacity = 8;
+  installSoftwareCodecHooks({});
+  assert(std::string_view(llFailStep.load()) == "loop_patch");
+  assert(std::string_view(sourceLoopPatchError.load()) == "sep_capacity");
+  targets.sourceSepReady = true;
+  targets.sourceSepCapacity = 19;
+  examined = true;
+  for (bool gate : {false, true}) {
+    calls = failAt = 0;
+    targets.hasLhdcv5Gate = gate;
+    assert(patchSourceLoop(image, targets, protect));
+    assert(sourceLoopPatched && sourceListSplitPatched && sourceSepLoopPatched);
+    assert(code[0] == (gate ? 0x71002f3fu : 0x7100333fu));
+    assert(code[stride] == (gate ? 0x71002affu : 0x71002effu));
+    assert(code[2 * stride] == (gate ? 0x52800177u : 0x52800197u));
+    assert(patchSourceLoop(image, targets, protect) && calls == 6);
+    readStatus();
+    char expected[192];
+    std::snprintf(expected, sizeof(expected),
+                  ";loop_patch_err=none;split_patch=1;rva_split_patch=0x%zx;sep_patch=1;"
+                  "rva_sep_patch=0x%zx;sep_limit=8;sep_cap=19;", pageSize + 16, 2 * pageSize + 16);
+    assert(status.find(expected) != status.npos);
+    for (size_t i = 0; i < originals.size(); ++i) {
+      assert(!writable[i]);
+      code[i * stride] = originals[i];
+    }
+    sourceLoopPatched = sourceListSplitPatched = sourceSepLoopPatched = false;
+  }
+  image = {};
+  targets = {};
+}
+
 void checkAptxLlHooks() {
   static std::array<bool, 20> hooked{};
   static Address failAt{};
@@ -2591,6 +2691,7 @@ int main() {
   assert(nativeEvents.read() == after);
   checkCoreDiagnostics();
   checkQtiCommands();
+  checkSourcePatchTransaction();
   checkAptxLlHooks();
   checkLeAudioPreferredMatch();
   checkLeAudioContextOverride();

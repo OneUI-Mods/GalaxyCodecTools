@@ -8,6 +8,9 @@
     <string name="compile_only">Compile-time reference only</string>
     <string name="audio_no_device">No Bluetooth audio device connected.</string>
     <string name="audio_connected">Connected</string>
+    <string name="audio_device_selector">Connected devices</string>
+    <string name="audio_standby">Standby</string>
+    <string name="audio_activate_device">Set active</string>
     <string name="audio_disconnected">Not connected</string>
     <string name="audio_enabled">Enabled</string>
     <string name="audio_bluetooth_off">Bluetooth is off.</string>
@@ -43,6 +46,7 @@
     <string name="status_protected">Crash protection</string>
     <string name="status_system_waiting">Fast switching · Waiting for system_server</string>
     <string name="supported">Snapdragon</string>
+    <string name="soc_exynos_beta">Exynos (Beta)</string>
     <string name="unsupported">Unsupported device</string>
     <string name="awaiting">Waiting for Bluetooth. Enable this module for com.android.bluetooth in Vector.</string>
     <string name="running">Module active</string>

@@ -243,6 +243,29 @@ class SnapdragonGuardTest {
         }
     }
 
+    @Test fun exynosLabelUsesManufacturerBeforeModelOrPlatform() {
+        val vendor = "ro.soc.manufacturer"
+        for (name in listOf("Samsung", " Samsung Electronics ", "SLSI")) {
+            assertTrue(SnapdragonGuard.isExynosSoc(mapOf(vendor to name)))
+        }
+        for (name in listOf("Qualcomm", "QTI", "Samsung Qualcomm", "MediaTek", "Google")) {
+            assertFalse(SnapdragonGuard.isExynosSoc(exynos + (vendor to name)))
+        }
+        assertFalse(SnapdragonGuard.isExynosSoc(mapOf(vendor to "Google", "ro.soc.model" to "Tensor G4")))
+        assertFalse(SnapdragonGuard.isExynosSoc(mapOf("ro.soc.model" to "Snapdragon 8 Elite")))
+        assertFalse(SnapdragonGuard.isExynosSoc(emptyMap()))
+    }
+
+    @Test fun exynosLabelRecognizesPlatformCodesOnlyWithMissingManufacturer() {
+        for (key in listOf("ro.soc.model", "ro.board.platform", "ro.hardware")) {
+            for (value in listOf("s5e9945", " S5E9955 ", "s5e8845", "Exynos 2600", "Samsung EXYNOS")) {
+                assertTrue(SnapdragonGuard.isExynosSoc(mapOf(key to value)))
+                assertTrue(SnapdragonGuard.isExynosSoc(mapOf("ro.soc.manufacturer" to " Unknown ", key to value)))
+            }
+            assertFalse(SnapdragonGuard.isExynosSoc(mapOf(key to "other-s5e9945")))
+        }
+    }
+
     @Test fun radioWorksIndependentlyOfSocAndDeviceBrand() {
         for (device in listOf(exynos, mapOf("ro.soc.manufacturer" to "MediaTek"), emptyMap())) {
             val props = device + radio

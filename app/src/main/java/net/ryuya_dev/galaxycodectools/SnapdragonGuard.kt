@@ -35,6 +35,18 @@ internal object SnapdragonGuard {
         return vendor == "qti" || "qualcomm" in vendor
     }
 
+    // 表示・診断専用。メーカーを取得できない場合に限り、型番や基板名を参照する。
+    fun isExynosSoc(props: Map<String, String>): Boolean {
+        if (isSnapdragonSoc(props)) return false
+        val vendor = props["ro.soc.manufacturer"].orEmpty().trim().lowercase()
+        if ("samsung" in vendor || "slsi" in vendor) return true
+        if (vendor !in missingValues) return false
+        return listOf("ro.soc.model", "ro.board.platform", "ro.hardware").any { key ->
+            val value = props[key].orEmpty().trim().lowercase()
+            "exynos" in value || value.startsWith("s5e")
+        }
+    }
+
     // 共通 HAL の適用でも R2.1 / R2.2 のプロパティが立つため、無線の根拠とは分ける。
     fun hasQualcommBluetooth(props: Map<String, String>): Boolean {
         if (props[QCOM_BT_SOC].orEmpty().trim().lowercase() !in missingValues || qhsNvmActive(props)) return true

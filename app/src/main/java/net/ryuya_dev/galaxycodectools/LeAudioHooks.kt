@@ -151,6 +151,8 @@ internal class PendingLeAudioProbe(
 
     fun expired(now: Long) = now >= deadline
 
+    fun targets(device: BluetoothDevice) = address.equals(device.address, ignoreCase = true)
+
     fun accepts(deviceAddress: String, uuidStrings: Iterable<String>, now: Long) =
         address == deviceAddress && !expired(now) && LeAudioPolicy.hasLeAudioUuid(uuidStrings)
 
@@ -569,7 +571,18 @@ internal data class LeAudioLiveSnapshot(
     val currentOutput: LeAudioCodecSpec? = null,
     val currentInput: LeAudioCodecSpec? = null,
     val selectableOutputs: List<LeAudioCodecSpec> = emptyList(),
-)
+    val memberDevices: List<BluetoothDevice> = emptyList(),
+) {
+    // 左右の代表が入れ替わっても、接続メンバーが同じなら画面の選択を保つ。
+    val key: String
+        get() = memberDevices.minOfOrNull { it.audioKey(groupId) } ?: device?.audioKey(groupId).orEmpty()
+
+    fun deviceForKey(key: String): BluetoothDevice? {
+        fun matches(item: BluetoothDevice) = item.audioKey(groupId) == key ||
+            (item.address.isNullOrBlank() && item.audioKey() == key)
+        return device?.takeIf(::matches) ?: memberDevices.firstOrNull(::matches)
+    }
+}
 
 internal class LeAudioHooks(
     private val context: Context,
@@ -624,7 +637,8 @@ internal class LeAudioHooks(
     @Volatile private var retired = false
     @Volatile private var status = "unmatched"
     @Volatile private var summary = ""
-    private val groups = mutableMapOf<Int, Group>()
+    // ハンドラーで更新し、ライブ表示用の作業スレッドでも参照する。
+    private val groups = ConcurrentHashMap<Int, Group>()
     @Volatile private var selected: Group? = null
     @Volatile private var manualOutput: LeAudioCodecSpec? = null
     @Volatile private var manualGameMode: Boolean? = null
@@ -663,77 +677,101 @@ internal class LeAudioHooks(
 
     private fun liveService() = leAudioService() ?: native.get().profileField("mService")
 
-    // 左右の機器の片方だけが接続される場合や、アクティブ機器の一覧に null が含まれる場合がある。
-    private fun firstDevice(service: Any?, method: String) = runCatching {
-        (service.profileCall(method) as? Collection<*>)?.firstNotNullOfOrNull { it as? BluetoothDevice }
-    }.getOrNull()
-
-    // 片耳の切断で一覧が変わる前に、同じグループの左右を主機から順に確定する。
-    private fun groupDevices(service: Any, primary: BluetoothDevice): List<BluetoothDevice> {
-        val groupId = service.profileCall("getGroupId", primary) as? Int ?: -1
-        if (groupId < 0) return listOf(primary)
-        return buildList {
-            add(primary)
-            val seen = mutableSetOf(primary.address)
-            for (method in listOf("getActiveDevices", "getConnectedDevices")) {
-                val devices = service.profileCall(method) as? Collection<*> ?: continue
-                for (device in devices) {
-                    if (device is BluetoothDevice && seen.add(device.address) &&
-                        service.profileCall("getGroupId", device) == groupId) add(device)
-                }
-            }
-        }
-    }
-
     // LE と Classic の UUID が別々のキャッシュにある場合も、取得できた側の情報を残す。
     @SuppressLint("MissingPermission")
     private fun deviceUuids(device: BluetoothDevice, adapter: Any? = loader.adapterService()): List<String> =
         adapter.profileCall("getRemoteUuids", device).uuidStrings() +
             runCatching { device.uuids.uuidStrings() }.getOrDefault(emptyList())
 
-    private fun supportsLeAudio(device: BluetoothDevice) = LeAudioPolicy.hasLeAudioUuid(deviceUuids(device))
+    private fun supportsLeAudio(device: BluetoothDevice, service: Any?) =
+        LeAudioPolicy.hasLeAudioUuid(deviceUuids(device, A2dpSymbols(loader).getAdapterService(service)))
 
-    fun liveSnapshot(fallbackDevice: BluetoothDevice?): LeAudioLiveSnapshot = runCatching {
+    private fun serviceSnapshot(service: Any?) = LeAudioLiveSnapshot(
+        serviceAvailable = service != null,
+        gameModeAvailable = gameMethod != null,
+        inGame = inGame == true,
+    )
+
+    fun liveSnapshots(): List<LeAudioLiveSnapshot> = liveSnapshots(liveService())
+
+    private fun liveSnapshots(service: Any?): List<LeAudioLiveSnapshot> {
+        if (service == null) return emptyList()
+        val active = service.profileDevices("getActiveDevices")
+        val activeKeys = active.mapTo(mutableSetOf()) { it.audioKey() }
+        // アクティブな側を先頭にし、グループ未確定の機器はアドレスごとに分ける。
+        val devices = (active + service.profileDevices("getConnectedDevices")).distinctBy { it.audioKey() }
+        val membersByGroup = devices.groupBy { device ->
+            val id = service.profileCall("getGroupId", device) as? Int ?: -1
+            id to if (id >= 0) "" else device.audioKey()
+        }
+        val common = serviceSnapshot(service)
+        return membersByGroup.map { (key, members) ->
+            val groupId = key.first
+            val group = selected?.takeIf { it.id == groupId } ?: groups[groupId]
+            common.copy(
+                device = members.first(), memberDevices = members,
+                supported = true, enabled = true, connected = true,
+                active = members.first().audioKey() in activeKeys,
+                groupId = groupId,
+                // 未使用の方向に返る CODEC_INVALID は診断用に残し、ライブ表示からだけ除く。
+                currentOutput = group?.currentOutput?.takeIf { it.codecType != LeAudioPolicy.CODEC_INVALID },
+                currentInput = group?.currentInput?.takeIf { it.codecType != LeAudioPolicy.CODEC_INVALID },
+                selectableOutputs = group?.selectableOutputs.orEmpty(),
+            )
+        }
+    }
+
+    fun snapshotForDevice(device: BluetoothDevice) = snapshotForDevice(device, liveSnapshots())
+
+    fun snapshotForDevice(device: BluetoothDevice, snapshots: List<LeAudioLiveSnapshot>): LeAudioLiveSnapshot {
+        val key = device.audioKey()
+        snapshots.firstOrNull { it.deviceForKey(key) != null }?.let { return it }
+        // 別の機器の接続やポリシーを引き継がず、指定された機器の情報だけを参照する。
         val service = liveService()
-        val active = firstDevice(service, "getActiveDevices")
-        val connected = active ?: firstDevice(service, "getConnectedDevices")
-        val device = connected ?: fallbackDevice
-        val policy = device?.let { service.profileCall("getConnectionPolicy", it) }
-        val group = selected?.takeIf { connected != null }
-        LeAudioLiveSnapshot(
-            serviceAvailable = service != null,
+        return serviceSnapshot(service).copy(
             device = device,
-            supported = connected != null || (device != null && supportsLeAudio(device)),
-            enabled = connected != null || policy == LeAudioPolicy.CONNECTION_POLICY_ALLOWED,
-            gameModeAvailable = gameMethod != null,
-            inGame = inGame == true,
-            connected = connected != null,
-            active = active != null,
-            groupId = group?.id ?: -1,
-            // 未使用の方向に返る CODEC_INVALID は診断用に残し、ライブ表示からだけ除く。
-            currentOutput = group?.currentOutput?.takeIf { it.codecType != LeAudioPolicy.CODEC_INVALID },
-            currentInput = group?.currentInput?.takeIf { it.codecType != LeAudioPolicy.CODEC_INVALID },
-            selectableOutputs = group?.selectableOutputs.orEmpty(),
+            supported = supportsLeAudio(device, service),
+            enabled = service.profileCall("getConnectionPolicy", device) == LeAudioPolicy.CONNECTION_POLICY_ALLOWED,
         )
-    }.getOrDefault(LeAudioLiveSnapshot())
+    }
+
+    fun liveSnapshot(fallbackDevice: BluetoothDevice?): LeAudioLiveSnapshot {
+        if (fallbackDevice != null) return snapshotForDevice(fallbackDevice)
+        val service = liveService()
+        return liveSnapshots(service).firstOrNull() ?: serviceSnapshot(service)
+    }
 
     fun setDeviceLeAudioEnabled(
         enable: Boolean, fallbackDevice: BluetoothDevice?, onDone: (Boolean, String) -> Unit,
+    ) = setDeviceLeAudioEnabled(enable, fallbackDevice, explicitTarget = false, onDone = onDone)
+
+    fun setDeviceLeAudioEnabled(
+        enable: Boolean, fallbackDevice: BluetoothDevice?, explicitTarget: Boolean, onDone: (Boolean, String) -> Unit,
     ) = post("live.toggle") {
         val reason = runCatching {
-            setDeviceLeAudioEnabled(liveService(), enable, fallbackDevice)
+            setDeviceLeAudioEnabled(liveService(), enable, fallbackDevice, explicitTarget)
         }.getOrDefault("failed")
         onDone(reason.isEmpty(), reason)
     }
 
-    internal fun setDeviceLeAudioEnabled(service: Any?, enable: Boolean, fallbackDevice: BluetoothDevice?): String {
-        val connected = firstDevice(service, "getActiveDevices") ?: firstDevice(service, "getConnectedDevices")
-        val device = connected ?: fallbackDevice ?: return "no_device"
-        if (service == null) return "unsupported"
-        if (connected == null && !supportsLeAudio(device)) return "unsupported"
-        // 探索中にオフにした機器が、遅れて届いた UUID 通知で再び有効にならないようにする。
-        cancelPendingProbe()
-        val targets = if (connected != null) groupDevices(service, connected) else listOf(device)
+    internal fun setDeviceLeAudioEnabled(service: Any?, enable: Boolean, fallbackDevice: BluetoothDevice?): String =
+        setDeviceLeAudioEnabled(service, enable, fallbackDevice, explicitTarget = false)
+
+    internal fun setDeviceLeAudioEnabled(
+        service: Any?, enable: Boolean, fallbackDevice: BluetoothDevice?, explicitTarget: Boolean,
+    ): String {
+        if (explicitTarget && fallbackDevice == null) return "no_device"
+        val snapshots = liveSnapshots(service)
+        val connected = if (explicitTarget) {
+            val key = requireNotNull(fallbackDevice).audioKey()
+            snapshots.firstOrNull { it.deviceForKey(key) != null }
+        } else snapshots.firstOrNull()
+        val device = connected?.device ?: fallbackDevice ?: return "no_device"
+        if (service == null || connected == null && !supportsLeAudio(device, service)) return "unsupported"
+        // 片耳の切断で一覧が変わる前に、操作する左右の機器を確定する。
+        val targets = connected?.memberDevices ?: listOf(device)
+        // 遅れて届く UUID 通知による再有効化を防ぎ、他機器の探索は維持する。
+        cancelPendingProbe(if (explicitTarget) targets else null)
         val accepted = if (enable) {
             var requested = false
             for (target in targets) {
@@ -760,6 +798,16 @@ internal class LeAudioHooks(
         }
     }
 
+    fun activateDevice(device: BluetoothDevice, onDone: (Boolean, String) -> Unit) = post("live.activate") {
+        val service = liveService()
+        val reason = when {
+            service == null -> "unsupported"
+            service.profileCall("setActiveDevice", device) == true -> ""
+            else -> "failed"
+        }
+        onDone(reason.isEmpty(), reason)
+    }
+
     fun requestManualGameMode(enable: Boolean, onDone: (Boolean, String) -> Unit) = post("live.game") {
         val reason = runCatching {
             if (gameMethod == null) return@runCatching "unsupported"
@@ -777,12 +825,19 @@ internal class LeAudioHooks(
         onDone(reason.isEmpty(), reason)
     }
 
-    fun requestManualOutput(spec: LeAudioCodecSpec?, onDone: (Boolean, String) -> Unit) = post("live.output") {
+    fun requestManualOutput(spec: LeAudioCodecSpec?, onDone: (Boolean, String) -> Unit) =
+        requestManualOutput(spec, groupId = -1, onDone = onDone)
+
+    fun requestManualOutput(
+        spec: LeAudioCodecSpec?, groupId: Int = -1, onDone: (Boolean, String) -> Unit,
+    ) = post("live.output") {
         val reason = runCatching {
             val group = selected ?: return@runCatching "no_device"
             val service = liveService() ?: return@runCatching "unsupported"
-            val instance = service.profileField("mNativeInterface") ?: native.get() ?: return@runCatching "unsupported"
+            // タップ後に出力先が変わっていたら、新しいグループへ要求を転送しない。
+            if (groupId >= 0 && groupId != group.id) return@runCatching "no_device"
             if (activeGroup(service, group.id) != group.id) return@runCatching "no_device"
+            val instance = service.profileField("mNativeInterface") ?: native.get() ?: return@runCatching "unsupported"
             if (spec != null && spec !in LeAudioPolicy.manualOutputs(group.selectableOutputs, group.currentOutput)) {
                 return@runCatching "not_selectable"
             }
@@ -1230,8 +1285,9 @@ internal class LeAudioHooks(
         }
     }
 
-    @Synchronized private fun cancelPendingProbe() {
+    @Synchronized private fun cancelPendingProbe(targets: List<BluetoothDevice>? = null) {
         val probe = pendingProbe ?: return
+        if (targets != null && targets.none(probe::targets)) return
         pendingProbe = null
         removeCallbacks(probe)
     }

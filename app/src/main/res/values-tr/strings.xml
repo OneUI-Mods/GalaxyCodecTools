@@ -8,6 +8,9 @@
     <string name="compile_only">Yalnızca derleme zamanı referansı</string>
     <string name="audio_no_device">Bağlı Bluetooth ses cihazı yok.</string>
     <string name="audio_connected">Bağlı</string>
+    <string name="audio_device_selector">Bağlı cihazlar</string>
+    <string name="audio_standby">Beklemede</string>
+    <string name="audio_activate_device">Etkinleştir</string>
     <string name="audio_disconnected">Bağlı değil</string>
     <string name="audio_enabled">Etkin</string>
     <string name="audio_bluetooth_off">Bluetooth kapalı.</string>
@@ -43,6 +46,7 @@
     <string name="status_protected">Çökme koruması</string>
     <string name="status_system_waiting">Hızlı geçiş · system_server bekleniyor</string>
     <string name="supported">Snapdragon</string>
+    <string name="soc_exynos_beta">Exynos (Beta)</string>
     <string name="unsupported">Desteklenmeyen cihaz</string>
     <string name="awaiting">Bluetooth bekleniyor. Vector\'da com.android.bluetooth için bu modülü etkinleştirin.</string>
     <string name="running">Modül etkin</string>

@@ -11,6 +11,7 @@ namespace {
 constexpr uint32_t paciasp = 0xd503233f;
 constexpr uint32_t saveShadowCallStack = 0xf800865e;
 constexpr std::string_view aacChannelError = "Unknown AAC channel_mode={}";
+constexpr std::string_view sourceSepLog = "Skipping the codec index for codec index {}";
 // 最初の四つは診断用ゲートマスクのビット順と一致させる。
 enum TextIndex : size_t {
   AptxHd, Lhdcv5, Opus, Lc3, OpusPriority, HalDisabled, HalUpdate, SinkSupport, Decoder, TextCount,
@@ -273,9 +274,26 @@ Address inlineSourceLimit(const Image &image, Range fn, const Targets &out) {
   return cmp;
 }
 
+// リストのノード確保直後に、番号が 7 を超えると受信側へ進む比較を探す。
+Candidate sourceListSplit(Range fn) {
+  Candidate split{};
+  for (auto pc = fn.start; fn.contains(pc, 16); pc += 4) {
+    if (word(pc) != 0x52800300 || !branch(pc + 4)) continue;
+    for (auto cmp = pc + 8; cmp <= pc + 12; cmp += 4) {
+      const auto op = word(cmp);
+      if ((op & 0xfffffc1f) != 0x71001c1f || ((op >> 5) & 31) == 31) continue;
+      for (auto q = cmp + 4; q <= cmp + 8 && fn.contains(q, 4); q += 4) {
+        const auto sink = conditional(q, 0xc);
+        if (sink > q && fn.contains(sink, 4)) split.record(cmp);
+      }
+    }
+  }
+  return split;
+}
+
 // Opus の優先度ログがある初期化関数だけを調べる。複数一致でも他の機能には影響させない。
 void findSourceLoopPatch(const Image &image, Address start, Targets &out) {
-  const auto fn = functionRange(image, start, 0x600);
+  const auto fn = functionRange(image, start, 0x800);
   Candidate candidate{};
   if (const auto limit = inlineSourceLimit(image, fn, out)) candidate.record(limit);
   for (auto pc = fn.start; fn.contains(pc, 12); pc += 4) {
@@ -285,12 +303,21 @@ void findSourceLoopPatch(const Image &image, Address start, Targets &out) {
     if ((cmp & 0xffc003ff) != (0x7100001fu | (reg << 5)) || limit < 8 || limit > 10) continue;
     if ((word(pc + 8) & 0xff00001e) == 0x54000000) candidate.record(pc + 4);
   }
-  if (const auto address = candidate.unique()) {
-    out.inlineSourceLoopPatch = address;
-    out.inlineSourceLoopOriginal = word(address);
-    // 比較値は排他的上限。最初の受信コーデックを送信側で生成しない。
-    const unsigned limit = out.sinkSbcIndex >= 12 ? 12 : 11;
-    out.inlineSourceLoopReplacement = (out.inlineSourceLoopOriginal & ~(0xfffu << 10)) | (limit << 10);
+  out.sourceLoopConflict |= candidate.conflict;
+  const auto address = candidate.unique();
+  if (!address) return;
+  out.inlineSourceLoopPatch = address;
+  out.inlineSourceLoopOriginal = word(address);
+  // ループでは排他的上限、振り分けでは送信側の最後の番号と比較する。
+  const auto limit = out.sourceLoopLimit();
+  out.inlineSourceLoopReplacement = (out.inlineSourceLoopOriginal & ~(0xfffu << 10)) | (limit << 10);
+  const auto split = sourceListSplit(fn);
+  out.sourceLoopConflict |= split.conflict;
+  if (const auto cmp = split.unique()) {
+    out.inlineSourceListSplitPatch = cmp;
+    out.inlineSourceListSplitOriginal = word(cmp);
+    out.inlineSourceListSplitReplacement = (out.inlineSourceListSplitOriginal & ~(0xfffu << 10)) |
+        ((limit - 1) << 10);
   }
 }
 
@@ -723,6 +750,162 @@ Address prologueStart(Range segment, Address load, Address limit) {
   return frame;
 }
 
+// 最後の送受信 UUID の判定後、開始番号をゼロにした経路だけを追う。
+// 受信側では上限を先に設定してから開始番号に 12 や 13 を代入する版もある。
+Candidate sourceSepLimit(Range setup, unsigned indexReg, unsigned limitReg) {
+  Address source{}, sink{};
+  for (auto pc = setup.start; pc < setup.end; pc += 4) {
+    const auto op = word(pc);
+    if ((op & 31) == 31) continue;
+    if ((op & ~31u) == 0x52822140) source = pc;
+    if ((op & ~31u) == 0x52822160) sink = pc;
+  }
+  if (!source || !sink) return {};
+  setup.start = std::max(source, sink) + 4;
+  // A25 では UUID 不一致時の既定経路にも同じ MOV がある。送信側の開始点を
+  // 一致時の経路に限定し、そこから共通の上限設定への分岐は許可する。
+  auto end = setup.end;
+  if (source > sink && setup.contains(source + 4, 8)) {
+    const auto cmp = word(source + 4);
+    const auto other = conditional(source + 8, 1);
+    if ((cmp & 0xfffffc1f) == (0x6b00001f | ((word(source) & 31) << 16)) &&
+        other > source + 8 && setup.contains(other, 4)) {
+      setup.start = source + 12;
+      end = other;
+    }
+  }
+  Candidate candidate{};
+  for (auto pc = setup.start; pc < end; pc += 4) {
+    if (word(pc) != (0x2a1f03e0 | indexReg)) continue;
+    for (auto q = pc + 4; q <= pc + 16 && q < end; q += 4) {
+      const auto op = word(q);
+      const bool jumpToLimit = (op & 0xfc000000) == 0x14000000;
+      const auto mov = jumpToLimit ? directTarget(q) : q;
+      if (setup.contains(mov, 4) && (word(mov) & 0xffe0001f) == (0x52800000 | limitReg))
+        candidate.record(mov);
+      if (invalidatesPage(op, indexReg)) break;
+    }
+  }
+  // 分岐先が受信上限で、その後に受信側の開始番号が入る場合は採用しない。
+  if (const auto mov = candidate.unique()) {
+    for (auto pc = mov + 4; pc <= mov + 16 && pc < setup.end; pc += 4) {
+      const auto op = word(pc);
+      if ((op & 0xffe0001f) == (0x52800000 | indexReg)) return {};
+      if (invalidatesPage(op, indexReg)) break;
+    }
+  }
+  return candidate;
+}
+
+// 各 32 バイト要素のアドレス計算について、同じ添字を検査する CMP と B.HS を照合する。
+// 比較と分岐の間にストアが入る版もある。別の要素の検査は流用しない。
+bool sourceSepBounds(Range body, uint32_t &capacity) {
+  uint32_t minimum = UINT32_MAX;
+  bool complete = true;
+  auto begin = body.start;
+  for (auto pc = body.start; pc < body.end; pc += 4) {
+    const auto add = word(pc);
+    if ((add & 0xffe0fc00) != 0x8b001400) continue;
+    const auto index = (add >> 16) & 31;
+    bool guarded = false, hasBoundsBranch = false;
+    for (auto q = pc; q > begin && pc - q < 24;) {
+      const auto op = word(q -= 4);
+      if (conditional(q, 2) > pc) {
+        hasBoundsBranch = true;
+      } else if (hasBoundsBranch && (op & 0xffc003ff) == (0x7100001f | (index << 5))) {
+        minimum = std::min(minimum, (op >> 10) & 0xfff);
+        guarded = true;
+        hasBoundsBranch = false;
+      } else if (invalidatesPage(op, index) || ((op & 0x0a000000) != 0x08000000 && op != 0xd503201f)) {
+        break;
+      }
+    }
+    complete &= guarded && index != 31;
+    begin = pc + 4;
+  }
+  if (minimum == UINT32_MAX) return false;
+  capacity = minimum;
+  return complete;
+}
+
+// 通常の文字列走査で参照を収集し、受信 SBC の番号が確定してから上限を判定する。
+struct SourceSepScan {
+  Candidate function{}, loop{};
+  Address loopEnd{};
+
+  void observe(const Image &image, Range segment, Address start, Address ref) {
+    // 登録処理がインライン化された版では、先頭からログまで約 0x1250 バイトあり、
+    // 途中の早期リターンで逆向きの探索が止まる。その場合は順方向で確認した入口を使う。
+    constexpr size_t window = 0x2000;
+    const auto entry = prologueStart(segment, ref, window);
+    const auto fn = functionRange(image, entry ? entry : start, window);
+    if (!fn.contains(ref, 4)) {
+      function.conflict = true;
+      return;
+    }
+    function.record(fn.start);
+    for (auto pc = ref; pc <= ref + 0x80 && fn.contains(pc, 12); pc += 4) {
+      const auto add = word(pc), index = add & 31;
+      if (index == 31 || add != (0x11000400 | (index << 5) | index)) continue;
+      const auto end = conditional(pc + 8, 0);
+      if (end <= pc + 8 || !fn.contains(end, 4)) continue;
+      const auto cmp = word(pc + 4);
+      const auto left = (cmp >> 5) & 31, right = (cmp >> 16) & 31;
+      if ((cmp & 0xffc003ff) == (0x7100001f | (index << 5)) ||
+          ((cmp & 0xffe0fc1f) == 0x6b00001f && left != 31 && right != 31 && left != right &&
+           (index == left || index == right))) {
+        loop.record(pc);
+        loopEnd = end;
+      }
+    }
+  }
+
+  void findSourceSepLoopPatch(const Image &image, Targets &out) const {
+    out.sourceSepRequired = function.value || function.conflict;
+    // 文字列だけが残り、参照命令を解決できない版でも未検証の拡張を許可しない。
+    if (!out.sourceSepRequired) {
+      for (const auto range : image.constants) {
+        if (!range.start) break;
+        if (!range.contains(range.start, sourceSepLog.size())) continue;
+        const std::string_view data(reinterpret_cast<const char *>(range.start), range.end - range.start);
+        if (data.find(sourceSepLog) != data.npos) {
+          out.sourceSepRequired = true;
+          break;
+        }
+      }
+      return;
+    }
+    out.sourceLoopConflict |= function.conflict || loop.conflict;
+    const auto pc = loop.unique();
+    if (!function.unique() || !pc) return;
+    const auto cmp = word(pc + 4);
+    Address mov{};
+    if ((cmp & 0xffe0fc1f) == 0x6b00001f) {
+      const auto index = word(pc) & 31, left = (cmp >> 5) & 31, right = (cmp >> 16) & 31;
+      const auto candidate = sourceSepLimit({function.value, pc}, index, left == index ? right : left);
+      out.sourceLoopConflict |= candidate.conflict;
+      mov = candidate.unique();
+      if (!mov || !image.isCode(mov)) return;
+      out.sourceSepStockLimit = (word(mov) >> 5) & 0xffff;
+    } else {
+      out.sourceSepStockLimit = (cmp >> 10) & 0xfff;
+    }
+    const auto limit = out.sourceLoopLimit();
+    if (out.sourceSepStockLimit >= limit) {
+      out.sourceSepReady = true;
+      return;
+    }
+    // One UI 7 の即値比較は診断だけに使う。配列が狭い版や検査の欠けた版も変更しない。
+    const Range body{pc + 12, loopEnd};
+    if (!sourceSepBounds(body, out.sourceSepCapacity) || out.sourceSepCapacity < limit ||
+        !mov || !out.sourceSepStockLimit) return;
+    out.sourceSepLoopPatch = mov;
+    out.sourceSepLoopOriginal = word(mov);
+    out.sourceSepLoopReplacement = (out.sourceSepLoopOriginal & ~(0xffffu << 5)) | (limit << 5);
+    out.sourceSepReady = true;
+  }
+};
+
 // レジスタ退避と交互に並ぶこともあるため、確定した入口から即値ロード直前までを調べる。
 bool hasCallContextFields(Address start, Address load) {
   bool readsCall = false, writesVoip = false;
@@ -996,6 +1179,7 @@ struct SbcScan {
 
 Targets resolve(const Image &image) {
   SbcScan sbc{};
+  SourceSepScan sep{};
   Candidate parser{}, builder{}, rejection{}, response{}, abortReq{}, disableCurrentCodec{};
   Candidate preferredMatch{};
   PropertyCalls voice{}, extension{};
@@ -1063,6 +1247,7 @@ Targets resolve(const Image &image) {
       }
       if (direct) continue;
       if (label.empty()) continue;
+      if (label == sourceSepLog) sep.observe(image, segment, start, addPc);
       for (size_t i = 0; i < texts.size(); ++i) {
         if (i == OpusPriority || i == HalDisabled) {
           if (label.find(texts[i]) == std::string_view::npos) continue;
@@ -1128,6 +1313,7 @@ Targets resolve(const Image &image) {
   }
   if (opus.unique() && opusStart && result.sinkSbcIndex > 10)
     findSourceLoopPatch(image, opusStart, result);
+  sep.findSourceSepLoopPatch(image, result);
   const auto sink = sinkSupported.unique();
   if (sink && sink != result.supported && sink != result.create && sink != result.update &&
       sink != result.getInterface && sink != result.halInfo)

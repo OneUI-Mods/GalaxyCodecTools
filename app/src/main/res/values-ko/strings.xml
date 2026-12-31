@@ -8,6 +8,9 @@
     <string name="compile_only">컴파일 시 참조 전용</string>
     <string name="audio_no_device">연결된 블루투스 오디오 기기가 없습니다.</string>
     <string name="audio_connected">연결됨</string>
+    <string name="audio_device_selector">연결된 기기</string>
+    <string name="audio_standby">대기 중</string>
+    <string name="audio_activate_device">출력 기기로 설정</string>
     <string name="audio_disconnected">연결 안 됨</string>
     <string name="audio_enabled">사용 중</string>
     <string name="audio_bluetooth_off">블루투스가 꺼져 있습니다.</string>
@@ -43,6 +46,7 @@
     <string name="status_protected">충돌 보호</string>
     <string name="status_system_waiting">빠른 전환 · system_server 대기 중</string>
     <string name="supported">Snapdragon 지원</string>
+    <string name="soc_exynos_beta">Exynos (Beta)</string>
     <string name="unsupported">지원하지 않는 기기</string>
     <string name="awaiting">블루투스 보고를 기다리는 중입니다. Vector에서 com.android.bluetooth에 이 모듈을 활성화하세요.</string>
     <string name="running">모듈 작동 중</string>

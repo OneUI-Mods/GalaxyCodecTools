@@ -8,6 +8,9 @@
     <string name="compile_only">Hanya referensi waktu kompilasi</string>
     <string name="audio_no_device">Tidak ada perangkat audio Bluetooth yang terhubung.</string>
     <string name="audio_connected">Terhubung</string>
+    <string name="audio_device_selector">Perangkat terhubung</string>
+    <string name="audio_standby">Siaga</string>
+    <string name="audio_activate_device">Jadikan aktif</string>
     <string name="audio_disconnected">Tidak terhubung</string>
     <string name="audio_enabled">Aktif</string>
     <string name="audio_bluetooth_off">Bluetooth dinonaktifkan.</string>
@@ -43,6 +46,7 @@
     <string name="status_protected">Perlindungan crash</string>
     <string name="status_system_waiting">Peralihan cepat · Menunggu system_server</string>
     <string name="supported">Snapdragon</string>
+    <string name="soc_exynos_beta">Exynos (Beta)</string>
     <string name="unsupported">Perangkat tidak didukung</string>
     <string name="awaiting">Menunggu Bluetooth. Aktifkan modul ini untuk com.android.bluetooth di Vector.</string>
     <string name="running">Modul aktif</string>
