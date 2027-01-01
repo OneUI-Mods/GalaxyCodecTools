@@ -89,7 +89,7 @@ std::atomic<bool> unlockLhdcv5Beta{}, lhdcv5SwReady{};
 std::atomic<uint64_t> lhdcv5SwHits{}, lhdcv5SwInitHits{}, lhdcv5SwEncoderHits{}, lhdcv5SwCreateFail{};
 std::atomic<uint64_t> lhdcv5SwTsHits{}, aptxLlTsHits{};
 std::atomic<bool> unlockAptxLl{}, aptxLlReady{}, aptxLlExamined{}, sourceLoopPatched{};
-std::atomic<bool> sourceListSplitPatched{}, sourceSepLoopPatched{};
+std::atomic<bool> sourceListSplitPatched{}, sourceSepLoopPatched{}, sourceSepAdjustPatched{};
 std::atomic<uint64_t> aptxLlHits{}, aptxLlInitHits{}, aptxLlEqualsHits{}, aptxLlEncoderHits{}, llCreateFail{};
 std::atomic<const char *> llFailStep{"none"}, sourceLoopPatchError{"none"};
 std::atomic<int> llFailRc{};
@@ -1912,16 +1912,21 @@ bool patchSourceLoop(const Image &im, const Targets &t, Protect protect = mprote
   if (!t.hasSourceLoopPatch() || pageSize <= 0 || !protect) return false;
   // 純正 LHDC v5 がある世代では全箇所で従来の aptX LL 用の上限を維持する。
   const auto limit = t.sourceLoopLimit();
+  // 検索範囲を広げてから登録と生成を許可する。復旧時は逆順で検索範囲を最後に戻す。
   const SourceInstruction patches[] = {
-      {t.inlineSourceLoopPatch, t.inlineSourceLoopOriginal,
-       (t.inlineSourceLoopOriginal & ~(0xfffu << 10)) | (limit << 10),
-       "invalid_target", "protect_write", "changed", "restore_rx", "rollback_failed"},
-      {t.inlineSourceListSplitPatch, t.inlineSourceListSplitOriginal,
-       (t.inlineSourceListSplitOriginal & ~(0xfffu << 10)) | ((limit - 1) << 10),
-       "split_invalid_target", "split_protect_write", "split_changed", "split_restore_rx", "split_rollback_failed"},
+      {t.sourceSepAdjustPatch, t.sourceSepAdjustOriginal,
+       (t.sourceSepAdjustOriginal & ~(0xfffu << 10)) | (limit << 10),
+       "sep_adj_invalid_target", "sep_adj_protect_write", "sep_adj_changed", "sep_adj_restore_rx",
+       "sep_adj_rollback_failed"},
       {t.sourceSepLoopPatch, t.sourceSepLoopOriginal,
        (t.sourceSepLoopOriginal & ~(0xffffu << 5)) | (limit << 5),
        "sep_invalid_target", "sep_protect_write", "sep_changed", "sep_restore_rx", "sep_rollback_failed"},
+      {t.inlineSourceListSplitPatch, t.inlineSourceListSplitOriginal,
+       (t.inlineSourceListSplitOriginal & ~(0xfffu << 10)) | ((limit - 1) << 10),
+       "split_invalid_target", "split_protect_write", "split_changed", "split_restore_rx", "split_rollback_failed"},
+      {t.inlineSourceLoopPatch, t.inlineSourceLoopOriginal,
+       (t.inlineSourceLoopOriginal & ~(0xfffu << 10)) | (limit << 10),
+       "invalid_target", "protect_write", "changed", "restore_rx", "rollback_failed"},
   };
   for (size_t i = 0; i < std::size(patches); ++i) {
     if (!patches[i].pc) continue;
@@ -1944,6 +1949,7 @@ bool patchSourceLoop(const Image &im, const Targets &t, Protect protect = mprote
   }
   sourceListSplitPatched = t.inlineSourceListSplitPatch != 0;
   sourceSepLoopPatched = t.sourceSepLoopPatch != 0;
+  sourceSepAdjustPatched = t.sourceSepAdjustPatch != 0;
   sourceLoopPatchError = "none";
   sourceLoopPatched = true;
   return true;
@@ -1958,6 +1964,7 @@ void installSoftwareCodecHooks(const AptxAdaptiveTargets &t) noexcept {
       else if (targets.sourceSepRequired && !targets.sourceSepReady)
         sourceLoopPatchError = targets.sourceSepCapacity && targets.sourceSepCapacity < targets.sourceLoopLimit()
             ? "sep_capacity" : "sep_unverified";
+      else if (!targets.sourceSepAdjustReady) sourceLoopPatchError = "sep_adj_unverified";
       else sourceLoopPatchError = "invalid_target";
     }
     llFailRc = -1;
@@ -2439,6 +2446,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       "aptx_ll_setpeer_ok=%llu;aptx_ll_setpeer_fail=%llu;aptx_ll_setcfg_ok=%llu;aptx_ll_setcfg_fail=%llu;"
       "aptx_ll_rate=%d;aptx_ll_new_caps=%d;loop_patch_err=%s;"
       "split_patch=%d;rva_split_patch=0x%llx;sep_patch=%d;rva_sep_patch=0x%llx;sep_limit=%u;sep_cap=%u;"
+      "sep_adj_patch=%d;rva_sep_adj_patch=0x%llx;sep_adj_limit=%u;"
       "lhdcv5_sw_ready=%d;lhdcv5_sw_enabled=%d;lhdcv5_sw_hits=%" PRIu64 ";lhdcv5_sw_init_hits=%" PRIu64 ";"
       "lhdcv5_sw_enc_hits=%" PRIu64 ";lhdcv5_sw_frames=%" PRIu64 ";lhdcv5_sw_rate=%d;"
       "lhdcv5_sw_setpeer_ok=%" PRIu64 ";lhdcv5_sw_setpeer_fail=%" PRIu64 ";"
@@ -2542,6 +2550,7 @@ Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_nativeStatus(JN
       ll.negotiatedRateHz, ll.hasNewCaps, sourceLoopPatchError.load(),
       sourceListSplitPatched.load(), rva(scan.inlineSourceListSplitPatch),
       sourceSepLoopPatched.load(), rva(scan.sourceSepLoopPatch), scan.sourceSepStockLimit, scan.sourceSepCapacity,
+      sourceSepAdjustPatched.load(), rva(scan.sourceSepAdjustPatch), scan.sourceSepAdjustStockLimit,
       lhdcv5SwReady.load(), lhdcv5SwEnabled(), lhdcv5SwHits.load(), lhdcv5SwInitHits.load(),
       lhdcv5SwEncoderHits.load(), sw.frames, sw.rate, sw.setPeerOk, sw.setPeerFail,
       sw.setConfigOk, sw.setConfigFail, lhdcv5SwCreateFail.load(), sw.encoderFailures,

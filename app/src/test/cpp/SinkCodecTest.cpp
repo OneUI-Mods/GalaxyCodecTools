@@ -1698,13 +1698,13 @@ void checkAdaptiveHooks() {
 void checkSourcePatchTransaction() {
   const size_t pageSize = sysconf(_SC_PAGESIZE);
   const size_t stride = pageSize / sizeof(uint32_t);
-  std::vector<uint32_t> code(3 * stride);
-  constexpr std::array<uint32_t, 3> originals{0x7100233f, 0x71001eff, 0x52800117};
+  constexpr std::array<uint32_t, 4> originals{0x7100233f, 0x71001eff, 0x52800117, 0xf100231f};
+  std::vector<uint32_t> code(originals.size() * stride);
   const auto pc = reinterpret_cast<Address>(code.data());
   image = {};
   image.baseAddress = pc - 16;
-  static std::array<Address, 3> pages{};
-  static std::array<bool, 3> writable{};
+  static std::array<Address, originals.size()> pages{};
+  static std::array<bool, originals.size()> writable{};
   static unsigned calls{}, failAt{};
   for (size_t i = 0; i < originals.size(); ++i) {
     code[i * stride] = originals[i];
@@ -1717,6 +1717,8 @@ void checkSourcePatchTransaction() {
              .inlineSourceListSplitOriginal = originals[1], .inlineSourceListSplitReplacement = 0x71002eff,
              .sourceSepLoopPatch = pc + 2 * pageSize, .sourceSepLoopOriginal = originals[2],
              .sourceSepLoopReplacement = 0x52800197, .sourceSepStockLimit = 8, .sourceSepCapacity = 19,
+             .sourceSepAdjustPatch = pc + 3 * pageSize, .sourceSepAdjustOriginal = originals[3],
+             .sourceSepAdjustReplacement = 0xf100331f, .sourceSepAdjustStockLimit = 8, .sourceSepAdjustReady = true,
              .sourceSepRequired = true, .sourceSepReady = true, .sinkSbcIndex = 12};
   const auto protect = +[](void *page, size_t size, int mode) {
     assert(size == pages[1] - pages[0]);
@@ -1728,21 +1730,21 @@ void checkSourcePatchTransaction() {
     open = !open;
     return 0;
   };
-  const auto expectFailure = [&](unsigned failure, const char *error, size_t changed = 3) {
+  const auto expectFailure = [&](unsigned failure, const char *error, size_t changed = SIZE_MAX) {
     calls = 0;
     failAt = failure;
-    if (changed < 3) code[changed * stride] ^= 1;
+    if (changed < originals.size()) code[changed * stride] ^= 1;
     assert(!patchSourceLoop(image, targets, protect));
-    assert(!sourceLoopPatched && !sourceListSplitPatched && !sourceSepLoopPatched);
+    assert(!sourceLoopPatched && !sourceListSplitPatched && !sourceSepLoopPatched && !sourceSepAdjustPatched);
     assert(std::string_view(sourceLoopPatchError.load()) == error);
     for (size_t i = 0; i < originals.size(); ++i) {
       assert(!writable[i]);
       // 競合した命令は変更せず、それより前の命令はすべて元に戻す。
       assert(code[i * stride] == (originals[i] ^ unsigned(i == changed)));
     }
-    if (changed < 3) code[changed * stride] ^= 1;
+    if (changed < originals.size()) code[changed * stride] ^= 1;
   };
-  targets.inlineSourceListSplitPatch = pc;
+  targets.inlineSourceListSplitPatch = targets.sourceSepAdjustPatch;
   expectFailure(0, "split_invalid_target");
   assert(!calls);
   targets.inlineSourceListSplitPatch = pc + pageSize;
@@ -1750,16 +1752,35 @@ void checkSourcePatchTransaction() {
   expectFailure(0, "sep_invalid_target");
   assert(!calls);
   targets.sourceSepLoopPatch -= 4;
-  expectFailure(3, "split_protect_write");
-  expectFailure(4, "split_restore_rx");
-  expectFailure(0, "split_changed", 1);
-  expectFailure(5, "sep_protect_write");
-  expectFailure(6, "sep_restore_rx");
-  expectFailure(0, "sep_changed", 2);
-  // 復旧中に前のページの保護変更が一度失敗しても、最後まで巻き戻す。
-  expectFailure(7, "sep_changed", 2);
-  targets.inlineSourceListSplitPatch = 0;
+  targets.sourceSepAdjustPatch += 4;
+  expectFailure(0, "sep_adj_invalid_target");
+  assert(!calls);
+  targets.sourceSepAdjustPatch = 0;
+  expectFailure(0, "invalid_target");
+  assert(!calls);
+  targets.sourceSepAdjustPatch = pc + 3 * pageSize;
+  targets.sourceSepAdjustReady = false;
+  expectFailure(0, "invalid_target");
+  installSoftwareCodecHooks({});
+  assert(std::string_view(sourceLoopPatchError.load()) == "sep_adj_unverified");
+  targets.sourceSepAdjustReady = true;
+  expectFailure(1, "sep_adj_protect_write");
+  expectFailure(2, "sep_adj_restore_rx");
+  expectFailure(0, "sep_adj_changed", 3);
   expectFailure(3, "sep_protect_write");
+  expectFailure(4, "sep_restore_rx");
+  expectFailure(0, "sep_changed", 2);
+  expectFailure(5, "split_protect_write");
+  expectFailure(6, "split_restore_rx");
+  expectFailure(0, "split_changed", 1);
+  expectFailure(7, "protect_write");
+  expectFailure(8, "restore_rx");
+  expectFailure(0, "changed", 0);
+  // 復旧中に前のページの保護変更が一度失敗しても、最後まで巻き戻す。
+  expectFailure(9, "changed", 0);
+  expectFailure(13, "changed", 0);
+  targets.inlineSourceListSplitPatch = 0;
+  expectFailure(5, "protect_write");
   targets.inlineSourceListSplitPatch = pc + pageSize;
   targets.sourceSepReady = false;
   targets.sourceSepCapacity = 8;
@@ -1773,23 +1794,45 @@ void checkSourcePatchTransaction() {
     calls = failAt = 0;
     targets.hasLhdcv5Gate = gate;
     assert(patchSourceLoop(image, targets, protect));
-    assert(sourceLoopPatched && sourceListSplitPatched && sourceSepLoopPatched);
+    assert(sourceLoopPatched && sourceListSplitPatched && sourceSepLoopPatched && sourceSepAdjustPatched);
     assert(code[0] == (gate ? 0x71002f3fu : 0x7100333fu));
     assert(code[stride] == (gate ? 0x71002affu : 0x71002effu));
     assert(code[2 * stride] == (gate ? 0x52800177u : 0x52800197u));
-    assert(patchSourceLoop(image, targets, protect) && calls == 6);
+    assert(code[3 * stride] == (gate ? 0xf1002f1fu : 0xf100331fu));
+    assert(patchSourceLoop(image, targets, protect) && calls == 8);
     readStatus();
-    char expected[192];
+    char expected[256];
     std::snprintf(expected, sizeof(expected),
                   ";loop_patch_err=none;split_patch=1;rva_split_patch=0x%zx;sep_patch=1;"
-                  "rva_sep_patch=0x%zx;sep_limit=8;sep_cap=19;", pageSize + 16, 2 * pageSize + 16);
+                  "rva_sep_patch=0x%zx;sep_limit=8;sep_cap=19;"
+                  "sep_adj_patch=1;rva_sep_adj_patch=0x%zx;sep_adj_limit=8;",
+                  pageSize + 16, 2 * pageSize + 16, 3 * pageSize + 16);
     assert(status.find(expected) != status.npos);
     for (size_t i = 0; i < originals.size(); ++i) {
       assert(!writable[i]);
       code[i * stride] = originals[i];
     }
-    sourceLoopPatched = sourceListSplitPatched = sourceSepLoopPatched = false;
+    sourceLoopPatched = sourceListSplitPatched = sourceSepLoopPatched = sourceSepAdjustPatched = false;
   }
+  // One UI 9 の登録と振り分けは変更せず、生成上限と検索上限を一緒に 11 にする。
+  targets.inlineSourceListSplitPatch = targets.sourceSepLoopPatch = 0;
+  targets.sourceSepStockLimit = 13;
+  targets.sourceSepAdjustStockLimit = 9;
+  targets.sourceSepAdjustOriginal = code[3 * stride] = 0xf10026ff;
+  targets.sourceSepAdjustReplacement = 0xf1002eff;
+  calls = 0;
+  failAt = 4;
+  assert(!patchSourceLoop(image, targets, protect));
+  assert(code[0] == originals[0] && code[3 * stride] == 0xf10026ff && !sourceSepAdjustPatched);
+  calls = failAt = 0;
+  assert(patchSourceLoop(image, targets, protect) && calls == 4);
+  assert(sourceLoopPatched && !sourceListSplitPatched && !sourceSepLoopPatched && sourceSepAdjustPatched);
+  assert(code[0] == 0x71002f3f && code[3 * stride] == 0xf1002eff);
+  assert(code[stride] == originals[1] && code[2 * stride] == originals[2]);
+  readStatus();
+  assert(status.find(";sep_patch=0;rva_sep_patch=0x0;sep_limit=13;") != status.npos);
+  assert(status.find(";sep_adj_patch=1;") != status.npos && status.find(";sep_adj_limit=9;") != status.npos);
+  sourceLoopPatched = sourceSepAdjustPatched = false;
   image = {};
   targets = {};
 }
@@ -1827,7 +1870,8 @@ void checkAptxLlHooks() {
   image.baseAddress = pc - 16;
   image.executable[0] = {pc, pc + 4};
   targets = {.create = 1, .inlineSourceLoopPatch = pc, .inlineSourceLoopOriginal = code,
-             .inlineSourceLoopReplacement = 0x71002e7f, .sinkSbcIndex = 11};
+             .inlineSourceLoopReplacement = 0x71002e7f, .sourceSepAdjustStockLimit = 13,
+             .sourceSepAdjustReady = true, .sinkSbcIndex = 11};
   masterEnabled = ready = playbackScanned = examined = true;
   aptxAdReady = adaptiveExamined = unlockAptxAdaptive = false;
   offloadLdac = false;
@@ -3248,7 +3292,7 @@ void checkLegacySehSetupCodec() {
     image.baseAddress = fixture.pc(0);
     targets = {.supported = 29, .create = 30, .inlineSourceLoopPatch = fixture.pc(100),
                .inlineSourceLoopOriginal = fixture.code[100], .inlineSourceLoopReplacement = 0x7100327f,
-               .sinkSbcIndex = 12};
+               .sourceSepAdjustStockLimit = 13, .sourceSepAdjustReady = true, .sinkSbcIndex = 12};
     adaptive = playbackTargets();
     adaptive.aptxAdFoundMask = AptxAdaptiveTargets::llRequired;
     adaptive.a2dpGetPacketTimestamp = 20;

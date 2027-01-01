@@ -679,6 +679,40 @@ void checkS26UltraPreferredMatch() {
   }
 }
 
+// 送信側は第 2 引数を保存してハンドルを照合する。受信側は同じ診断文を使うが照合しない。
+size_t emitSepAdjust(Fixture &f, unsigned stock, bool sink = false) {
+  f.emit(paciasp);
+  f.emit(0xaa0003f3); // SCB を x19 に保存する。
+  if (!sink) f.emit(0x12001c37); // 第 2 引数の下位 8 ビットを w23 に保存する。
+  f.emit(0xaa1f03f8);
+  f.emit(0x91004a75); // x21 は先頭要素のコーデック情報を指す。
+  f.reference("avdt_handle: {} codec: {}", 22);
+  f.emit(tail(f.next(), f.next() + 20));
+  const auto loop = f.next();
+  f.emit(0x91000718);
+  f.emit(0x910082b5);
+  const auto cmp = f.used;
+  f.emit(0xf100031f | (stock << 10));
+  f.emit(0);
+  f.reference(sink ? "bta_av_sink_adjust_seps_idx" : "bta_av_adjust_seps_idx");
+  f.emit(0x385fe2a8);
+  f.emit(0x34000008 | ((((loop - f.next()) >> 2) & 0x7ffff) << 5));
+  if (!sink) {
+    f.emit(0x6b17011f);
+    f.emit(condition(f.next(), loop, 1));
+  }
+  f.emit(sink ? 0x91080a61 : 0x910fea61);
+  f.emit(0xaa1503e0);
+  f.emit(call(f.next(), loop + 4));
+  f.emit(0x36000000 | ((((loop - f.next()) >> 2) & 0x3fff) << 5));
+  f.emit(0x39128a78);
+  f.emit(0x385fe2a8);
+  f.emit(0x39127268);
+  f.code[cmp + 1] = condition(loop + 12, f.next(), 0);
+  f.emit(0xd65f03c0);
+  return cmp;
+}
+
 enum class InlinePath { Direct, Split, ClearSaved, Aligned, SavedMove };
 
 void checkInlineTree(InlinePath path, unsigned logOffset = 4) {
@@ -687,6 +721,7 @@ void checkInlineTree(InlinePath path, unsigned logOffset = 4) {
   const bool clearSaved = path == InlinePath::ClearSaved || savedMove;
   const bool aligned = path == InlinePath::Aligned;
   Fixture f;
+  emitSepAdjust(f, 13);
   const auto alloc = f.next();
   f.emit(paciasp);
   f.emit(0xd65f03c0);
@@ -1232,7 +1267,7 @@ void checkScheduledHal() {
 struct SourceRegistration : Fixture {
   static constexpr char log[] = "Skipping the codec index for codec index {}";
   static constexpr uint32_t nop = 0xd503201f;
-  size_t loop{}, split{}, uuid{}, zero{}, sep{}, increment{}, bound{}, secondBound{};
+  size_t loop{}, split{}, uuid{}, zero{}, sep{}, increment{}, bound{}, secondBound{}, adjust{};
   Address at(size_t i) const { return reinterpret_cast<Address>(code + i); }
 
   explicit SourceRegistration(unsigned first = 12, bool lhdcv5Gate = false) {
@@ -1312,6 +1347,7 @@ struct SourceRegistration : Fixture {
     emit(0x8b0816c8);
     code[increment + 2] = condition(at(increment + 2), next(), 0);
     emit(0xd65f03c0);
+    adjust = emitSepAdjust(*this, lhdcv5Gate ? 9 : 8);
     assert(used <= std::size(code));
   }
 };
@@ -1333,6 +1369,18 @@ void checkSourceRegistration() {
     assert(t.sourceSepStockLimit == 8 && t.sourceSepCapacity == 19);
     assert(t.sourceSepLoopPatch == f.at(f.sep) && t.sourceSepLoopOriginal == (movSize(8) | 23));
     assert(t.sourceSepLoopReplacement == (movSize(limit) | 23));
+    assert(t.sourceSepAdjustReady && t.sourceSepAdjustPatch == f.at(f.adjust));
+    assert(t.sourceSepAdjustStockLimit == 8 && t.sourceSepAdjustOriginal == 0xf100231f);
+    assert(t.sourceSepAdjustReplacement == (0xf100031f | (limit << 10)));
+    auto incomplete = t;
+    incomplete.sourceSepAdjustOriginal = 0;
+    assert(!incomplete.hasSourceLoopPatch());
+    incomplete = t;
+    incomplete.sourceSepAdjustReplacement = 0;
+    assert(!incomplete.hasSourceLoopPatch());
+    incomplete = t;
+    incomplete.sourceSepLoopPatch = 0;
+    assert(!incomplete.hasSourceLoopPatch());
     f.code[f.increment + 1] = 0x6b17031f; // 比較の左右が逆でも上限レジスタは同じ。
     assert(f.scan().sourceSepLoopPatch == f.at(f.sep));
   }
@@ -1351,18 +1399,89 @@ void checkSourceRegistration() {
   const auto old = legacy.scan();
   assert(old.sourceSepRequired && !old.sourceSepReady && !old.sourceSepLoopPatch);
   assert(old.sourceSepStockLimit == 8 && old.sourceSepCapacity == 8);
+  assert(!old.sourceSepAdjustPatch && !old.sourceSepAdjustReady);
   assert(!old.hasSourceLoopPatch() && !software.canInjectLhdcv5(old));
   legacy.code[legacy.increment + 1] = 0x710036ff;
   assert(legacy.scan().sourceSepReady && !legacy.scan().sourceSepLoopPatch);
 
-  // 純正で 13 まで登録できる版は、振り分けも配列検査もなくてよい。
-  SourceRegistration stock;
+  // One UI 9 では登録上限 13 を維持し、検索だけを 9 から 11 に広げる。
+  SourceRegistration stock(13, true);
   stock.code[stock.split] = stock.nop;
   stock.code[stock.sep] = movSize(13) | 23;
   stock.code[stock.bound] = stock.code[stock.secondBound] = stock.nop;
   const auto current = stock.scan();
   assert(current.hasSourceLoopPatch() && !current.inlineSourceListSplitPatch && current.sourceSepReady);
   assert(current.sourceSepStockLimit == 13 && !current.sourceSepLoopPatch && !current.sourceSepCapacity);
+  assert(current.sourceLoopLimit() == 11 && current.sourceSepAdjustReady && current.sourceSepAdjustStockLimit == 9);
+  assert(current.sourceSepAdjustPatch == stock.at(stock.adjust) && current.sourceSepAdjustReplacement == 0xf1002f1f);
+  stock.code[stock.adjust] = 0xf1002f1f;
+  const auto sufficient = stock.scan();
+  assert(sufficient.hasSourceLoopPatch() && sufficient.sourceSepAdjustReady && !sufficient.sourceSepAdjustPatch);
+  assert(sufficient.sourceSepAdjustStockLimit == 11);
+  stock.code[stock.adjust] = stock.nop;
+  assert(!stock.scan().hasSourceLoopPatch());
+}
+
+void checkSourceSepAdjustFailures() {
+  SourceRegistration f;
+  const auto cmp = f.adjust;
+  const auto reject = [&] {
+    const auto t = f.scan();
+    assert(t.sourceSepLoopPatch && t.sourceSepReady && !t.sourceSepAdjustReady && !t.sourceSepAdjustPatch);
+    assert(!t.hasSourceLoopPatch() && !t.conflictMask);
+    return t.sourceLoopConflict;
+  };
+  const auto replace = [&](size_t at, uint32_t op) {
+    const auto saved = f.code[at];
+    f.code[at] = op;
+    reject();
+    f.code[at] = saved;
+  };
+  // 片方の文字列だけを参照する場合や、別の関数の診断文を拾った場合は不採用。
+  replace(cmp - 5, f.nop);
+  replace(cmp + 2, f.nop);
+  replace(cmp - 3, paciasp);
+  replace(cmp - 8, 0x12001c36); // 照合対象が第 2 引数と異なる。
+  replace(cmp - 6, 0x91004a95); // 要素の先頭が別の SCB に属する。
+  replace(cmp - 2, 0x91000738);
+  replace(cmp - 1, 0x910042b5);
+  replace(cmp, 0x7100231f); // 32 ビット比較
+  replace(cmp, 0xf1001f1f); // 受信側の上限 7
+  replace(cmp, 0xf100233f); // 加算した添字と異なる。
+  replace(cmp + 1, f.code[cmp + 1] ^ 1);
+  replace(cmp + 1, condition(f.at(cmp + 1), f.next(), 0));
+  replace(cmp + 4, 0x385fe288); // ポインタが異なる。
+  replace(cmp + 5, f.code[cmp + 5] ^ 32); // 戻り先が異なる。
+  replace(cmp + 6, f.nop);
+  replace(cmp + 7, f.code[cmp + 7] ^ 1);
+  replace(cmp + 8, 0x91000261 | (0x18f << 10)); // 12 要素には 1 バイト足りない。
+  replace(cmp + 8, 0x910fea81);
+  replace(cmp + 11, f.nop);
+  replace(cmp + 12, 0x39128a79);
+  replace(cmp + 13, 0x385fe2a9);
+  replace(cmp + 14, 0x39127668); // 書き込み先の差が 6 ではない。
+  f.code[cmp + 8] = 0x91000261 | (0x190 << 10);
+  assert(f.scan().hasSourceLoopPatch());
+  f.used = cmp - 10;
+  reject();
+  const auto sink = emitSepAdjust(f, 7, true);
+  assert(!reject());
+  const auto source = emitSepAdjust(f, 8);
+  assert(f.scan().sourceSepAdjustPatch == f.at(source));
+  // 受信側の名前だけを残し、命令列をすべて送信側と同じにしても採用しない。
+  const auto name = f.code[source + 3];
+  f.code[source + 3] = f.code[sink + 3];
+  reject();
+  f.code[source + 3] = name;
+  assert(f.scan().hasSourceLoopPatch());
+  const auto duplicate = f.used;
+  emitSepAdjust(f, 8);
+  assert(reject());
+  f.code[duplicate] = f.nop; // 同じ関数内に二つの候補がある場合も競合とする。
+  assert(reject());
+  f.used = duplicate;
+  f.reference("bta_av_sink_adjust_seps_idx");
+  assert(reject()); // 同じ関数内に送受信の両方の名前がある場合も拒否する。
 }
 
 void checkSourceSepBranches() {
@@ -1444,6 +1563,7 @@ void checkSinkCtor(unsigned first = 13) {
   const auto ctor = f.next();
   f.emit(first == 13 ? paciasp : 0xf800865e);
   f.emit(0xd65f03c0);
+  emitSepAdjust(f, 13);
   const auto source = f.next();
   f.source();
   f.emit(paciasp);
@@ -2262,6 +2382,8 @@ void checkAdaptive() {
   legacyCore.sinkSbcIndex = 11;
   legacyCore.inlineSourceLoopPatch = legacyCore.inlineAptxHdPatch = legacyCore.inlineLc3Patch = 1;
   legacyCore.inlineSourceLoopOriginal = legacyCore.inlineSourceLoopReplacement = 1;
+  legacyCore.sourceSepAdjustStockLimit = 11;
+  legacyCore.sourceSepAdjustReady = true;
   legacyCore.inlineAptxHdReplacement = legacyCore.inlineLc3Replacement = 1;
   const auto end = image.executable[0].end;
   image.executable[0].end = builder;
@@ -2495,6 +2617,7 @@ int main() {
   checkOneUi8PlaybackDiagnostics();
   checkHalFamilies();
   checkSourceRegistration();
+  checkSourceSepAdjustFailures();
   checkSourceSepBranches();
   checkSourceRegistrationFailures();
   checkSinkCtor();

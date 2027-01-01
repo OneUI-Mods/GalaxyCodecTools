@@ -81,12 +81,23 @@ struct Targets {
   uint32_t sourceSepLoopOriginal{}, sourceSepLoopReplacement{};
   // 純正の送信 SEP 登録上限と配列の最小境界値。未検出は 0。
   uint32_t sourceSepStockLimit{}, sourceSepCapacity{};
+  // 登録済みの SEP からハンドルを検索する上限は、登録上限とは独立している。
+  Address sourceSepAdjustPatch{};
+  uint32_t sourceSepAdjustOriginal{}, sourceSepAdjustReplacement{}, sourceSepAdjustStockLimit{};
+  bool sourceSepAdjustReady{};
   // 登録ログのある版では、既存の上限か安全に拡張できることの確認を必須とする。
   bool sourceSepRequired{}, sourceSepReady{}, sourceLoopConflict{};
   unsigned sourceLoopLimit() const { return hasLhdcv5Gate ? 11u : (sinkSbcIndex >= 12 ? 12u : 11u); }
   bool hasSourceLoopPatch() const {
+    // 必要な命令が一つでも欠けていれば、生成・登録・検索のどれも変更しない。
+    if (sourceLoopConflict || !sourceSepAdjustReady) return false;
+    if (sourceSepAdjustPatch) {
+      if (!sourceSepAdjustOriginal || !sourceSepAdjustReplacement) return false;
+    } else if (sourceSepAdjustStockLimit < sourceLoopLimit()) return false;
+    if (sourceSepRequired || sourceSepLoopPatch || sourceSepAdjustPatch) {
+      if (!sourceSepReady || (!sourceSepLoopPatch && sourceSepStockLimit < sourceLoopLimit())) return false;
+    }
     return sinkSbcIndex > 10 && inlineSourceLoopPatch && inlineSourceLoopOriginal && inlineSourceLoopReplacement &&
-        !sourceLoopConflict && (!sourceSepRequired || sourceSepReady) &&
         (!inlineSourceListSplitPatch || (inlineSourceListSplitOriginal && inlineSourceListSplitReplacement)) &&
         (!sourceSepLoopPatch || (sourceSepLoopOriginal && sourceSepLoopReplacement));
   }

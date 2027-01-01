@@ -63,6 +63,17 @@ class CodecStatusChangesTest {
         assertEquals(listOf(900, 900, 1), nativeStatusParts("x".repeat(1801)).map { it.length })
     }
 
+    @Test fun sepAdjustDiagnosticsPreserveCodecReadinessAndNativeState() {
+        val prefix = "state=installed;gates=0x9;sink_sbc_idx=12;aptx_ll_ready=1;sep_patch=1;sep_limit=8;sep_cap=19;"
+        val adjust = "sep_adj_patch=1;rva_sep_adj_patch=0x5a2d6c;sep_adj_limit=8;"
+        val suffix = "lhdcv5_sw_ready=1;rva_offload_rsp=0x0"
+        val status = prefix + adjust + suffix
+        assertEquals(nativeStateSignature(prefix + suffix), nativeStateSignature(status))
+        assertTrue(CodecPolicy.lhdcv5SoftwareReady(status))
+        assertFalse(CodecPolicy.lhdcv5SoftwareReady(status.replace("lhdcv5_sw_ready=1", "lhdcv5_sw_ready=0")))
+        assertEquals(listOf(prefix + adjust + "lhdcv5_sw_ready=1"), nativeInitLines(status))
+    }
+
     @Test fun nativeInitKeepsShortLinesAndNumbersLongLinesWithoutLosingFields() {
         for (status in listOf("", "state=installed", "x".repeat(900))) {
             assertEquals(listOf(status), nativeInitLines(status))

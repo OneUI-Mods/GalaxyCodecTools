@@ -839,6 +839,81 @@ bool sourceSepBounds(Range body, uint32_t &capacity) {
   return complete;
 }
 
+// 送信側だけが第 2 引数のハンドルを照合する。ログ出力の長さは機種ごとに異なるので、
+// ループの出口から逆算して、照合失敗時の戻り先と一致時の二つの書き込みを確認する。
+bool sourceSepAdjustLoop(Range fn, Address loop, unsigned limit) {
+  const auto increment = word(loop), advance = word(loop + 4);
+  const auto cmp = word(loop + 8), stock = (cmp >> 10) & 0xfff;
+  const auto index = (cmp >> 5) & 31, ptr = advance & 31;
+  if ((cmp & 0xffc0001f) != 0xf100001f ||
+      increment != (0x91000400 | (index << 5) | index) ||
+      advance != (0x91008000 | (ptr << 5) | ptr) ||
+      (stock < limit && stock != 8 && stock != 9)) return false;
+  const auto exit = conditional(loop + 12, 0);
+  constexpr size_t tailSize = 11 * 4;
+  if (!fn.contains(exit, 4) || exit < loop + 16 + tailSize) return false;
+  const auto check = exit - tailSize;
+  const auto load = word(check), value = load & 31, cbz = word(check + 4);
+  const auto handleCmp = word(check + 8), handle = (handleCmp >> 16) & 31;
+  if (value == 31 || load != (0x385fe000 | (ptr << 5) | value) ||
+      (cbz & 0xff00001f) != (0x34000000 | value) ||
+      check + 4 + signedValue((cbz >> 5) & 0x7ffff, 19) * 4 != loop ||
+      handleCmp != (0x6b00001f | (handle << 16) | (value << 5)) ||
+      conditional(check + 12, 1) != loop) return false;
+
+  // seps[0] は SCB + 0x10、各要素は 32 バイト。設定領域に達する拡張は拒否する。
+  const auto cfg = word(check + 16), scb = (cfg >> 5) & 31, cfgOff = (cfg >> 10) & 0xfff;
+  const auto tbz = word(check + 28);
+  if ((cfg & 0xffc0001f) != 0x91000001 || cfgOff < 0x10 + std::max(limit, stock) * 0x20 ||
+      word(check + 20) != (0xaa0003e0 | (ptr << 16)) || !branch(check + 24) ||
+      (tbz & 0xfff8001f) != 0x36000000 ||
+      check + 28 + signedValue((tbz >> 5) & 0x3fff, 14) * 4 != loop) return false;
+  const auto storeIndex = word(exit - 12), reload = word(exit - 8), storeHandle = word(exit - 4);
+  const auto handleOff = (storeHandle >> 10) & 0xfff, loaded = reload & 31;
+  if ((storeIndex & 0xffc003ff) != (0x39000000 | (scb << 5) | index) ||
+      (reload & ~31u) != (0x385fe000 | (ptr << 5)) || loaded == 31 || loaded == scb ||
+      (storeHandle & 0xffc003ff) != (0x39000000 | (scb << 5) | loaded) ||
+      handleOff < cfgOff || ((storeIndex >> 10) & 0xfff) != handleOff + 6) return false;
+
+  // 呼び出しをまたぐ四つの値が別々の保存レジスタにあり、同じ SCB を指すことを確認する。
+  uint32_t saved = 0;
+  for (auto reg : {index, ptr, handle, scb}) {
+    if (reg < 19 || reg > 28 || reg == value || (saved & (1u << reg))) return false;
+    saved |= 1u << reg;
+  }
+  bool hasScb = false, hasHandle = false, hasIndex = false, hasPtr = false;
+  for (auto pc = fn.start; pc < loop; pc += 4) {
+    const auto op = word(pc);
+    if (op == (0xaa0003e0 | scb)) hasScb = true;
+    if (op == (0x12001c20 | handle)) hasHandle = true;
+    if (op == (0xaa1f03e0 | index)) hasIndex = true;
+    if (hasScb && op == (0x91004800 | (scb << 5) | ptr)) hasPtr = true;
+  }
+  return hasHandle && hasIndex && hasPtr;
+}
+
+// 登録上限が既に十分な One UI 9 でも、ハンドル検索の上限は別に検証する。
+void findSourceSepAdjustPatch(const Image &image, const Candidate &function, Targets &out) {
+  out.sourceLoopConflict |= function.conflict;
+  if (!function.unique() || (out.sourceSepRequired && !out.sourceSepReady)) return;
+  const auto fn = functionRange(image, function.value, scanWindow);
+  const auto limit = out.sourceLoopLimit();
+  Candidate candidate{};
+  for (auto pc = fn.start; fn.contains(pc, 16); pc += 4) {
+    if (sourceSepAdjustLoop(fn, pc, limit)) candidate.record(pc + 8);
+  }
+  out.sourceLoopConflict |= candidate.conflict;
+  const auto cmp = candidate.unique();
+  if (!cmp) return;
+  out.sourceSepAdjustStockLimit = (word(cmp) >> 10) & 0xfff;
+  if (out.sourceSepAdjustStockLimit < limit) {
+    out.sourceSepAdjustPatch = cmp;
+    out.sourceSepAdjustOriginal = word(cmp);
+    out.sourceSepAdjustReplacement = (out.sourceSepAdjustOriginal & ~(0xfffu << 10)) | (limit << 10);
+  }
+  out.sourceSepAdjustReady = true;
+}
+
 // 通常の文字列走査で参照を収集し、受信 SBC の番号が確定してから上限を判定する。
 struct SourceSepScan {
   Candidate function{}, loop{};
@@ -1211,7 +1286,7 @@ Targets resolve(const Image &image) {
   SbcScan sbc{};
   SourceSepScan sep{};
   Candidate parser{}, builder{}, rejection{}, response{}, abortReq{}, disableCurrentCodec{};
-  Candidate preferredMatch{};
+  Candidate preferredMatch{}, sepAdjust{};
   PropertyCalls voice{}, extension{};
   Targets result{};
   Address opusStart{};
@@ -1224,6 +1299,7 @@ Targets resolve(const Image &image) {
     Address start = 0;
     bool hasMatchName = false, hasMatchLog = false;
     bool hasDisableName = false, hasDisableLog = false;
+    bool hasAdjustName = false, hasAdjustLog = false, hasSinkAdjustName = false;
     bool hasOffloadName = false, hasHalConversion = false;
     // ログの出現順に依存しないよう、関数の末尾で単独の判定だけを確定する。
     const auto finishOffload = [&] {
@@ -1244,6 +1320,7 @@ Targets resolve(const Image &image) {
         start = pc;
         hasMatchName = hasMatchLog = false;
         hasDisableName = hasDisableLog = false;
+        hasAdjustName = hasAdjustLog = hasSinkAdjustName = false;
         hasOffloadName = hasHalConversion = false;
         mask = 0;
       }
@@ -1269,6 +1346,14 @@ Targets resolve(const Image &image) {
         if (label == "avdt_scb_hdl_setconfig_rej") rejection.record(start);
         if (label == "avdt_scb_hdl_setconfig_rsp") response.record(start);
         if (label == "avdt_scb_snd_abort_req") abortReq.record(start);
+        // 診断文は送受信で共通なので、同一関数内の関数名も完全一致で確認する。
+        if (label == "bta_av_adjust_seps_idx") hasAdjustName = true;
+        if (label == "bta_av_sink_adjust_seps_idx") hasSinkAdjustName = true;
+        if (label == "avdt_handle: {} codec: {}") hasAdjustLog = true;
+        if (hasAdjustName && hasAdjustLog) {
+          sepAdjust.record(start);
+          sepAdjust.conflict |= hasSinkAdjustName;
+        }
         // 同一関数内の名前と診断文を順不同で照合し、必須マスクとは独立に候補を絞る。
         if (label == "DisableCurrentCodec") hasDisableName = true;
         if (label.find("current codec") != std::string_view::npos) hasDisableLog = true;
@@ -1350,6 +1435,7 @@ Targets resolve(const Image &image) {
   if (opus.unique() && opusStart && result.sinkSbcIndex > 10)
     findSourceLoopPatch(image, opusStart, result);
   sep.findSourceSepLoopPatch(image, result);
+  findSourceSepAdjustPatch(image, sepAdjust, result);
   const auto sink = sinkSupported.unique();
   if (sink && sink != result.supported && sink != result.create && sink != result.update &&
       sink != result.getInterface && sink != result.halInfo)

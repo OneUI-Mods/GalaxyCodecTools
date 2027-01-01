@@ -414,6 +414,29 @@ void checkFirmware(const char *path, std::string_view version) {
     assert(ad.halTransportOff == 0x68 && ad.halAudioTagOff == 0x68 && ad.halTransportAudioOff() == 16);
     assert(ad.btaAvStartRejected && ad.avdtStartReq && ad.btifA2dpOnStarted);
     assert(hal.count && !hal.conflict && enq.instruction.pc && !enq.conflict && user.instruction.pc && !user.conflict);
+    // 実機の命令は実行せず、送信側の登録と検索について変更の要否と置換命令を照合する。
+    std::fprintf(stderr, "sep_limit=%u sep_cap=%u rva_sep_patch=0x%zx rva_sep_adj_patch=0x%zx "
+        "sep_adj_limit=%u cmp=%08x->%08x ready=%d conflict=%d\n", core.sourceSepStockLimit,
+        core.sourceSepCapacity, im.rva(core.sourceSepLoopPatch), im.rva(core.sourceSepAdjustPatch),
+        core.sourceSepAdjustStockLimit, core.sourceSepAdjustOriginal, core.sourceSepAdjustReplacement,
+        core.hasSourceLoopPatch(), core.sourceLoopConflict);
+    assert(core.sourceSepRequired && !core.sourceLoopConflict);
+    if (version == "70") {
+      assert(core.sourceSepCapacity == 8 && !core.sourceSepReady && !core.sourceSepLoopPatch);
+      assert(!core.sourceSepAdjustReady && !core.sourceSepAdjustPatch && !core.hasSourceLoopPatch());
+    } else {
+      const bool native = version == "90";
+      const auto limit = native ? 11u : 12u;
+      assert(core.sourceSepReady && core.sourceSepAdjustReady && core.hasSourceLoopPatch());
+      assert(core.sourceLoopLimit() == limit && core.sourceSepStockLimit == (native ? 13u : 8u));
+      assert(native ? !core.sourceSepLoopPatch : (core.sourceSepLoopPatch && core.sourceSepCapacity == 19));
+      assert(core.sourceSepAdjustStockLimit == (native ? 9u : 8u) && im.isCode(core.sourceSepAdjustPatch));
+      const auto original = core.sourceSepAdjustOriginal;
+      assert(read(im.rva(core.sourceSepAdjustPatch), 4) == original && (original & 0xffc0001f) == 0xf100001f);
+      assert(((original >> 10) & 0xfff) == core.sourceSepAdjustStockLimit);
+      assert(core.sourceSepAdjustReplacement == ((original & ~(0xfffu << 10)) | (limit << 10)));
+      assert(ad.llComplete() && ad.canInjectLhdcv5(core) == !native);
+    }
     // 7 と 8.0 のクライアントには同じ LE Audio 管理クラスと一括 HAL 変換がない。
     if (version == "85" || version == "90") {
       assert(core.leAudioContextOverride && core.leAudioEncodingMetadata && ad.hasHalConfig());
