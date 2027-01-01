@@ -14,7 +14,6 @@
 // limitations under the License.
 
 use crate::lhdc_api::*;
-use std::mem::ManuallyDrop;
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 
 #[allow(non_camel_case_types)]
@@ -33,6 +32,11 @@ fn to_lhdc_fret<T>(res: Result<T>) -> STATUS_LHDC_BT {
         Ok(_) => LHDC_FRET_SUCCESS,
         Err(Error::InvalidInputParam) => LHDC_FRET_INVALID_INPUT_PARAM,
         Err(Error::InvalidCodec) => LHDC_FRET_INVALID_CODEC,
+        Err(Error::Internal(lhdc_api_internal::Error::BufTooSmall)) => LHDC_FRET_BUF_NOT_ENOUGH,
+        Err(Error::Internal(lhdc_api_internal::Error::CodecNotReady)) => LHDC_FRET_CODEC_NOT_READY,
+        Err(Error::Internal(lhdc_api_internal::Error::InvalidInputParam)) => {
+            LHDC_FRET_INVALID_INPUT_PARAM
+        }
         Err(Error::Internal(_)) => LHDC_FRET_ERROR,
     }
 }
@@ -45,8 +49,16 @@ pub unsafe extern "C" fn lhdcv5_enc_ffi_get_handle(
     version: u32,
     handle: *mut HANDLE_LHDC_BT,
 ) -> STATUS_LHDC_BT {
-    assert!(!handle.is_null());
-    let cb = Box::new(Context::new(version).unwrap());
+    if handle.is_null() || !handle.is_aligned() {
+        return LHDC_FRET_INVALID_INPUT_PARAM;
+    }
+    let cb = match Context::new(version) {
+        Ok(context) => Box::new(context),
+        Err(_) => {
+            unsafe { *handle = std::ptr::null() };
+            return LHDC_FRET_INVALID_INPUT_PARAM;
+        }
+    };
     // `handle` は非 null であることを確認済み。
     unsafe {
         *handle = Box::into_raw(cb);
@@ -59,7 +71,9 @@ pub unsafe extern "C" fn lhdcv5_enc_ffi_get_handle(
 /// `lhdcv5_enc_ffi_get_handle` で取得した未解放のハンドルを渡すこと。
 #[no_mangle]
 pub unsafe extern "C" fn lhdcv5_enc_ffi_free_handle(handle: HANDLE_LHDC_BT) -> STATUS_LHDC_BT {
-    assert!(!handle.is_null());
+    if handle.is_null() || !handle.is_aligned() {
+        return LHDC_FRET_INVALID_HANDLE_CB;
+    }
     // `handle` は非 null で、呼び出し元が有効な領域を保証する。
     let _ = unsafe { Box::from_raw(handle.cast_mut()) };
     0
@@ -77,11 +91,10 @@ pub unsafe extern "C" fn lhdcv5_enc_ffi_init_encoder(
     mtu: u32,
     interval: u32,
 ) -> STATUS_LHDC_BT {
-    assert!(!handle.is_null());
-    let mut cb = ManuallyDrop::new(
-        // `handle` は非 null で、呼び出し元が有効な領域を保証する。
-        unsafe { Box::from_raw(handle.cast_mut()) },
-    );
+    if handle.is_null() || !handle.is_aligned() {
+        return LHDC_FRET_INVALID_HANDLE_CB;
+    }
+    let cb = unsafe { &mut *handle.cast_mut() };
     to_lhdc_fret(cb.init_encoder(
         sampling_freq,
         bits_per_sample,
@@ -103,12 +116,13 @@ pub unsafe extern "C" fn lhdcv5_enc_ffi_get_quality_mode(
     handle: HANDLE_LHDC_BT,
     quality_status: *mut u32,
 ) -> STATUS_LHDC_BT {
-    assert!(!handle.is_null());
-    assert!(!quality_status.is_null());
-    let cb = ManuallyDrop::new(
-        // `handle` は非 null で、呼び出し元が有効な領域を保証する。
-        unsafe { Box::from_raw(handle.cast_mut()) },
-    );
+    if handle.is_null() || !handle.is_aligned() {
+        return LHDC_FRET_INVALID_HANDLE_CB;
+    }
+    if quality_status.is_null() || !quality_status.is_aligned() {
+        return LHDC_FRET_INVALID_INPUT_PARAM;
+    }
+    let cb = unsafe { &*handle };
     // `quality_status` は非 null であることを確認済み。
     unsafe {
         *quality_status = cb.quality_status();
@@ -127,12 +141,13 @@ pub unsafe extern "C" fn lhdcv5_enc_ffi_get_last_bitrate(
     handle: HANDLE_LHDC_BT,
     bitrate: *mut u32,
 ) -> STATUS_LHDC_BT {
-    assert!(!handle.is_null());
-    assert!(!bitrate.is_null());
-    let cb = ManuallyDrop::new(
-        // `handle` は非 null で、呼び出し元が有効な領域を保証する。
-        unsafe { Box::from_raw(handle.cast_mut()) },
-    );
+    if handle.is_null() || !handle.is_aligned() {
+        return LHDC_FRET_INVALID_HANDLE_CB;
+    }
+    if bitrate.is_null() || !bitrate.is_aligned() {
+        return LHDC_FRET_INVALID_INPUT_PARAM;
+    }
+    let cb = unsafe { &*handle };
     // `bitrate` は非 null であることを確認済み。
     unsafe {
         *bitrate = cb.last_bitrate();
@@ -150,12 +165,13 @@ pub unsafe extern "C" fn lhdcv5_enc_ffi_get_bitrate_index(
     bitrate: u32,
     bitrate_inx: *mut u32,
 ) -> STATUS_LHDC_BT {
-    assert!(!handle.is_null());
-    assert!(!bitrate_inx.is_null());
-    let cb = ManuallyDrop::new(
-        // `handle` は非 null で、呼び出し元が有効な領域を保証する。
-        unsafe { Box::from_raw(handle.cast_mut()) },
-    );
+    if handle.is_null() || !handle.is_aligned() {
+        return LHDC_FRET_INVALID_HANDLE_CB;
+    }
+    if bitrate_inx.is_null() || !bitrate_inx.is_aligned() {
+        return LHDC_FRET_INVALID_INPUT_PARAM;
+    }
+    let cb = unsafe { &*handle };
     let ret = cb.get_target_bitrate_inx(bitrate);
     if let Ok(inx) = ret {
         // `bitrate_inx` は非 null であることを確認済み。
@@ -175,12 +191,38 @@ pub unsafe extern "C" fn lhdcv5_enc_ffi_set_bitrate_index(
     bitrate_inx: u32,
     upd_qual_status: bool,
 ) -> STATUS_LHDC_BT {
-    assert!(!handle.is_null());
-    let mut cb = ManuallyDrop::new(
-        // `handle` は非 null で、呼び出し元が有効な領域を保証する。
-        unsafe { Box::from_raw(handle.cast_mut()) },
-    );
+    if handle.is_null() || !handle.is_aligned() {
+        return LHDC_FRET_INVALID_HANDLE_CB;
+    }
+    let cb = unsafe { &mut *handle.cast_mut() };
     to_lhdc_fret(cb.set_target_bitrate_inx(bitrate_inx, upd_qual_status))
+}
+
+/// # 安全性
+///
+/// 初期化したハンドルを排他的に使用すること。
+#[no_mangle]
+pub unsafe extern "C" fn lhdcv5_enc_ffi_reset_abr(handle: HANDLE_LHDC_BT) -> STATUS_LHDC_BT {
+    if handle.is_null() || !handle.is_aligned() {
+        return LHDC_FRET_INVALID_HANDLE_CB;
+    }
+    let cb = unsafe { &mut *handle.cast_mut() };
+    to_lhdc_fret(cb.reset_abr())
+}
+
+/// # 安全性
+///
+/// 初期化したハンドルを排他的に使用すること。
+#[no_mangle]
+pub unsafe extern "C" fn lhdcv5_enc_ffi_adjust_bitrate(
+    handle: HANDLE_LHDC_BT,
+    queue_len: u32,
+) -> STATUS_LHDC_BT {
+    if handle.is_null() || !handle.is_aligned() {
+        return LHDC_FRET_INVALID_HANDLE_CB;
+    }
+    let cb = unsafe { &mut *handle.cast_mut() };
+    to_lhdc_fret(cb.adjust_bitrate(queue_len))
 }
 
 /// # 安全性
@@ -191,11 +233,10 @@ pub unsafe extern "C" fn lhdcv5_enc_ffi_set_max_bitrate(
     handle: HANDLE_LHDC_BT,
     max_bitrate_inx: u32,
 ) -> STATUS_LHDC_BT {
-    assert!(!handle.is_null());
-    let mut cb = ManuallyDrop::new(
-        // `handle` は非 null で、呼び出し元が有効な領域を保証する。
-        unsafe { Box::from_raw(handle.cast_mut()) },
-    );
+    if handle.is_null() || !handle.is_aligned() {
+        return LHDC_FRET_INVALID_HANDLE_CB;
+    }
+    let cb = unsafe { &mut *handle.cast_mut() };
     to_lhdc_fret(cb.set_max_bitrate_inx(max_bitrate_inx))
 }
 
@@ -207,11 +248,10 @@ pub unsafe extern "C" fn lhdcv5_enc_ffi_set_min_bitrate(
     handle: HANDLE_LHDC_BT,
     min_bitrate_inx: u32,
 ) -> STATUS_LHDC_BT {
-    assert!(!handle.is_null());
-    let mut cb = ManuallyDrop::new(
-        // `handle` は非 null で、呼び出し元が有効な領域を保証する。
-        unsafe { Box::from_raw(handle.cast_mut()) },
-    );
+    if handle.is_null() || !handle.is_aligned() {
+        return LHDC_FRET_INVALID_HANDLE_CB;
+    }
+    let cb = unsafe { &mut *handle.cast_mut() };
     to_lhdc_fret(cb.set_min_bitrate_inx(min_bitrate_inx))
 }
 
@@ -224,12 +264,13 @@ pub unsafe extern "C" fn lhdcv5_enc_ffi_get_block_size(
     handle: HANDLE_LHDC_BT,
     samples_per_frame: *mut u32,
 ) -> STATUS_LHDC_BT {
-    assert!(!handle.is_null());
-    assert!(!samples_per_frame.is_null());
-    let cb = ManuallyDrop::new(
-        // `handle` は非 null で、呼び出し元が有効な領域を保証する。
-        unsafe { Box::from_raw(handle.cast_mut()) },
-    );
+    if handle.is_null() || !handle.is_aligned() {
+        return LHDC_FRET_INVALID_HANDLE_CB;
+    }
+    if samples_per_frame.is_null() || !samples_per_frame.is_aligned() {
+        return LHDC_FRET_INVALID_INPUT_PARAM;
+    }
+    let cb = unsafe { &*handle };
     let ret = cb.get_block_size();
     if let Ok(block_size) = ret {
         // `samples_per_frame` は非 null であることを確認済み。
@@ -256,23 +297,44 @@ pub unsafe extern "C" fn lhdcv5_enc_ffi_encode(
     written_bytes: *mut u32,
     written_frames: *mut u32,
 ) -> STATUS_LHDC_BT {
-    assert!(!handle.is_null());
-    assert!(!in_pcm.is_null());
-    assert!(!out_buf.is_null());
-    assert!(!written_bytes.is_null());
-    assert!(!written_frames.is_null());
-    let mut cb = ManuallyDrop::new(
-        // `handle` は非 null で、呼び出し元が有効な領域を保証する。
-        unsafe { Box::from_raw(handle.cast_mut()) },
-    );
-    to_lhdc_fret(cb.enc_process(
-        // `in_pcm` は非 null で、呼び出し元が有効な領域を保証する。
+    if handle.is_null() || !handle.is_aligned() {
+        return LHDC_FRET_INVALID_HANDLE_CB;
+    }
+    if in_pcm.is_null()
+        || out_buf.is_null()
+        || written_bytes.is_null()
+        || !written_bytes.is_aligned()
+        || written_frames.is_null()
+        || !written_frames.is_aligned()
+        || written_bytes == written_frames
+        || in_pcm_len > isize::MAX as usize
+        || out_buf_len > isize::MAX as usize
+    {
+        return LHDC_FRET_INVALID_INPUT_PARAM;
+    }
+    // 入出力が重なる領域から共有参照と可変参照を同時に作らない。
+    let input = in_pcm as usize;
+    let output = out_buf as usize;
+    let Some(input_end) = input.checked_add(in_pcm_len) else {
+        return LHDC_FRET_INVALID_INPUT_PARAM;
+    };
+    let Some(output_end) = output.checked_add(out_buf_len) else {
+        return LHDC_FRET_INVALID_INPUT_PARAM;
+    };
+    if input < output_end && output < input_end {
+        return LHDC_FRET_INVALID_INPUT_PARAM;
+    }
+    let cb = unsafe { &mut *handle.cast_mut() };
+    let (mut bytes, mut frames) = (0, 0);
+    let result = cb.enc_process(
         unsafe { from_raw_parts(in_pcm, in_pcm_len) },
-        // `out_buf` は非 null で、呼び出し元が有効な領域を保証する。
         unsafe { from_raw_parts_mut(out_buf, out_buf_len) },
-        // `written_bytes` は非 null であることを確認済み。
-        unsafe { written_bytes.as_mut().unwrap() },
-        // `written_frames` は非 null であることを確認済み。
-        unsafe { written_frames.as_mut().unwrap() },
-    ))
+        &mut bytes,
+        &mut frames,
+    );
+    unsafe {
+        *written_bytes = bytes;
+        *written_frames = frames;
+    }
+    to_lhdc_fret(result)
 }

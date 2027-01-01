@@ -20,13 +20,19 @@ internal object CodecCompat {
             return if (lhdcV5Sw) SettingsCodecListPolicy.legacyOption(11) else null
         if (aptxLl && index == 10) return SettingsCodecListPolicy.legacyOption(10)
         if (!aptxLl && (config.codecType == 10 || index == 10)) return null
-        if (adaptive && index == 5) return SettingsCodecListPolicy.legacyOption(5)
-        if (Build.VERSION.SDK_INT >= 35) CodecApi35.option(config)?.let { return it }
+        val extended = if (Build.VERSION.SDK_INT >= 35) CodecApi35.option(config) else null
+        if (adaptive && index == 5) return adaptiveOption(extended)
+        if (extended != null) return extended
         if (config.codecType == 5 || config.codecType == 11) return null
         // 純正 LHDC v5 のない世代では番号 7 は SSC。
         val type = if (!lhdcv5Supported && config.codecType == 7) 8 else config.codecType
         return SettingsCodecListPolicy.legacyOption(type)
     }
+
+    // 番号 5 は LC3 と重なるため、拡張型があればその識別子を優先する。
+    internal fun adaptiveOption(extended: Pair<Long, String>?) =
+        if (extended != null && extended.first != SettingsCodecListPolicy.CODEC_ID_APTX_ADAPTIVE) extended
+        else SettingsCodecListPolicy.legacyOption(5)
 
     fun index(config: BluetoothCodecConfig, lhdcv5Supported: Boolean = Build.VERSION.SDK_INT >= 37): Int =
         if (Build.VERSION.SDK_INT >= 35) CodecApi35.extendedIndex(config, lhdcv5Supported) ?: config.codecType

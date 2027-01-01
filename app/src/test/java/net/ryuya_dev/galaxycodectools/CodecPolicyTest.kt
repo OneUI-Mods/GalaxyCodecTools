@@ -605,6 +605,19 @@ class CodecPolicyTest {
         for (index in listOf(1, 4)) assertFalse(policy.checkHqCodecState(all, true, true, index))
     }
 
+    @Test fun legacySscUsesItsStockPriorityEvenWhenItOccupiesTheLhdcSlot() {
+        val legacy = defaults.copy(unlockAptxAdaptive = true, lhdcv5Supported = false)
+        assertEquals(7, legacy.sscIndex)
+        assertEquals(6001, policy.priority(legacy, 5))
+        for (flag in listOf(512, 1024, policy.SSC_UHQ)) {
+            val peer = policy.CODEC_APTX_ADAPTIVE or flag
+            assertFalse(policy.isOffloadSupportedNextCodec(legacy, false, peer, false, true))
+            assertTrue(policy.isOffloadSupportedNextCodec(legacy, false, peer, false, false))
+            val custom = legacy.copy(preset = PriorityPreset.CUSTOM, custom = mapOf(5 to 8002, 7 to 9999))
+            assertTrue(policy.isOffloadSupportedNextCodec(custom, false, peer, false, true))
+        }
+    }
+
     @Test fun nextAdaptiveKeepsOffloadUnlessHigherPriorityCodecBlocksIt() {
         val adaptive = policy.CODEC_APTX_ADAPTIVE
         val ldac = adaptive or policy.CODEC_LDAC

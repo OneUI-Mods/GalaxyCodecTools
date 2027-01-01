@@ -114,7 +114,7 @@ class AdaptivePreferenceTest {
             "avdt_rejected(hits=2,err=0xc1,param=0x7,compat=1)", "peer_no_r22_cap",
             "profile_blockers=multipoint_peer")
         assertEquals(expected, DiagnosticReportBuilder.diagnosisHints(enabled, snapshot))
-        val report = DiagnosticReportBuilder.build("test", 1, emptyMap(), enabled, snapshot, emptyList())
+        val report = DiagnosticReportBuilder.build("test", 1, snapshot.reportedProperties, enabled, snapshot, emptyList())
         assertTrue("[Adaptive Diagnosis]\n${expected.joinToString("\n")}\n\n[Multipoint & LE Audio]" in report)
     }
 
@@ -139,7 +139,7 @@ class AdaptivePreferenceTest {
         val healthy = ready.copy(profileDiag = "blockers=none", supportedCodecTypes = "5=AptX-Adaptive")
         val settings = enabled.copy(preset = PriorityPreset.CUSTOM)
         assertEquals(listOf("ok"), DiagnosticReportBuilder.diagnosisHints(settings, healthy))
-        val report = DiagnosticReportBuilder.build("test", 1, emptyMap(), settings, healthy, emptyList())
+        val report = DiagnosticReportBuilder.build("test", 1, healthy.reportedProperties, settings, healthy, emptyList())
         assertTrue("[Adaptive Diagnosis]\nok\n" in report)
     }
 }

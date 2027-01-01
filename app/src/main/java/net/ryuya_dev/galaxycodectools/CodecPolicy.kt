@@ -338,7 +338,9 @@ internal object CodecPolicy {
         if (original || !s.masterEnabled) return original
         if (s.unlockAptxAdaptive && peer and CODEC_APTX_ADAPTIVE != 0) {
             val adPriority = priority(s, 5)
-            val uhqBlocked = peer and SSC_UHQ != 0 && uhq && priority(s, s.sscIndex) > adPriority
+            // 純正 LHDC のない世代の番号 7 には、共通表の SSC の優先度を使う。
+            val sscPriority = if (s.lhdcv5Supported) priority(s, 8) else stock.getValue(8)
+            val uhqBlocked = peer and SSC_UHQ != 0 && uhq && sscPriority > adPriority
             val ldacBlocked = peer and CODEC_LDAC != 0 && ldac && !s.offloadLdac && priority(s, 4) > adPriority
             if (!uhqBlocked && !ldacBlocked) return true
         }

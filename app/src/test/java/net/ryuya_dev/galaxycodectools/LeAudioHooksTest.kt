@@ -103,6 +103,27 @@ class LeAudioHooksTest {
         }
     }
 
+    @Test fun inputChangesRunOnTheServiceQueueOrWithItsMonitorHeld() {
+        val service = InputService()
+        val loader = profileLoader()
+        val tasks = mutableListOf<Runnable>()
+        val previous = service.mActiveAudioInDevice
+        dispatchLeAudioInput(service, post = { tasks.add(it) }) {
+            unregisterLeAudioInput(loader, service) { true }
+        }
+        assertSame(previous, service.mActiveAudioInDevice)
+        tasks.single().run()
+        assertNull(service.mActiveAudioInDevice)
+        dispatchLeAudioInput(service) {
+            assertTrue(Thread.holdsLock(service))
+            registerLeAudioInput(loader, service) { true }
+        }
+        assertSame(service.mActiveAudioOutDevice, service.mActiveAudioInDevice)
+        assertThrows(IllegalStateException::class.java) {
+            dispatchLeAudioInput(service, post = { false }) { throw AssertionError("停止中のハンドラを迂回しました") }
+        }
+    }
+
     @Test fun activeInputIsClearedOnceWithoutDisturbingPlaybackOrANewerDevice() {
         val loader = profileLoader()
         val service = InputService()

@@ -12,15 +12,22 @@ fi
 live_uid=$(id -u) || exit 1
 live_owner=$(stat -c '%u' "$LIVE_DIR" 2>/dev/null || stat -f '%u' "$LIVE_DIR" 2>/dev/null) || exit 1
 [ "$live_owner" = "$live_uid" ] || exit 1
+# 同時実行による二重のマウントや、他の処理の一時ファイルの置換を防ぐ。
+mkdir "$LIVE_DIR/.lock" 2>/dev/null || { echo "ライブ適用のロックを取得できません" >&2; exit 1; }
+prepared="$LIVE_DIR/.prepared.$$"
+trap 'rm -f "$prepared"; rmdir "$LIVE_DIR/.lock"' EXIT
+trap 'exit 1' HUP INT TERM
 . "$MODDIR/audio.sh" || exit 1
 . "$MODDIR/apm.sh" || exit 1
 . "$MODDIR/qhs.sh" || exit 1
 SLEEP_SEC=${GALAXY_CODEC_SLEEP:-1}
-use_ns=0
 
 prop_set() {
     if command -v resetprop >/dev/null 2>&1; then
-        resetprop "$1" "$2"
+        resetprop -n "$1" "$2"
+    elif [ "${1#persist.}" != "$1" ]; then
+        # setprop で永続化しない。既に有効ならそのまま使用する。
+        [ "$(getprop "$1" | tr -d '\r\n')" = "$2" ]
     elif [ -x /system/bin/setprop ]; then
         /system/bin/setprop "$1" "$2"
     else
@@ -30,7 +37,6 @@ prop_set() {
 
 # 実行中のプロセスが参照する inode は書き換えず、検証済みの新しいファイルだけを公開する。
 prepare_file() {
-    prepared="$LIVE_DIR/.prepared"
     [ ! -L "$prepared" ] && [ ! -L "$3" ] && [ ! -d "$3" ] &&
         run_in_init_ns "$patcher" "$1" "$2" "$prepared" &&
         chmod 0644 "$prepared" && chcon "$4" "$prepared" &&
@@ -59,7 +65,7 @@ apply_audio() {
     fi
     # 再起動対象の診断ログを標準出力の結果マーカーと分ける。
     verify_processes >&2 && verify_mount || return 1
-    case "$proc_state" in verified|restarted_verified) ;; *) return 1 ;; esac
+    case "$proc_state" in verified|restarted_verified|not_running) ;; *) return 1 ;; esac
     prop_set "debug.galaxycodectools.${audio_key}_proc" "live_$proc_state" &&
         prop_set "debug.galaxycodectools.${audio_key}_state" active &&
         prop_set "debug.galaxycodectools.$audio_key" 1
@@ -283,9 +289,8 @@ apply_all() {
     echo GCT_LIVE_APPLIED
 }
 
-if nsenter -t 1 -m -- true >/dev/null 2>&1; then
-    use_ns=1
-elif ! apm_same_ns; then
+select_init_ns
+if [ "$use_ns" != 1 ] && ! apm_same_ns; then
     if [ -d "$qhs_update" ] || [ -d "$qhs_current" ]; then
         case "${1:-}" in
             qhs-on|qhs-off) stage_qhs_change "$@"; exit $? ;;

@@ -172,6 +172,7 @@
     <string name="qhs_toggle_failed">QHS를 준비할 수 없습니다. Companion 설치 상태를 확인하세요.</string>
     <string name="lossless_hits_qhs">Lossless/QHS 활성화됨 · 44.1 kHz HAL 구성 %1$s회 · 최근 샘플레이트 %2$s Hz (실제 전송 방식 미검증)</string>
     <string name="companion_active">Companion HAL: 활성 (%1$s)</string>
+    <string name="companion_apm_only">APM 빠른 전환 활성화 · HAL 미지원 (%1$s)</string>
     <string name="companion_active_r22">Companion HAL: 활성 (R2.1 / R2.2 · %1$s)</string>
     <string name="companion_unknown_version">알 수 없는 버전</string>
     <string name="companion_version_code">빌드 %1$d</string>

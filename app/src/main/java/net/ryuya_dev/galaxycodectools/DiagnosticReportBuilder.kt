@@ -36,11 +36,12 @@ internal object DiagnosticReportBuilder {
         )
     }
 
-    fun diagnosisHints(settings: CodecSettings, snapshot: Snapshot): List<String> = buildList {
+    fun diagnosisHints(
+        settings: CodecSettings, snapshot: Snapshot, device: Map<String, String> = snapshot.reportedProperties,
+    ): List<String> = buildList {
         val status = snapshot.status
-        val properties = snapshot.reportedProperties
         val requested = settings.masterEnabled && settings.unlockAptxAdaptive
-        val enabled = requested && SnapdragonGuard.hasQualcommBluetooth(properties)
+        val enabled = requested && SnapdragonGuard.hasQualcommBluetooth(device)
         if (requested && !enabled) add("qualcomm_bluetooth_unconfirmed")
         fun hits(key: String) = status[key]?.toLongOrNull() ?: 0L
         if (enabled && status["state"] in setOf("installed", "partial") && status["aptx_ad_ready"] != "1")
@@ -59,8 +60,8 @@ internal object DiagnosticReportBuilder {
             else if (10 !in CodecEvidence.from(snapshot).supported)
                 add("aptx_ll_bt_toggle_required")
         }
-        if (properties[SnapdragonGuard.BT_SNOOP_LOG_MODE] == "full") add("bt_snoop_log_full")
-        val process = properties[SnapdragonGuard.COMPANION_PROC]?.trim()?.ifBlank { null }
+        if (device[SnapdragonGuard.BT_SNOOP_LOG_MODE] == "full") add("bt_snoop_log_full")
+        val process = device[SnapdragonGuard.COMPANION_PROC]?.trim()?.ifBlank { null }
             ?: status["aptx_ad_hal_proc"]?.trim()
         if (process == "unpatched_in_proc") add("hal_process_unpatched")
         if (status["aptx_ad_ull_fb"] == "1" && status["aptx_ad_ll_fb"] != "1")
@@ -171,7 +172,7 @@ internal object DiagnosticReportBuilder {
             appendLine("updatedAt=$updatedAt")
             appendLine("pid=$pid")
             appendLine("snapdragonSupported=$snapdragonSupported")
-            appendLine("qualcommBluetooth=${SnapdragonGuard.hasQualcommBluetooth(reportedProperties)}")
+            appendLine("qualcommBluetooth=${SnapdragonGuard.hasQualcommBluetooth(device)}")
             appendLine("hookReady=$hookReady")
             appendLine("moduleVersionCode=$moduleVersionCode")
             appendLine("settingsState=$settingsState")
@@ -224,7 +225,7 @@ internal object DiagnosticReportBuilder {
             sampleLines.takeLast(8).forEach { appendLine("sample=${DiagnosticText.line(it)}") }
         }
         appendLine("\n[Adaptive Diagnosis]")
-        diagnosisHints(settings, snapshot).forEach { appendLine(it) }
+        diagnosisHints(settings, snapshot, device).forEach { appendLine(it) }
         appendLine("\n[Multipoint & LE Audio]")
         appendLine(DiagnosticText.clean(snapshot.profileDiag).ifBlank { "(unavailable)" })
         appendLine("\n[Native Event Ring]")

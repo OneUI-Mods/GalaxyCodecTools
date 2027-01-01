@@ -334,7 +334,9 @@ std::optional<Site> definition(const Elf &elf, Address begin, Address end, unsig
       const bool update = pair ? (op & (1u << 23)) : ((op & 0x01200400) == 0x400);
       if (update && ((op >> 5) & 31) == reg) break;
       if (pair && (op & (1u << 22)) && ((op >> 10) & 31) == reg) break;
-      if ((op & 0x00c00000) == 0) continue;  // str, stp
+      // ペア命令のビット 23 はアドレス更新を表すため、ストアの判定には含めない。
+      const bool store = pair ? (op & (1u << 22)) == 0 : (op & 0x00c00000) == 0;
+      if (store) continue;
     }
     if ((op & 31) == reg) return Site{end, op};
   }

@@ -172,6 +172,7 @@
     <string name="qhs_toggle_failed">Tidak dapat menyiapkan QHS. Periksa pemasangan Companion.</string>
     <string name="lossless_hits_qhs">Lossless/QHS aktif · Konfigurasi HAL 44,1 kHz %1$s · Laju terakhir %2$s Hz (transmisi aktual belum diverifikasi)</string>
     <string name="companion_active">Companion HAL: Aktif (%1$s)</string>
+    <string name="companion_apm_only">Peralihan cepat APM aktif · HAL tidak tersedia (%1$s)</string>
     <string name="companion_active_r22">Companion HAL: Aktif (R2.1 / R2.2 · %1$s)</string>
     <string name="companion_unknown_version">Versi tidak diketahui</string>
     <string name="companion_version_code">Build %1$d</string>

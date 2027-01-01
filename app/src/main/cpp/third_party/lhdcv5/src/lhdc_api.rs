@@ -50,7 +50,7 @@ pub const LHDC_QUALITY_CTRL_END: __LHDC_QUALITY__ = 129;
 pub const LHDC_QUALITY_CTRL_RESET_ABR: __LHDC_QUALITY__ = 128;
 pub const LHDC_QUALITY_UNLIMIT: __LHDC_QUALITY__ = 14;
 pub const LHDC_QUALITY_AUTO: __LHDC_QUALITY__ = 13;
-pub const LHDC_QUALITY_MAX_BITRATE: __LHDC_QUALITY__ = 12;
+pub const LHDC_QUALITY_MAX_BITRATE: __LHDC_QUALITY__ = LHDC_QUALITY_HIGH1;
 pub const LHDC_QUALITY_HIGH5: __LHDC_QUALITY__ = 12;
 pub const LHDC_QUALITY_HIGH4: __LHDC_QUALITY__ = 11;
 pub const LHDC_QUALITY_HIGH3: __LHDC_QUALITY__ = 10;
@@ -108,16 +108,68 @@ pub struct Context {
     #[allow(dead_code)]
     err: i32,
     enc: Parameters,
+    abr: Option<Abr>,
 }
 
-pub static g_bitrate_table_44k: [u32; 15] =
-    [64, 160, 192, 240, 320, 400, 480, 900, 1000, 1100, 1200, 1300, 1400, 99999, 1536000];
-pub static g_bitrate_table_48k: [u32; 15] =
-    [64, 160, 192, 256, 320, 400, 500, 900, 1000, 1100, 1200, 1300, 1400, 99999, 1536000];
-pub static g_bitrate_table_96k: [u32; 15] =
-    [64, 160, 192, 256, 320, 400, 500, 900, 1000, 1100, 1200, 1300, 1400, 99999, 1536000];
-pub static g_bitrate_table_192k: [u32; 15] =
-    [64, 160, 192, 256, 320, 400, 500, 900, 1000, 1100, 1200, 1300, 1400, 99999, 1536000];
+// 各段の値はサンプリング周波数別のビットレート表への添字。
+// 44.1 kHz の第 3 段は 240 kbps、48 kHz の同じ段は 256 kbps になる。
+struct Abr {
+    stages: &'static [u32; 6],
+    stage: usize,
+    down_count: u32,
+    down_sum: u64,
+    up_count: u32,
+    up_sum: u64,
+}
+
+impl Abr {
+    fn new(sample_rate: u32) -> Self {
+        let stages = match sample_rate {
+            LHDC_SR_44100HZ | LHDC_SR_48000HZ => &[1, 2, 3, 4, 5, 5],
+            _ => &[3, 4, 5, 5, 5, 5],
+        };
+        Self {
+            stages,
+            stage: stages.len() - 1,
+            down_count: 0,
+            down_sum: 0,
+            up_count: 0,
+            up_sum: 0,
+        }
+    }
+
+    fn adjust(&mut self, queue_len: u32) -> Option<u32> {
+        let previous = self.stage;
+        if self.down_count >= 4 {
+            if self.down_sum >= u64::from(self.down_count) && self.stage > 0 {
+                self.stage = 0;
+                self.up_count = 0;
+                self.up_sum = 0;
+            }
+            self.down_count = 0;
+            self.down_sum = 0;
+        }
+        if self.up_count >= 3000 {
+            if self.up_sum == 0 && self.stage + 1 < self.stages.len() {
+                self.stage += 1;
+                self.down_count = 0;
+                self.down_sum = 0;
+            }
+            self.up_count = 0;
+            self.up_sum = 0;
+        }
+        self.up_count += 1;
+        self.down_count += 1;
+        self.up_sum += u64::from(queue_len);
+        self.down_sum += u64::from(queue_len);
+        (self.stage != previous).then_some(self.stages[self.stage])
+    }
+}
+
+pub static g_bitrate_table_44k: [u32; 9] = [64, 160, 192, 240, 320, 400, 480, 900, 1000];
+pub static g_bitrate_table_48k: [u32; 9] = [64, 160, 192, 256, 320, 400, 500, 900, 1000];
+pub static g_bitrate_table_96k: [u32; 9] = g_bitrate_table_48k;
+pub static g_bitrate_table_192k: [u32; 9] = g_bitrate_table_48k;
 
 #[derive(Debug)]
 pub enum Error {
@@ -148,7 +200,12 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 impl Context {
     pub fn new(version: u32) -> Result<Self> {
-        Ok(Self { enc_type: LHDC_ENC_TYPE_LHDC, err: 0, enc: Parameters::new(version)? })
+        Ok(Self {
+            enc_type: LHDC_ENC_TYPE_LHDC,
+            err: 0,
+            enc: Parameters::new(version)?,
+            abr: None,
+        })
     }
 
     pub fn get_target_bitrate_inx(&self, bitrate_kbps: u32) -> Result<u32> {
@@ -172,40 +229,47 @@ impl Context {
         bitrate_inx: u32,
         upd_qual_status: bool,
     ) -> Result<u32> {
-        if bitrate_inx < LHDC_QUALITY_LOW0 || bitrate_inx > LHDC_QUALITY_AUTO {
+        if bitrate_inx > LHDC_QUALITY_MAX_BITRATE && bitrate_inx != LHDC_QUALITY_AUTO {
             error!("Input bit rate (index) is invalid ({})!!!", bitrate_inx);
             return Err(Error::InvalidInputParam);
         }
-        let mut upd_bitrate_inx = bitrate_inx;
-        match self.enc_type {
-            1 => {
-                if bitrate_inx == LHDC_QUALITY_AUTO {
-                    upd_bitrate_inx =
-                        LHDC_QUALITY_LOW.clamp(self.enc.min_bitrate_inx, self.enc.max_bitrate_inx);
-                } else {
-                    upd_bitrate_inx =
-                        upd_bitrate_inx.clamp(self.enc.min_bitrate_inx, self.enc.max_bitrate_inx);
-                }
-                if upd_qual_status {
-                    if bitrate_inx == LHDC_QUALITY_AUTO {
-                        self.enc.quality_status = LHDC_QUALITY_AUTO;
-                    } else {
-                        self.enc.quality_status = upd_bitrate_inx;
-                    }
-                }
-                lhdcv5_encoder_set_target_bitrate_inx(&mut self.enc, upd_bitrate_inx)?;
-            }
-            _ => {
-                error!("Invalid encode type ({})!", self.enc_type);
-                return Err(Error::InvalidCodec);
+        if self.enc_type != LHDC_ENC_TYPE_LHDC {
+            return Err(Error::InvalidCodec);
+        }
+        let automatic = bitrate_inx == LHDC_QUALITY_AUTO;
+        let requested = if automatic { LHDC_QUALITY_LOW } else { bitrate_inx };
+        let target = requested.clamp(self.enc.min_bitrate_inx, self.enc.max_bitrate_inx);
+        lhdcv5_encoder_set_target_bitrate_inx(&mut self.enc, target)?;
+        if upd_qual_status {
+            self.enc.quality_status = if automatic { LHDC_QUALITY_AUTO } else { target };
+            if automatic {
+                self.abr = Some(Abr::new(self.enc.sample_rate));
             }
         }
-        info!(
-            "set target quality succeed: quality_index:{} bitrate_inx:{}",
-            self.enc.quality_status, upd_bitrate_inx,
-        );
+        Ok(target)
+    }
 
-        Ok(upd_bitrate_inx)
+    pub fn reset_abr(&mut self) -> Result<()> {
+        // 固定品質で初期化した場合も表を持つ。初期化前のリセットは拒否する。
+        let abr = self.abr.as_ref().ok_or(Error::InvalidInputParam)?;
+        // 固定品質では履歴だけを初期化し、選択中のビットレートを維持する。
+        if self.quality_status() == LHDC_QUALITY_AUTO {
+            let target = abr.stages[abr.stages.len() - 1];
+            self.set_target_bitrate_inx(target, false)?;
+        }
+        self.abr = Some(Abr::new(self.enc.sample_rate));
+        Ok(())
+    }
+
+    pub fn adjust_bitrate(&mut self, queue_len: u32) -> Result<()> {
+        if self.quality_status() != LHDC_QUALITY_AUTO {
+            return Err(Error::InvalidInputParam);
+        }
+        let abr = self.abr.as_mut().ok_or(Error::InvalidInputParam)?;
+        if let Some(target) = abr.adjust(queue_len) {
+            self.set_target_bitrate_inx(target, false)?;
+        }
+        Ok(())
     }
 
     pub fn set_max_bitrate_inx(&mut self, max_bitrate_inx: u32) -> Result<u32> {
@@ -263,7 +327,7 @@ impl Context {
             error!("Invalid bits per sample ({bits_per_sample})!");
             return Err(Error::InvalidInputParam);
         }
-        if bitrate_inx < LHDC_QUALITY_LOW0 || bitrate_inx > LHDC_QUALITY_AUTO {
+        if bitrate_inx > LHDC_QUALITY_MAX_BITRATE && bitrate_inx != LHDC_QUALITY_AUTO {
             error!("Invalid bit rate (index) ({bitrate_inx})!");
             return Err(Error::InvalidInputParam);
         }
@@ -290,7 +354,8 @@ impl Context {
                     interval,
                 )?;
                 self.enc.frame_duration = frame_duration;
-                let _ = lhdcv5_encoder_get_frame_len(&self.enc)?;
+                lhdcv5_encoder_get_frame_len(&self.enc)?;
+                self.abr = Some(Abr::new(sampling_freq));
             }
             _ => {
                 error!("Invalid encode type ({})!", self.enc_type);
@@ -343,3 +408,6 @@ impl Context {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

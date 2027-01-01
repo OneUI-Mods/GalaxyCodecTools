@@ -22,6 +22,13 @@ internal data class A2dpCodecEntry(
     val codecSpecific4: Long = 0L,
     val priority: Int = 0,
 ) {
+    // 有効化後の再送では、表示名と選択優先度を除く再生パラメータを比較する。
+    fun matchesPlayback(current: A2dpCodecEntry?) =
+        current != null && index == current.index && sampleRate == current.sampleRate &&
+            bitsPerSample == current.bitsPerSample && channelMode == current.channelMode &&
+            codecSpecific1 == current.codecSpecific1 && codecSpecific2 == current.codecSpecific2 &&
+            codecSpecific3 == current.codecSpecific3 && codecSpecific4 == current.codecSpecific4
+
     // 番号 5 を共有する純正の LC3 は制限しない。
     fun selectableOn(qualcommBluetooth: Boolean) =
         qualcommBluetooth || SettingsCodecListPolicy.codecIndex(extendedId, name) != 5

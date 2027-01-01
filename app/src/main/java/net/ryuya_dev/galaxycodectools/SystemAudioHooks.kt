@@ -125,6 +125,13 @@ internal class SystemAudioSymbols(private val loader: ClassLoader) {
         }
     }.getOrNull()
 
+    // 停止要求を元のクライアントに対応付けられる場合だけ経路を差し替える。
+    fun clientRouteAfterStop(installStop: (Method) -> Boolean): Method? {
+        val stop = onSetCommunicationDeviceForClient() ?: return null
+        if (!installStop(stop)) return null
+        return setCommunicationRouteForClient()
+    }
+
     fun getCommunicationDeviceInt(): Method? = runCatching {
         brokerMethod("getCommunicationDeviceInt", loader.loadClass(DEVICE_INFO))
     }.getOrNull()
@@ -312,7 +319,7 @@ internal class BtHelperOffloadCodec(loader: ClassLoader) {
             isAccessible = true
         }
 
-    // 純正の getCodec が未登録の拡張コーデックを消去した場合だけ、接続先の設定を読み直す。
+    // 単一のキャッシュには別の接続先の情報が残るため、機器を指定できる版では個別に照会する。
     private class A2dpCodecReader(loader: ClassLoader, helper: Class<*>, configType: Class<*>) {
         private val a2dp = helper.instanceField("mA2dp")
         private val getCodecStatus = a2dp.type.getMethod("getCodecStatus",
@@ -331,7 +338,9 @@ internal class BtHelperOffloadCodec(loader: ClassLoader) {
 
     fun resolveOffloadFormat(owner: Any?, device: Any? = null): Int? {
         if (!helper.isInstance(owner)) return null
-        val current = config.get(owner) ?: device?.let { a2dpReader?.read(owner, it) } ?: return null
+        val current = if (device != null && a2dpReader != null) a2dpReader.read(owner, device)
+            else config.get(owner)
+        if (current == null) return null
         val codecType = getCodecType.invoke(current) as Int
         if (codecType != A2dpRecoveryPolicy.CODEC_TYPE_APTX_ADAPTIVE) return null
         val id = runCatching { extendedId?.invoke(current) }.getOrNull()
@@ -467,6 +476,22 @@ internal class CallAudioRoutes(private val loader: ClassLoader) {
         val info = first.returnType
         val type = info.instanceField("mDeviceType")
 
+        private val connectedDevices = runCatching { inventory.type.instanceField("mConnectedDevices") }.getOrNull()
+        private val devicesLock = runCatching { inventory.type.instanceField("mDevicesLock") }.getOrNull()
+
+        // 別の機器の A2DP 出力より、要求された機器の BLE 出力を優先する。
+        fun matching(broker: Any, address: Field, requested: String): Any? = runCatching {
+            val owner = inventory.get(broker) ?: return null
+            val devices = connectedDevices?.get(owner) as? Map<*, *> ?: return null
+            synchronized(devicesLock?.get(owner) ?: devices) {
+                fun match(types: Set<Int>) = devices.values.firstOrNull {
+                    info.isInstance(it) && type.getInt(it) in types &&
+                        requested.equals(address.get(it) as? String, ignoreCase = true)
+                }
+                match(CallAudioPolicy.a2dpOutputs) ?: match(CallAudioPolicy.bleOutputs)
+            }
+        }.getOrNull()
+
         fun connected(broker: Any, types: Set<Int>): Any? =
             first.invoke(inventory.get(broker), types)?.takeIf { type.getInt(it) in types }
     }
@@ -491,14 +516,17 @@ internal class CallAudioRoutes(private val loader: ClassLoader) {
         }
     }
 
-    private fun connectedOutput(): (Any, Set<Int>) -> Any? {
+    private fun connectedOutput(): (Any, String?) -> Any? {
         val devices = requireNotNull(outputs)
         val address = devices.info.instanceField("mDeviceAddress")
         val name = devices.info.instanceField("mDeviceName")
         val output = loader.loadClass(ATTRIBUTES).getDeclaredConstructor(Integer.TYPE, String::class.java,
             String::class.java).apply { isAccessible = true }
-        return { broker, types ->
-            devices.connected(broker, types)?.let { device ->
+        return { broker, requested ->
+            val match = requested?.takeIf { it.isNotBlank() }?.let { devices.matching(broker, address, it) }
+            val selected = match ?: devices.connected(broker, CallAudioPolicy.a2dpOutputs)
+                ?: devices.connected(broker, CallAudioPolicy.bleOutputs)
+            selected?.let { device ->
                 output.newInstance(devices.type.getInt(device), address.get(device), name.get(device))
             }
         }
@@ -516,7 +544,7 @@ internal class CallAudioRoutes(private val loader: ClassLoader) {
                     telecomVoipCall = telecomVoip)
             }
             if (!useDefault) return@route null
-            output(broker, CallAudioPolicy.a2dpOutputs) ?: output(broker, CallAudioPolicy.bleOutputs)
+            output(broker, null)
         }
     }
 
@@ -540,7 +568,7 @@ internal class CallAudioRoutes(private val loader: ClassLoader) {
                     scoRequested, telecomVoipCall = telecomVoip)
             }
             if (!redirect) return@route null
-            output(broker, CallAudioPolicy.a2dpOutputs) ?: output(broker, CallAudioPolicy.bleOutputs)
+            output(broker, null)
         }
     }
 
@@ -548,6 +576,8 @@ internal class CallAudioRoutes(private val loader: ClassLoader) {
         val output = connectedOutput()
         val getUid = runCatching { loader.loadClass(ATTRIBUTION).instanceGetter("getUid", Integer.TYPE) }.getOrNull()
         val getType = loader.loadClass(ATTRIBUTES).instanceGetter("getType", Integer.TYPE)
+        val getAddress = runCatching { loader.loadClass(ATTRIBUTES).instanceGetter("getAddress", String::class.java) }
+            .getOrNull()
         return route@{ broker, enabled, caller, requested ->
             if (!enabled || requested == null) return@route null
             val callerUid = when (caller) {
@@ -565,7 +595,8 @@ internal class CallAudioRoutes(private val loader: ClassLoader) {
                     telecomVoipCall = telecomVoip)
             }
             if (!redirect) return@route null
-            output(broker, CallAudioPolicy.a2dpOutputs) ?: output(broker, CallAudioPolicy.bleOutputs)
+            val address = runCatching { getAddress?.invoke(requested) as? String }.getOrNull()
+            output(broker, address)
         }
     }
 
@@ -934,7 +965,18 @@ internal class SystemAudioHooks(
                 }
             }.onFailure { hookWarning("system.voipSco", it) }
         }
-        symbols.setCommunicationRouteForClient()?.let { method ->
+        val clientRoute = symbols.clientRouteAfterStop { method ->
+            runCatching {
+                val stop = routes.scoStopRequest(method.parameterTypes.single(), redirectedSco) ?: return@runCatching false
+                register(SCO_STOP_ID, method) { chain ->
+                    if (retired) return@register chain.proceed()
+                    val cloned = runCatching { chain.args.firstOrNull()?.let(stop) }
+                        .onFailure { hookWarning("system.voipStop", it) }.getOrNull()
+                    if (cloned == null) chain.proceed() else chain.proceed(arrayOf(cloned))
+                }
+            }.onFailure { hookWarning("system.voipStop", it) }.getOrDefault(false)
+        }
+        clientRoute?.let { method ->
             runCatching {
                 val redirect = routes.scoClientRouteRedirector()
                 register(SCO_CLIENT_ID, method) { chain ->
@@ -950,17 +992,6 @@ internal class SystemAudioHooks(
                     chain.proceed(args.toTypedArray().apply { this[2] = target })
                 }
             }.onFailure { hookWarning("system.voipClient", it) }
-        }
-        symbols.onSetCommunicationDeviceForClient()?.let { method ->
-            runCatching {
-                val stop = routes.scoStopRequest(method.parameterTypes.single(), redirectedSco) ?: return@runCatching
-                register(SCO_STOP_ID, method) { chain ->
-                    if (retired) return@register chain.proceed()
-                    val cloned = runCatching { chain.args.firstOrNull()?.let(stop) }
-                        .onFailure { hookWarning("system.voipStop", it) }.getOrNull()
-                    if (cloned == null) chain.proceed() else chain.proceed(arrayOf(cloned))
-                }
-            }.onFailure { hookWarning("system.voipStop", it) }
         }
         symbols.getCommunicationDeviceInt()?.let { method ->
             runCatching {

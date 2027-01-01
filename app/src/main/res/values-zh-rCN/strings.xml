@@ -172,6 +172,7 @@
     <string name="qhs_toggle_failed">无法准备 QHS 设置，请检查 Companion 模块的安装状态。</string>
     <string name="lossless_hits_qhs">Lossless/QHS 已启用 · 44.1 kHz HAL 配置 %1$s 次 · 最近采样率 %2$s Hz（实际传输方式未验证）</string>
     <string name="companion_active">Companion HAL：已生效（%1$s）</string>
+    <string name="companion_apm_only">APM 快速切换已启用 · 不支持 HAL（%1$s）</string>
     <string name="companion_active_r22">Companion HAL：已生效（R2.1 / R2.2 · %1$s）</string>
     <string name="companion_unknown_version">未知版本</string>
     <string name="companion_version_code">构建 %1$d</string>

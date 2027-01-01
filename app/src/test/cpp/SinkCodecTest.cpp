@@ -1,5 +1,6 @@
 #include <cassert>
 #include <sys/mman.h>
+#include "ElfScanner.h"
 
 // ホストではテスト用の配列に命令を書き込むだけなので、実行権限は要求しない。
 static unsigned protectionCalls{};
@@ -10,9 +11,12 @@ static int protectTestPage(void *, size_t, int mode) {
 }
 
 // 内部のフックを直接呼び、実機やフック用ライブラリを使わずに委譲を確認する。
+static codec::Image loadedImage{};
+#define findImage() loadedImage
 #define mprotect protectTestPage
 #include "BluetoothCodecHook.cpp"
 #undef mprotect
+#undef findImage
 #include "Lhdcv5PatchFixture.h"
 #include "LeAudioVoipContext.h"
 #include <array>
@@ -205,6 +209,53 @@ void checkInlineHooks() {
   assert(!createCodec(5, 4201) && adCreateFail == failures + 1);
   targets.hasLhdcv5Gate = true;
   assert(supported(7));
+}
+
+void checkPlaybackScanOrder() {
+  using codec::test::branch;
+  codec::test::Lhdcv5PatchFixture f;
+  constexpr uint32_t entry = 0xd503233f;
+  const auto call = [&](int from, int to) { f.code[from] = branch(to - from) | 0x80000000; };
+  f.code[0] = entry;
+  f.text(1, "Disable APTX HD");
+  f.text(3, "Disable OPUS");
+  f.code[10] = entry;
+  f.text(11, "OPUS codec disabled, updated priority to {}");
+  call(13, 0);
+  call(14, 20);
+  f.code[20] = entry;
+  call(21, 50);
+  f.code[30] = entry;
+  f.text(31, "A2DP_IsSinkCodecSupported");
+  f.code[33] = 0x52801840;
+  call(34, 60);
+  for (int i : {50, 60}) {
+    f.code[i] = entry;
+    f.code[i + 1] = 0x71035d3f;
+    f.code[i + 2] = 0x7100911f;
+    f.code[i + 3] = 0xd65f03c0;
+  }
+  loadedImage = f.image();
+  loadedImage.found = true;
+  static int installed{};
+  installHook = [](void *address, void *hook, void **backup) {
+    assert(examined && playbackScanned && adaptive.vendorIsPeerSinkCodecValid && !adaptive.aptxAdConflictMask);
+    ++installed;
+    *static_cast<uint32_t *>(address) = 0x14000001;
+    *backup = hook;
+    return 0;
+  };
+  masterEnabled = true;
+  ready = examined = playbackScanned = unlockAptxAdaptive = unlockAptxLl = unlockLhdcv5Beta = false;
+  adaptiveExamined = false;
+  attempt();
+  assert(ready && installed == 3 && targets.create == f.pc(20) && targets.sinkSupported == f.pc(30));
+  assert(!adaptiveExamined && adaptive.vendorIsPeerSinkCodecValid == f.pc(60));
+  // 書き換え後は隣の関数まで一つに見え、再探索すると別の候補と競合する。
+  const auto patched = resolveAptxAdaptive(image, targets, true);
+  assert(!patched.vendorIsPeerSinkCodecValid && (patched.aptxAdConflictMask & (1u << 2)));
+  Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureAptxAdaptive(nullptr, nullptr, true);
+  assert(adaptiveExamined && adaptive.vendorIsPeerSinkCodecValid == f.pc(60) && !adaptive.aptxAdConflictMask);
 }
 
 void checkInstallation() {
@@ -1641,11 +1692,16 @@ void checkAdaptiveHooks() {
   assert(getEncoder(info.data()) && buildHeader(info.data(), nullptr, 0));
   originalOffload = [](void *p, void *nested) {
     assert(g_inOffloadStart && vendorSourceCodecIndexHook(static_cast<Info>(p)) == 3);
-    if (nested) btaAvVendorOffloadStartHook(p, nullptr);
-    assert(g_inOffloadStart);
+    const auto saved = g_adaptiveOffloadInfo;
+    if (nested) {
+      auto different = buildAptxAdaptiveOta({0x40, 8});
+      btaAvVendorOffloadStartHook(different.data(), nullptr);
+    }
+    assert(g_inOffloadStart && g_adaptiveOffloadInfo == saved);
   };
   auto copy = info;
   btaAvVendorOffloadStartHook(copy.data(), copy.data());
+  assert(g_adaptiveOffloadInfo == AdaptiveInfo{});
   assert(!g_inOffloadStart && aptxAdOffloadHits == 2 && vendorSourceCodecIndexHook(info.data()) == 5);
   adaptive = t;
   adaptive.aptxAlloc = reinterpret_cast<Address>(+[](size_t n) { return ::operator new(n); });
@@ -1840,10 +1896,12 @@ void checkSourcePatchTransaction() {
 void checkAptxLlHooks() {
   static std::array<bool, 21> hooked{};
   static Address failAt{};
+  static bool interrupt{};
   installHook = [](void *entry, void *, void **backup) {
     auto address = reinterpret_cast<Address>(entry);
     assert(address && address < hooked.size() && !hooked[address]);
     if (address == failAt) return -7;
+    if (interrupt) unlockAptxLl = false;
     hooked[address] = true;
     *backup = reinterpret_cast<void *>(stockSupport);
     return 0;
@@ -1915,10 +1973,15 @@ void checkAptxLlHooks() {
   assert(!count() && !originalIndex && !originalPacketTimestamp && !aptxLlReady && !sourceLoopPatched);
   adaptive.a2dpGetPacketTimestamp = 0;
   image.executable[0] = {pc, pc + 4};
+  // フック登録中に設定がオフになったら全入口を戻し、次のオンで再試行する。
+  aptxLlExamined = false;
+  interrupt = true;
+  configure(true);
+  assert(!unlockAptxLl && !aptxLlExamined && !aptxLlReady && !count() && !sourceLoopPatched);
+  interrupt = false;
   protects = 0;
   assert(patchSourceLoop(image, targets, protect) && code == targets.inlineSourceLoopReplacement);
   assert(patchSourceLoop(image, targets, protect) && protects == 2);
-  aptxLlExamined = false;
   configure(true);
   assert(llEnabled() && aptxLlExamined && count() == 15 && !hooked[14] && !hooked[15]);
   assert(supported(10) && !supported(5));
@@ -2172,21 +2235,26 @@ void checkQtiCommands() {
   };
   auto native = [] { btmVendorSpecificCommandHook(0xfd5d, 57, start, reply); };
   auto halt = [] { btmVendorSpecificCommandHook(0xfd5d, 1, stop, reply); };
+  static auto currentInfo = aptxAdaptiveSourceCaps();
   originalOffload = [](void *, void *) {
-    assert(g_inOffloadStart && !g_adaptiveOffloadMatched);
-    assert(vendorSourceCodecIndexHook(aptxAdaptiveSourceCaps().data()) == 3);
+    assert(g_inOffloadStart && !g_adaptiveOffloadMatched && g_adaptiveOffloadInfo == AdaptiveInfo{});
+    auto info = currentInfo;
+    assert(vendorSourceCodecIndexHook(info.data()) == 3);
+    info.fill(0);
     btmVendorSpecificCommandHook(0xfd5d, 57, start, reply);
   };
   auto begin = [] {
     btaAvVendorOffloadStartHook(nullptr, nullptr);
-    assert(!g_inOffloadStart && !g_adaptiveOffloadMatched);
+    assert(!g_inOffloadStart && !g_adaptiveOffloadMatched && g_adaptiveOffloadInfo == AdaptiveInfo{});
   };
   native();
   assert(opcode == 0xfd5d && completion == reply);
   halt();
   assert(opcode == 0xfd5d && subop == 2 && completion == reply);
+  const auto sent = calls;
   begin();
-  assert(opcode == 0xfd5d && completion == reply && !qtiOwned);
+  assert(calls == sent && replies == 1 && replyOpcode == standardOpcode && replyStatus == 0x12 && replySubop == 1);
+  assert(!qtiOwned && !nativeStartPending && !qtiStartPending && !startCb);
   assert(std::strstr(nativeEvents.read().data(), "QTI_START build_fail"));
   std::array<uint8_t, 44> tlv{7};
   auto wire = buildAptxAdaptiveWireOta(buildAptxAdaptiveOta({0x10, 8}).data(), false, false);
@@ -2195,7 +2263,7 @@ void checkQtiCommands() {
   begin();
   assert(opcode == 0xfc0a && subop == 10 && qtiStartPending && buffer == 150);
   finish(0);
-  assert(subop == 0x13 && replies == 1 && replyOpcode == 0xfd5d && !replyStatus && replySubop == 1);
+  assert(subop == 0x13 && replies == 2 && replyOpcode == 0xfd5d && !replyStatus && replySubop == 1);
   unlockAptxAdaptive = false;
   halt();
   assert(opcode == 0xfc0a && subop == 5);
@@ -2530,8 +2598,21 @@ void checkQtiCommands() {
   assert(opcode == standardOpcode && subop == 2 && qtiStopPending && !qtiStopQueued);
   const auto lateNativeStop = completion;
   generation = qtiPendingGen;
+  const auto reset = [](const char *cause) {
+    static const char *value;
+    value = cause;
+    JNINativeInterface_ functions{};
+    functions.GetStringUTFChars = [](JNIEnv *, jstring, jboolean *) { return value; };
+    functions.ReleaseStringUTFChars = [](JNIEnv *, jstring, const char *text) { assert(text == value); };
+    JNIEnv env{&functions};
+    _jstring reason{};
+    Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_resetAptxAdaptiveNegotiation(
+        &env, nullptr, &reason);
+  };
   Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_resetAptxAdaptiveNegotiation(
       nullptr, nullptr, nullptr);
+  assert(qtiPendingGen == generation && qtiStopPending && stopCb == reply);
+  reset("bt_off");
   assertReset(generation);
   ignoreLate(lateNativeStop);
 
@@ -2615,26 +2696,45 @@ void checkQtiCommands() {
     assert(!qtiOwned && !qtiStopPending && !stopCb);
   }
 
-  // 再開中の切断では元の所有権と予約済みの停止も破棄し、遅れた開始応答を無視する。
+  // 別の機器の切断後も所有権と応答先を保持し、予約した停止まで完了する。
   masterEnabled = unlockAptxAdaptive = true;
-  enable(false);
+  enable(true);
   assert(captureAptxAdaptivePeerTlv(tlv.data(), tlv.size(), 3));
   begin();
   finish(0);
-  assert(qtiOwned && !qtiStartPending);
+  assert(qtiOwned && !qtiStartPending && qtiModeLlEpoch);
+  const auto pendingMode = completion;
+  reset("disconnected");
+  assert(qtiOwned && !qtiModeLlEpoch);
+  ignoreLate(pendingMode);
+  // 交渉情報が消えた状態で変換できなくても、純正の START は発行しない。
+  before = calls;
   begin();
+  assert(calls == before && replyStatus == 0x12 && qtiOwned && !nativeStartPending && !startCb);
+  enable(false);
+  currentInfo = buildAptxAdaptiveOta({0x10, 8});
+  begin();
+  assert(opcode == qtiOpcode && subop == 10 && !adaptiveDiagSnapshot().negotiatedMode);
   halt();
   assert(qtiOwned && qtiPriorOwned && qtiStartPending && qtiStopQueued && startCb && stopCb);
   generation = qtiPendingGen;
-  JNINativeInterface_ functions{};
-  functions.GetStringUTFChars = [](JNIEnv *, jstring, jboolean *) { return "disconnected"; };
-  functions.ReleaseStringUTFChars = [](JNIEnv *, jstring, const char *) {};
-  JNIEnv env{&functions};
-  _jstring reason{};
-  Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_resetAptxAdaptiveNegotiation(
-      &env, nullptr, &reason);
+  const auto pendingReplies = replies;
+  reset("disconnected");
+  assert(qtiPendingGen == generation && qtiStartPending && qtiStopQueued && startCb == reply && stopCb == reply);
+  finish(0);
+  assert(replies == pendingReplies + 1 && replySubop == 1 && !replyStatus && opcode == qtiOpcode && subop == 5);
+  reset("disconnected");
+  assert(qtiOwned && qtiStopPending && stopCb == reply);
+  finish(0);
+  assert(replies == pendingReplies + 2 && replySubop == 2 && !replyStatus && !qtiOwned && !qtiStopPending);
+
+  // コントローラ停止時だけ保留中の開始と停止を破棄し、遅着した応答を無視する。
+  begin();
+  halt();
+  generation = qtiPendingGen;
+  reset("bt_off");
   assertReset(generation);
-  assert(std::strstr(nativeEvents.read().data(), "QTI_RESET reason=disconnected"));
+  assert(std::strstr(nativeEvents.read().data(), "QTI_RESET reason=bt_off"));
   ignoreLate(completion);
   native();
   assert(completion == reply);
@@ -2729,6 +2829,9 @@ void checkSbcOffloadGate() {
   masterEnabled = examined = playbackScanned = standardExamined = true;
   unlockAptxAdaptive = unlockAptxLl = offloadLdac = ready = false;
   adaptive = {};
+  adaptive.a2dpCodecToHalConfig = 0x1600;
+  originalHalConfig = nullptr;
+  sbcXqHalExamined = false;
   resetSbcXq(SbcXqMode::Off);
   targets = {.supported = 0x1000, .sbcSetCodecConfig = 0x1100, .sbcOtaCodecConfigOff = 0x1a0,
              .sbcIsSourceOff = 0x1dc, .sbcEncoderInit = 0x1200,
@@ -2745,6 +2848,9 @@ void checkSbcOffloadGate() {
     } else if (address == targets.sbcEncoderInit) {
       assert(hook == reinterpret_cast<void *>(sbcEncoderInitHook));
       *backup = reinterpret_cast<void *>(+[](void *) {});
+    } else if (address == adaptive.a2dpCodecToHalConfig) {
+      assert(hook == reinterpret_cast<void *>(a2dpCodecToHalConfigHook));
+      *backup = reinterpret_cast<void *>(+[](Info, uint8_t *) { return true; });
     } else {
       const auto slot = (address - 0x1300) / 0x100;
       assert(slot < hooks.size() && !hooks[slot]);
@@ -2779,7 +2885,12 @@ void checkSbcOffloadGate() {
   };
   expectStock(&sbc);
   const auto configure = Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configureSbcXq;
+  const auto master = Java_net_ryuya_1dev_galaxycodectools_nativebridge_NativeBindings_configure;
+  master(nullptr, nullptr, false, false, false, false, false, 4501, false);
   configure(nullptr, nullptr, int(SbcXqMode::Auto));
+  assert(sbcXqHooksReady() && !sbcXqHalExamined && !originalHalConfig);
+  master(nullptr, nullptr, true, false, false, false, false, 4501, false);
+  assert(sbcXqHalExamined && originalHalConfig);
   const auto before = delegated;
   for (auto hook : hooks) assert(!hook(&sbc));
   assert(delegated == before && sbcXqOffloadGateHits == 3);
@@ -2836,7 +2947,7 @@ void checkSbcXqHooks() {
         ++swCalls;
         auto *fields = static_cast<int16_t *>(params);
         if (fields && fields[7] != 328) {
-          assert(fields[6] == 53 && fields[7] == 618);
+          assert((fields[6] == 53 && fields[7] == 618) || (fields[6] == 38 && fields[7] == 453));
           fields[6] = 4000 * fields[7] / 44100 - 3;
         }
       });
@@ -2886,7 +2997,14 @@ void checkSbcXqHooks() {
   tx.rollback();
   assert(originalHalConfig.load() && !originalOffload.load() && !originalIndex.load());
 
-  uint8_t self[0x1e0]{}, peer[]{6, 0, 0, 0x3f, 0xff, 2, 53}, result[7]{};
+  struct SbcObject {
+    uintptr_t vtable{};
+    std::recursive_mutex mutex;
+    uint8_t storage[0x1e0]{};
+  } object;
+  static_assert(offsetof(SbcObject, mutex) == 8 && offsetof(SbcObject, storage) < 0x1a0);
+  auto *self = reinterpret_cast<uint8_t *>(&object);
+  uint8_t peer[]{6, 0, 0, 0x3f, 0xff, 2, 53}, result[7]{};
   auto *ota = self + 0x1a0;
   ota[0] = 6;
   const auto negotiate = [&] { return sbcSetCodecConfigHook(self, peer, true, result); };
@@ -2989,6 +3107,25 @@ void checkSbcXqHooks() {
   params[1] = 1;
   sbcEncoderInitHook(params);
   assert(params[6] == 53 && params[7] == 618 && swCalls == 2 && sbcXqSwHits == 1 && sbcXqSwBp == 53);
+  // HAL の値に依存せず、同じ交渉のままでも初期化時のピア情報に追従する。
+  struct EncoderState {
+    uint16_t effectiveMtu{}, padding{};
+    EncoderPeerParams peer{};
+  } control;
+  static_assert(offsetof(EncoderState, peer) == 4);
+  targets.sbcEncoderMtu = reinterpret_cast<Address>(&control);
+  image.readable[0] = {targets.sbcEncoderMtu, targets.sbcEncoderMtu + sizeof(control)};
+  for (auto [mtu, effective, expected] : {std::tuple{663, 663, 38}, {767, 0, 38}, {768, 768, 53},
+                                         {1005, 663, 38}, {1005, 879, 53}, {0, 0, 53}}) {
+    control.peer.mtu = mtu;
+    control.effectiveMtu = effective;
+    sbcEncoderInitHook(params);
+    assert(sbcXqNegotiatedBp == 53 && sbcXqSwBp == expected && params[6] == expected);
+    assert(sbcXqSwMtu == sbcXqEncoderMtu(effective, mtu) && sbcXqKbps == params[7]);
+  }
+  assert(swCalls == 8 && sbcXqSwHits == 7);
+  targets.sbcEncoderMtu = 0;
+  image.readable[0] = {};
   adjustSbcXqHal(hal);
   assert(sbcXqHalBp == 38 && !sbcXqSwBp && sbcXqKbps == 453);
   assert(std::strstr(nativeEvents.read().data(), "SBC_XQ_SW"));
@@ -2997,7 +3134,7 @@ void checkSbcXqHooks() {
   assert(std::string_view(sbcXqReason.load()) == "peer_bitpool_too_low");
   params[7] = 328;
   sbcEncoderInitHook(params);
-  assert(params[7] == 328 && swCalls == 3 && sbcXqSwHits == 1);
+  assert(params[7] == 328 && swCalls == 9 && sbcXqSwHits == 7);
 
   originalAvdtRej = originalAvdtRsp = +[](void *, Info) {};
   originalAvdtBld = +[](uint8_t **p, const void *cfg) {
@@ -3455,4 +3592,5 @@ int main() {
   checkGenericDisableCurrentCodec();
   checkLhdcv5Deferral();
   checkLegacySehSetupCodec();
+  checkPlaybackScanOrder();
 }

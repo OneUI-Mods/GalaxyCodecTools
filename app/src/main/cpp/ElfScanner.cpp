@@ -274,17 +274,22 @@ Address inlineSourceLimit(const Image &image, Range fn, const Targets &out) {
   return cmp;
 }
 
-// リストのノード確保直後に、番号が 7 を超えると受信側へ進む比較を探す。
-Candidate sourceListSplit(Range fn) {
+// ノード確保直後に送信側の最後の番号を超えると受信側へ進む比較を探す。
+Candidate sourceListSplit(Range fn, unsigned stockLimit) {
   Candidate split{};
+  const auto expected = 0x7100001fu | ((stockLimit - 1) << 10);
   for (auto pc = fn.start; fn.contains(pc, 16); pc += 4) {
     if (word(pc) != 0x52800300 || !branch(pc + 4)) continue;
     for (auto cmp = pc + 8; cmp <= pc + 12; cmp += 4) {
       const auto op = word(cmp);
-      if ((op & 0xfffffc1f) != 0x71001c1f || ((op >> 5) & 31) == 31) continue;
+      if ((op & 0x7f80001f) != 0x7100001f && (op & 0x7f00001f) != 0x6b00001f) continue;
       for (auto q = cmp + 4; q <= cmp + 8 && fn.contains(q, 4); q += 4) {
         const auto sink = conditional(q, 0xc);
-        if (sink > q && fn.contains(sink, 4)) split.record(cmp);
+        if (!sink) continue;
+        // 振り分けのある版で比較値や分岐先が不明なまま生成上限だけを広げない。
+        if ((op & 0xfffffc1f) != expected || ((op >> 5) & 31) == 31 ||
+            sink <= q || !fn.contains(sink, 4)) split.conflict = true;
+        else split.record(cmp);
       }
     }
   }
@@ -311,7 +316,8 @@ void findSourceLoopPatch(const Image &image, Address start, Targets &out) {
   // ループでは排他的上限、振り分けでは送信側の最後の番号と比較する。
   const auto limit = out.sourceLoopLimit();
   out.inlineSourceLoopReplacement = (out.inlineSourceLoopOriginal & ~(0xfffu << 10)) | (limit << 10);
-  const auto split = sourceListSplit(fn);
+  const auto stockLimit = (out.inlineSourceLoopOriginal >> 10) & 0xfff;
+  const auto split = sourceListSplit(fn, stockLimit);
   out.sourceLoopConflict |= split.conflict;
   if (const auto cmp = split.unique()) {
     out.inlineSourceListSplitPatch = cmp;
@@ -848,7 +854,7 @@ bool sourceSepAdjustLoop(Range fn, Address loop, unsigned limit) {
   if ((cmp & 0xffc0001f) != 0xf100001f ||
       increment != (0x91000400 | (index << 5) | index) ||
       advance != (0x91008000 | (ptr << 5) | ptr) ||
-      (stock < limit && stock != 8 && stock != 9)) return false;
+      (stock < limit && (stock < 8 || stock > 10))) return false;
   const auto exit = conditional(loop + 12, 0);
   constexpr size_t tailSize = 11 * 4;
   if (!fn.contains(exit, 4) || exit < loop + 16 + tailSize) return false;
@@ -1255,6 +1261,33 @@ struct SbcScan {
     return false;
   }
 
+  // 更新ログの直前で、実効 MTU の保存とピア MTU の取得に共通する基点を探す。
+  // ピア情報は基点 + 4、Samsung 版の peer_mtu はその先頭から 6 バイトの位置にある。
+  Address encoderMtu(const Image &image, Range fn) const {
+    Candidate mtu{};
+    if (!fn.contains(updateLog, 4)) return 0;
+    for (auto pc = std::max(fn.start, updateLog - 0x60); pc < updateLog; pc += 4) {
+      Address add{};
+      const auto base = dataAddress(fn, pc, add);
+      if (!base || (base & 1) || !inside(image.writable, base, 12)) continue;
+      const auto reg = word(add) & 31;
+      if (reg == 31) continue;
+      const auto store = 0x79000000u | (reg << 5);
+      const auto load = 0x79401400u | (reg << 5);
+      for (auto p = add + 4; p + 4 < updateLog; p += 4) {
+        const auto first = word(p), second = word(p + 4);
+        if (((first & ~31u) == store && (second & ~31u) == load) ||
+            ((first & ~31u) == load && (first & 31) != reg && (second & ~31u) == store)) {
+          mtu.record(base);
+          break;
+        }
+        if (branch(p) && reg >= 19 && reg <= 28) continue;
+        if (!preservesRegister(first, reg)) break;
+      }
+    }
+    return mtu.unique();
+  }
+
   void findSbcEncoderInit(const Image &image, Targets &out) const {
     if (!update.unique()) return;
     const auto fn = functionRange(image, update.unique(), 0x4000);
@@ -1278,6 +1311,7 @@ struct SbcScan {
       if (repeated || argument) init.record(target);
     }
     out.sbcEncoderInit = init.unique();
+    if (out.sbcEncoderInit) out.sbcEncoderMtu = encoderMtu(image, fn);
   }
 };
 }
@@ -1499,6 +1533,7 @@ Targets resolve(const Image &image) {
   if (disable != result.sbcSetCodecConfig && disable != result.sbcEncoderInit)
     result.btaAvCoDisableCurrentCodec = disable;
   if (result.sbcSetCodecConfig == result.sbcEncoderInit) result.sbcSetCodecConfig = result.sbcEncoderInit = 0;
+  if (!result.sbcEncoderInit) result.sbcEncoderMtu = 0;
   if (!result.sbcSetCodecConfig) result.sbcOtaCodecConfigOff = result.sbcIsSourceOff = 0;
   for (size_t i = 0; i < result.isCodecOffloadingEnabledCount; ++i) {
     const auto entry = result.isCodecOffloadingEnabled[i];

@@ -43,7 +43,7 @@ struct Targets {
   // SBC XQ の任意フック。送信側の構造体を特定できた場合だけ設定を書き換える。
   Address sbcSetCodecConfig{};
   uint32_t sbcOtaCodecConfigOff{}, sbcIsSourceOff{};
-  Address sbcEncoderInit{};
+  Address sbcEncoderInit{}, sbcEncoderMtu{};
   std::array<Address, 3> isCodecOffloadingEnabled{};
   size_t isCodecOffloadingEnabledCount{};
   bool isCodecOffloadingEnabledConflict{};
@@ -94,7 +94,7 @@ struct Targets {
     if (sourceSepAdjustPatch) {
       if (!sourceSepAdjustOriginal || !sourceSepAdjustReplacement) return false;
     } else if (sourceSepAdjustStockLimit < sourceLoopLimit()) return false;
-    if (sourceSepRequired || sourceSepLoopPatch || sourceSepAdjustPatch) {
+    if (sourceSepRequired || sourceSepLoopPatch) {
       if (!sourceSepReady || (!sourceSepLoopPatch && sourceSepStockLimit < sourceLoopLimit())) return false;
     }
     return sinkSbcIndex > 10 && inlineSourceLoopPatch && inlineSourceLoopOriginal && inlineSourceLoopReplacement &&

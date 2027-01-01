@@ -172,6 +172,7 @@
     <string name="qhs_toggle_failed">QHS hazırlanamadı. Companion kurulumunu kontrol edin.</string>
     <string name="lossless_hits_qhs">Lossless/QHS etkin · 44,1 kHz HAL yapılandırmaları %1$s · Son hız %2$s Hz (gerçek aktarım doğrulanmadı)</string>
     <string name="companion_active">Companion HAL: Etkin (%1$s)</string>
+    <string name="companion_apm_only">APM hızlı geçişi etkin · HAL desteklenmiyor (%1$s)</string>
     <string name="companion_active_r22">Companion HAL: Etkin (R2.1 / R2.2 · %1$s)</string>
     <string name="companion_unknown_version">Bilinmeyen sürüm</string>
     <string name="companion_version_code">Derleme %1$d</string>

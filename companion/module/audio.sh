@@ -13,6 +13,13 @@ select_audio_hal() {
     process_name=audiohalservice.qti
 }
 
+select_init_ns() {
+    use_ns=0
+    if command -v nsenter >/dev/null 2>&1 && nsenter -t 1 -m -- true >/dev/null 2>&1; then
+        use_ns=1
+    fi
+}
+
 run_in_init_ns() {
     if [ "$use_ns" = 1 ]; then
         nsenter -t 1 -m -- "$@"

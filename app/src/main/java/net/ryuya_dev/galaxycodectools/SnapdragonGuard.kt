@@ -2,7 +2,11 @@ package net.ryuya_dev.galaxycodectools
 
 import android.os.Build
 
-internal enum class CompanionState { ACTIVE_R22, ACTIVE, NO_METAMODULE, MOUNT_FAILED, PATCH_FAILED, INACTIVE }
+internal enum class CompanionState {
+    ACTIVE_R22, ACTIVE, APM_ONLY, NO_METAMODULE, MOUNT_FAILED, PATCH_FAILED, INACTIVE;
+
+    val failed get() = this == NO_METAMODULE || this == MOUNT_FAILED || this == PATCH_FAILED
+}
 internal enum class QhsNvmState {
     ACTIVE, DISABLED, PATCH_FAILED, UNRESOLVED_NVM, NO_METAMODULE, MOUNT_FAILED, AUTO_ROLLBACK, BT_FAILED,
 }
@@ -148,6 +152,7 @@ internal object SnapdragonGuard {
     fun companionState(props: Map<String, String> = properties()): CompanionState = when {
         aptxLosslessR22Active(props) -> CompanionState.ACTIVE_R22
         audioHalActive(props) -> CompanionState.ACTIVE
+        apmFastSwitchActive(props) -> CompanionState.APM_ONLY
         else -> when (props[COMPANION_STATE]) {
             "no_metamodule" -> CompanionState.NO_METAMODULE
             "mount_failed" -> CompanionState.MOUNT_FAILED

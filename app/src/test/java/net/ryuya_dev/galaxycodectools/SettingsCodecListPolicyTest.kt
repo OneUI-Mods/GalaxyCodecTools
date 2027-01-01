@@ -26,11 +26,11 @@ class SettingsCodecListPolicyTest {
         fun getRadioButtonGroupId() = 1
     }
 
-    @Test fun skipsOnlyTheConstructorlessListWithVerifiedRadioDialog() {
-        fun detect(list: Class<*>, controller: Class<*>, dialog: Class<*>?) =
+    @Test fun missingOrConstructorlessListStillRequiresAVerifiedRadioDialog() {
+        fun detect(list: Class<*>?, controller: Class<*>, dialog: Class<*>?) =
             SettingsSymbols.hasLegacyRadioDialog(object : ClassLoader(javaClass.classLoader) {
                 override fun loadClass(name: String) = when (name.substringAfterLast('.')) {
-                    "BluetoothCodecListPreferenceController" -> list
+                    "BluetoothCodecListPreferenceController" -> list ?: throw ClassNotFoundException(name)
                     "BluetoothCodecDialogPreferenceController" -> controller
                     "BluetoothCodecDialogPreference" -> dialog ?: throw ClassNotFoundException(name)
                     else -> super.loadClass(name)
@@ -39,10 +39,22 @@ class SettingsCodecListPolicyTest {
         val stub = ListStub::class.java
         val legacy = LegacyController::class.java
         val radio = RadioDialog::class.java
+        assertEquals(true, detect(null, legacy, radio))
+        assertEquals(false, detect(null, legacy, null))
+        assertEquals(false, detect(null, Any::class.java, radio))
         assertEquals(true, detect(stub, legacy, radio))
         assertEquals(false, detect(Any::class.java, legacy, radio))
         assertEquals(false, detect(stub, Any::class.java, radio))
         assertEquals(false, detect(stub, legacy, null))
+    }
+
+    @Test fun extendedLc3KeepsItsIdentityWhenAdaptiveAlsoUsesIndexFive() {
+        val adaptive = SettingsCodecListPolicy.legacyOption(5)
+        assertEquals(adaptive, CodecCompat.adaptiveOption(null))
+        assertEquals(adaptive, CodecCompat.adaptiveOption(SettingsCodecListPolicy.CODEC_ID_APTX_ADAPTIVE to "AptX-Adaptive"))
+        for (extended in listOf(6L to "LC3", 0x123456L to "Vendor")) {
+            assertEquals(extended, CodecCompat.adaptiveOption(extended))
+        }
     }
 
     @Test fun lhdcNameFallbackFollowsTheFirmwareGeneration() {

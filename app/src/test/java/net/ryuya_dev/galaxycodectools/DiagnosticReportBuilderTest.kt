@@ -275,6 +275,26 @@ class DiagnosticReportBuilderTest {
         assertEquals(listOf("bt_toggle_required"), DiagnosticReportBuilder.diagnosisHints(settings, radio))
     }
 
+    @Test fun livePropertiesControlBothRadioEvidenceAndHints() {
+        val settings = CodecSettings(unlockAptxAdaptive = true)
+        val report = Snapshot(pid = 1, nativeStatus = "state=installed;aptx_ad_ready=1",
+            properties = "${SnapdragonGuard.BT_SNOOP_LOG_MODE}=full\n${SnapdragonGuard.COMPANION_PROC}=unpatched_in_proc")
+        val device = mapOf(SnapdragonGuard.QHS_NVM to "1", SnapdragonGuard.BT_SNOOP_LOG_MODE to "filtered",
+            SnapdragonGuard.COMPANION_PROC to "verified")
+        assertEquals(listOf("bt_toggle_required"), DiagnosticReportBuilder.diagnosisHints(settings, report, device))
+        val lines = DiagnosticReportBuilder.build("test", 1, device, settings, report, emptyList()).lines()
+        assertTrue("qualcommBluetooth=true" in lines)
+        assertTrue("bt_toggle_required" in lines)
+        assertFalse("qualcomm_bluetooth_unconfirmed" in lines)
+        assertFalse("bt_snoop_log_full" in lines)
+        assertFalse("hal_process_unpatched" in lines)
+        val old = report.copy(properties = "${SnapdragonGuard.QHS_NVM}=1")
+        val inactive = mapOf(SnapdragonGuard.QHS_NVM to "")
+        val current = DiagnosticReportBuilder.build("test", 1, inactive, settings, old, emptyList()).lines()
+        assertTrue("qualcommBluetooth=false" in current)
+        assertTrue("qualcomm_bluetooth_unconfirmed" in current)
+    }
+
     @Test fun adaptiveDiagnosticsIncludeCompanionAndNativeCounters() {
         val props = mapOf("debug.galaxycodectools.aptx_ad_hal" to "1", SnapdragonGuard.QCOM_BT_SOC to "wcn")
         assertTrue(SnapdragonGuard.aptxAdaptiveCompanionActive(props))

@@ -64,14 +64,28 @@ cat > "$root/bin/getprop" <<'PROP'
 case "$1" in
     vendor.bluetooth_nv_ver) printf '%s\n' "${nv_ver:-}" ;;
     sys.boot_completed) printf '%s\r\n' "${boot_completed:-1}" ;;
-    debug.galaxycodectools.*) cat "$props.$1" 2>/dev/null || true ;;
+    debug.galaxycodectools.*|persist.vendor.qcom.bluetooth.*) cat "$props.$1" 2>/dev/null || true ;;
     ro.vendor.build.fingerprint) printf '%s\r\n' "$vendor_fp_mock" ;;
     ro.build.fingerprint) printf '%s\r\n' "$system_fp_mock" ;;
 esac
 PROP
 cat > "$root/bin/resetprop" <<'RESET'
 #!/bin/sh
-if [ "$1" = -n ]; then shift; fi
+case "${0##*/}:$1" in
+    resetprop:-n) echo "$*" >> "$root/prop_calls"; shift ;;
+    resetprop:-p)
+        [ ! -e "$root/no_persistent_delete" ] || exit 1
+        [ "$2" = --delete ] && [ "$#" = 3 ] || exit 1
+        echo "$3" >> "$root/prop_deleted"
+        rm -f "$props.$3"
+        exit ;;
+    resetprop:--delete)
+        [ "$#" = 2 ] || exit 1
+        rm -f "$props.$2"
+        exit ;;
+    setprop:debug.*) ;;
+    *) echo "$*" >> "$root/unexpected_props"; exit 1 ;;
+esac
 if [ "$1" = "${fail_prop:-}" ]; then
     echo "$1" >> "$root/prop_errors"
     exit 1
@@ -170,6 +184,13 @@ case "$1" in
         fi
         printf '%s  %s\n' "${digest%% *}" "$2" ;;
     umount)
+        if [ -f "$root/ota_test" ]; then
+            echo "$*" >> "$root/ota_calls"
+            [ -f "$MODPATH/system/vendor/lib64/${standard##*/}" ] || exit 1
+            [ "$2" = -l ] && [ "$3" = "$standard" ] || exit 1
+            cp "$root/underlying_hal" "$root/init_stock"
+            exit
+        fi
         if [ "$2" = "${expected_hal:-$standard}" ]; then
             echo umount >> "$root/binds"
             cp "$root/underlying_hal" "$root/init_stock"
@@ -286,8 +307,12 @@ run_module post-fs-data
 [ "$(cat "$hash")" = "$original" ]
 cmp "$stock" "$target"
 check_state 1 pending_mount
+r21=persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support
+r22=persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support
+: > "$root/prop_calls"
 run_module service
 check_state 1 active
+for key in "$r21" "$r22"; do grep -Fxq -- "-n $key true" "$root/prop_calls"; done
 vendor_fp_mock=vendor2
 run_module service
 check_state 0 patch_failed
@@ -307,8 +332,33 @@ run_module post-fs-data
 [ "$(cat "$build")" = vendor1 ]
 printf '%s\n' "$original" > "$hash"
 vendor_fp_mock=vendor2
-run_module post-fs-data
-check_state 0 patch_failed
+
+# OTA 時は init 側と内容が一致する単独マウントだけを、置換元の削除前に解除する。
+touch "$root/ota_test"
+rm "$root/no_ns"
+echo stock:2 > "$root/underlying_hal"
+for mode in different tmpfs stacked single; do
+    echo vendor1 > "$build"
+    cp "$stock" "$target"
+    cp "$target" "$root/init_stock"
+    echo "10 1 0:2 $target $stock rw - ext4 /dev/data rw" > "$GALAXY_CODEC_PROC/1/mountinfo"
+    case "$mode" in
+        different) echo patched:other > "$root/init_stock" ;;
+        tmpfs) echo "11 1 0:3 / $GALAXY_CODEC_HAL_DIR rw - tmpfs tmpfs rw" >> "$GALAXY_CODEC_PROC/1/mountinfo" ;;
+        stacked) echo "12 1 0:4 / $stock rw - ext4 /dev/data rw" >> "$GALAXY_CODEC_PROC/1/mountinfo" ;;
+    esac
+    run_module post-fs-data
+    check_state 0 patch_failed
+    [ ! -e "$target" ]
+    if [ "$mode" = single ]; then
+        [ "$(cat "$root/ota_calls")" = "$(printf 'umount %s\numount -l %s' "$stock" "$stock")" ]
+        cmp "$root/underlying_hal" "$root/init_stock"
+    else
+        [ ! -e "$root/ota_calls" ]
+    fi
+done
+rm "$root/ota_test" "$GALAXY_CODEC_PROC/1/mountinfo"
+touch "$root/no_ns"
 [ ! -e "$target" ]
 [ ! -e "$hash" ]
 [ ! -e "$build" ]
@@ -319,11 +369,11 @@ check_state 0 patch_failed
 
 # SBC 非対応の場合は、起動時もマウント後も以前の成功値を残さない。
 echo stock:unknown > "$stock"
-resetprop debug.galaxycodectools.sbc_xq_hal 1
+resetprop -n debug.galaxycodectools.sbc_xq_hal 1
 run_module post-fs-data
 check_state 1 pending_mount 0
 cp "$target" "$stock"
-resetprop debug.galaxycodectools.sbc_xq_hal 1
+resetprop -n debug.galaxycodectools.sbc_xq_hal 1
 run_module service
 check_state 1 active 0
 
@@ -1051,8 +1101,16 @@ check_state 1 active
 check_qhs 1 active "$name"
 cmp "$apm_input" "$root/init_apm"
 
+# 旧版の永続値とライブ作業領域を削除し、無関係のプロパティは残す。
+mkdir -p "$root/adb/galaxy_codec_tools_live" "$root/local/tmp/galaxy_codec_tools_live"
+touch "$root/adb/galaxy_codec_tools_live/.prepared.123" "$root/local/tmp/galaxy_codec_tools_live/hal"
+touch "$props.$r21" "$props.$r22" "$props.$r22.other"
 touch "$pending" "$MODPATH/apm_prepared" "$MODPATH/apm_prepared.123456" "$apm_sha.tmp" "$apm_id.tmp"
 run_module uninstall
+[ "$(cat "$root/prop_deleted")" = "$(printf '%s\n%s' "$r21" "$r22")" ]
+[ ! -e "$props.$r21" ] && [ ! -e "$props.$r22" ] && [ -e "$props.$r22.other" ] || exit 1
+[ ! -e "$root/adb/galaxy_codec_tools_live" ]
+[ ! -e "$root/local/tmp/galaxy_codec_tools_live" ]
 [ ! -e "$MODPATH/apm_prepared" ]
 [ ! -e "$MODPATH/apm_prepared.123456" ]
 [ ! -e "$apm_sha.tmp" ]
@@ -1135,8 +1193,42 @@ live_error() {
 printf '#!/bin/sh\necho %s\n' "$(( $(id -u) + 1 ))" > "$root/bin/stat"
 chmod +x "$root/bin/stat"
 live_failure "" qhs-on "$name"
-[ ! -e "$live_dir/.prepared" ]
+[ ! -e "$live_dir/.lock" ]
+[ -z "$(find "$live_dir" -name '.prepared*' -print)" ]
 rm "$root/bin/stat"
+
+# 競合する呼び出しが先行処理のロックや一時ファイルを消さないことを確認する。
+mkdir "$live_dir/.lock"
+touch "$live_dir/.prepared.123"
+live_failure "" apply 2>"$root/lock_error"
+[ -f "$live_dir/.prepared.123" ]
+rmdir "$live_dir/.lock"
+rm "$live_dir/.prepared.123"
+check_clean_live() {
+    [ ! -e "$live_dir/.lock" ]
+    [ -z "$(find "$live_dir" -name '.prepared*' -print)" ]
+}
+
+# プロセスの起動前はマウント確認を必須にし、失敗時には正常とみなさない。
+echo stock:3 > "$standard"
+echo apm:4 > "$apm_input"
+touch "$root/bad_mount"
+live_failure "" apply
+check_state 0 mount_failed
+check_clean_live
+rm "$root/bad_mount"
+: > "$root/prop_calls"
+live_ok apply
+check_state 1 active
+check_apm 1 active live_not_running
+[ "$(cat "$props.debug.galaxycodectools.aptx_ad_hal_proc")" = live_not_running ]
+for key in "$r21" "$r22"; do grep -Fxq -- "-n $key true" "$root/prop_calls"; done
+grep -Eq '/[.]prepared[.][0-9]+$' "$root/contexts"
+check_clean_live
+umount "$standard"
+umount "$apm_input"
+cmp "$mountinfo" "$root/shared"
+rm "$root/events"
 
 # ライブ適用でも SEH の名前で bind し、実際に古いライブラリを使うサービスだけを再起動する。
 mv "$standard" "$standard.saved"
@@ -1216,13 +1308,16 @@ rm "$root/events"
 live_ok apply
 [ "$(grep -Fxc "umount $stock" "$root/events")" = 1 ]
 [ "$(awk -v path="$stock" '$5 == path {n++} END {print n}' "$mountinfo")" = 2 ]
-(export fail_prop=persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support; live_ok apply)
+# resetprop がなければ未設定の永続値を setprop で作らず、HAL だけを解除する。
+mv "$props.$r21" "$root/saved_r21"
+live_ok apply
+[ ! -e "$props.$r21" ]
+mv "$root/saved_r21" "$props.$r21"
 check_state 0 mount_failed
 umount "$apm_input"
 cmp "$mountinfo" "$root/lower"
 cp "$root/shared" "$mountinfo"
 touch "$root/bluetooth"
-rm "$root/prop_errors"
 
 # root 管理ツールと /data/adb が使えず、init と同じ名前空間で直接実行する場合。
 mkdir -p "$GALAXY_CODEC_PROC/1/ns" "$GALAXY_CODEC_PROC/self/ns"
@@ -1290,8 +1385,6 @@ ln -s /odm/bin/hw/audio-hal "$GALAXY_CODEC_PROC/202/exe"
 [ ! -e "$root/kills" ]
 
 # R2.2 だけが書き込めない端末では R2.1 を維持し、必須の R2.1 が失敗した場合は解除する。
-r21=persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support
-r22=persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support
 rm -f "$props.$r21" "$props.$r22"
 (export fail_prop="$r22"; live_ok apply)
 check_state 1 active
@@ -1363,6 +1456,25 @@ cmp "$nvm" "$update/vendor/firmware/$name"
 [ "$(cat "$nvm")" = nvm:3 ]
 live_ok qhs-off
 
+# nsenter を使えなければ、init と名前空間が一致する場合だけ直接解除する。
+live_ok qhs-on "$name"
+(
+    MODDIR=$update
+    . "$MODDIR/qhs.sh"
+    touch "$root/no_ns"
+    rm "$GALAXY_CODEC_PROC/self/ns/mnt"
+    ln -s 'mnt:[99]' "$GALAXY_CODEC_PROC/self/ns/mnt"
+    qhs_detach "$name"
+    [ "$(cat "$nvm")" = qhs:3 ]
+    rm "$GALAXY_CODEC_PROC/self/ns/mnt"
+    ln -s 'mnt:[12]' "$GALAXY_CODEC_PROC/self/ns/mnt"
+    touch "$root/lazy"
+    qhs_detach "$name"
+    [ "$(cat "$nvm")" = nvm:3 ]
+    rm "$root/no_ns" "$root/lazy"
+)
+live_ok qhs-off
+
 # マーカーのない失敗は標準エラーに処理名を残し、失敗後にも解除をやり直せる。
 touch "$root/patch_error"
 live_error "prepare_file failed ($nvm)" qhs-on "$name"
@@ -1370,6 +1482,7 @@ rm "$root/patch_error"
 rm "$update/system/vendor"
 ln -s "$root/outside" "$update/system/vendor"
 live_error "persist_qhs failed ($update)" qhs-on "$name"
+check_clean_live
 live_error "clear_qhs failed" qhs-off
 [ "$(cat "$root/outside/firmware/$name")" = original ]
 rm "$update/system/vendor"
@@ -1423,7 +1536,7 @@ for module in "$update" "$prev"; do
     [ "$(readlink "$module/system/vendor")" = ../vendor ]
     [ "$(cat "$module/vendor/firmware/$name")" = qhs:3 ]
     grep -Fxq "u:object_r:vendor_file:s0 $module/vendor" "$root/contexts"
-    [ ! -e "$live_dir/.prepared" ]
+    check_clean_live
     [ "$(run_live qhs-off)" = GCT_NEEDS_REBOOT ]
     [ ! -e "$flag" ]
     [ ! -e "$module/vendor/firmware" ]
@@ -1445,7 +1558,7 @@ echo qhs:3 > "$nvm"
 : > "$nvm.original"
 cp "$mountinfo" "$root/lower"
 echo 1 > "$flag"
-resetprop debug.galaxycodectools.qhs_nvm 1
+resetprop -n debug.galaxycodectools.qhs_nvm 1
 [ "$(run_live qhs-off)" = GCT_NEEDS_REBOOT ]
 [ ! -e "$flag" ]
 [ "$(cat "$nvm")" = qhs:3 ]
@@ -1669,4 +1782,12 @@ run_module post-fs-data
 [ -L "$fallback" ]
 [ -f "$root/shared_dir/keep" ]
 [ -f "$live_dir" ]
+touch "$root/no_persistent_delete" "$props.$r21" "$props.$r22"
+run_module uninstall
+[ ! -e "$props.$r21" ]
+[ ! -e "$props.$r22" ]
+[ -L "$fallback" ]
+[ -f "$root/shared_dir/keep" ]
+[ -f "$live_dir" ]
+[ ! -e "$root/unexpected_props" ]
 echo "$shell OK"

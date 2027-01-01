@@ -1,5 +1,6 @@
 package net.ryuya_dev.galaxycodectools
 
+import android.bluetooth.BluetoothDevice
 import net.ryuya_dev.galaxycodectools.A2dpRecoveryPolicy.Trigger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -11,6 +12,74 @@ import org.junit.Test
 class A2dpRecoveryPolicyTest {
     private val sbc = 0x1f000000
     private val offload = 0x200000
+
+    @Test fun requestedCodecWinsEvenWhenTheActiveDeviceUsesAdaptive() {
+        val standby = BluetoothDevice("B")
+        var fallbackCount = 0
+        fun active(): Int {
+            fallbackCount++
+            return 5
+        }
+        val index = resolveDeviceCodecIndex(standby, { if (it === standby) 10 else null }, ::active)
+        assertEquals(10, index)
+        assertEquals(0, fallbackCount)
+        val settings = CodecSettings(unlockAptxAdaptive = true)
+        assertFalse(CodecPolicy.isOffloadSupportedNextCodec(settings, true, 0, false, false, index))
+        assertTrue(CodecPolicy.checkHqCodecState(settings, true, false, index))
+        assertEquals(5, resolveDeviceCodecIndex(null, { 10 }, ::active))
+        assertEquals(5, resolveDeviceCodecIndex(standby, { null }, ::active))
+        assertEquals(5, resolveDeviceCodecIndex(standby, { error("照会失敗") }, ::active))
+        assertEquals(3, fallbackCount)
+    }
+
+    @Test fun reconnectCancellationIsScopedToItsDevice() {
+        val active = BluetoothDevice("A")
+        val task = LhdcReconnect(active) {}
+        assertFalse(task.matches(BluetoothDevice("B")))
+        assertTrue(task.matches(active))
+        assertTrue(task.matches(null))
+    }
+
+    @Test fun disconnectOnlyResetsNegotiationForTheActiveOrLastDevice() {
+        val active = BluetoothDevice("A")
+        val standby = BluetoothDevice("B")
+        assertFalse(shouldResetNegotiation(standby, active, listOf(active, standby)))
+        assertFalse(shouldResetNegotiation(standby, active, emptyList<BluetoothDevice>()))
+        assertFalse(shouldResetNegotiation(standby, null, listOf(active)))
+        assertFalse(shouldResetNegotiation(standby, null, null))
+        assertTrue(shouldResetNegotiation(active, active, listOf(standby)))
+        assertTrue(shouldResetNegotiation(standby, null, listOf(standby)))
+        assertTrue(shouldResetNegotiation(standby, null, emptyList<BluetoothDevice>()))
+        assertTrue(shouldResetNegotiation(null, active, listOf(active)))
+    }
+
+    @Test fun blockedRequestsDoNotInvalidateAcceptedOrInFlightPreferences() {
+        val order = PreferenceOrder()
+        val active = order.reserve()
+        assertTrue(order.accept(active, null))
+        val next = order.reserve()
+        for (reason in listOf("dual_play", "not_selectable", "ldac_disabled", "uhq_disabled", "no_device")) {
+            assertFalse(order.accept(order.reserve(), reason))
+            assertEquals(active, order.generation)
+        }
+        assertTrue(order.accept(next, null))
+        val slow = order.reserve()
+        assertTrue(order.accept(order.reserve(), null))
+        assertFalse(order.accept(slow, null))
+        val beforeDisconnect = order.reserve()
+        order.invalidate()
+        assertFalse(order.accept(beforeDisconnect, null))
+    }
+
+    @Test fun advanceSwitchDoesNotTakeOverCallOrExistingSuspension() {
+        assertTrue(canSuspendA2dp(0, "A2dpSuspended=false"))
+        assertTrue(canSuspendA2dp(0, "other=true;A2dpSuspended=0"))
+        assertFalse(canSuspendA2dp(0, null))
+        for (value in listOf("A2dpSuspended=true", "true", "A2dpSuspended=1", "other=0;A2dpSuspended = TRUE;")) {
+            assertFalse(canSuspendA2dp(0, value))
+        }
+        for (mode in listOf(1, 2, 3, 4, 5, 6)) assertFalse(canSuspendA2dp(mode, "A2dpSuspended=false"))
+    }
 
     @Test fun optionalCodecSyncRestoresDepthAfterReentryAndExceptionsOnTheCallingThreadOnly() {
         val sync = OptionalCodecSync()

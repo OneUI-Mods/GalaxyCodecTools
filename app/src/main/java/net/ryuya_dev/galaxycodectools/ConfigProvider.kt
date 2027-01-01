@@ -10,7 +10,6 @@ import android.os.Bundle
 import android.os.Process
 import android.os.SystemClock
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 
 // 設定の保存と Bluetooth・システムサーバーへの受け渡しに同じキーを使う。
 internal const val SINK_OPUS_KEY = "unlockSinkOpus"
@@ -37,6 +36,45 @@ internal fun canAccessConfiguration(method: String, uid: Int, ownUid: Int, calle
     }
 }
 
+// 操作は受け付けた順に一度だけ渡す。更新通知がまとめられても操作は上書きしない。
+internal class AudioCommandQueue(private val clock: () -> Long = SystemClock::elapsedRealtime) {
+    private class Pending(val command: AudioControlCommand, val deadline: Long)
+    private val capacity = 8
+    private val queue = ArrayDeque<Pending>(capacity)
+
+    fun enqueue(command: AudioControlCommand, notify: () -> Unit): Result<Long> {
+        val pending = synchronized(queue) {
+            val now = clock()
+            queue.removeAll { it.deadline <= now }
+            if (command is AudioControlCommand.Refresh || queue.size == capacity) {
+                queue.removeAll { it.command is AudioControlCommand.Refresh }
+            }
+            when {
+                queue.size < capacity -> Pending(command, now + 10_000L).also(queue::addLast)
+                // 各操作の完了時にも状態を報告するので、満杯なら更新要求をそこにまとめる。
+                command is AudioControlCommand.Refresh -> null
+                else -> return Result.failure(IllegalStateException("音声操作の待ち行列が満杯です"))
+            }
+        }
+        // 通知中の再入や、別スレッドからの取り出しを妨げない。
+        return runCatching {
+            notify()
+            command.seq
+        }.onFailure {
+            if (pending != null) synchronized(queue) { queue.remove(pending) }
+        }
+    }
+
+    fun take(): AudioControlCommand? = synchronized(queue) {
+        val now = clock()
+        while (queue.isNotEmpty()) {
+            val pending = queue.removeFirst()
+            if (pending.deadline > now) return@synchronized pending.command
+        }
+        null
+    }
+}
+
 class ConfigProvider : ContentProvider() {
     private val store by lazy { ConfigStore(requireNotNull(context)) }
 
@@ -55,10 +93,7 @@ class ConfigProvider : ContentProvider() {
                 throw SecurityException("UID $uid")
             }
             return when (method) {
-                TAKE_AUDIO_COMMAND -> {
-                    val pending = pendingAudioCommand.getAndSet(null) ?: return null
-                    if (SystemClock.elapsedRealtime() < pending.deadline) pending.command.toBundle() else null
-                }
+                TAKE_AUDIO_COMMAND -> audioCommands.take()?.toBundle()
                 REPORT_LIVE_AUDIO -> {
                     LiveAudioStore.update(LiveAudioState.fromBundle(extras ?: return null))
                     Bundle.EMPTY
@@ -179,18 +214,10 @@ class ConfigProvider : ContentProvider() {
         internal const val TAKE_AUDIO_COMMAND = "take_audio_command"
         internal const val REPORT_LIVE_AUDIO = "report_live_audio"
 
-        private class PendingAudioCommand(val command: AudioControlCommand, val deadline: Long)
-        private val pendingAudioCommand = AtomicReference<PendingAudioCommand?>()
+        private val audioCommands = AudioCommandQueue()
 
-        internal fun enqueueAudioCommand(command: AudioControlCommand, notify: () -> Unit): Result<Long> {
-            val pending = PendingAudioCommand(command, SystemClock.elapsedRealtime() + 10_000L)
-            pendingAudioCommand.set(pending)
-            // 通知の失敗で、その後に送られた別の操作まで取り消さない。
-            return runCatching {
-                notify()
-                command.seq
-            }.onFailure { pendingAudioCommand.compareAndSet(pending, null) }
-        }
+        internal fun enqueueAudioCommand(command: AudioControlCommand, notify: () -> Unit): Result<Long> =
+            audioCommands.enqueue(command, notify)
 
         // URI の通知だけでは送信元を確認できない。画面での操作をアプリ側で一度だけ受け付ける。
         private val probeRequestDeadline = AtomicLong()

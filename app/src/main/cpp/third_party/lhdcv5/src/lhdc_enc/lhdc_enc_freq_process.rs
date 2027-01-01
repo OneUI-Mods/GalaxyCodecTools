@@ -77,6 +77,8 @@ pub struct Top {
 
 impl Top {
     pub fn reset(&mut self, frequency_size: i32, repeating: i32, sft_num: i32) {
+        self.frequency_process_ch_num.set_offset(0);
+        self.frequency_process_ch_num.repeat_size_top.fill(0);
         self.repeating = repeating;
         self.size = frequency_size;
         self.num1 = frequency_size / 2;

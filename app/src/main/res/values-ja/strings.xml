@@ -172,6 +172,7 @@
     <string name="qhs_toggle_failed">QHS の設定を準備できませんでした。追加モジュールの導入状況を確認してください。</string>
     <string name="lossless_hits_qhs">Lossless/QHS 設定有効 · 44.1 kHz HAL 設定 %1$s 回 · 直近 %2$s Hz（実際の伝送方式は未確認）</string>
     <string name="companion_active">追加モジュールの HAL：有効（%1$s）</string>
+    <string name="companion_apm_only">APM 高速切替のみ有効（HAL 非対応・%1$s）</string>
     <string name="companion_active_r22">追加モジュールの HAL：有効（R2.1 / R2.2 · %1$s）</string>
     <string name="companion_unknown_version">バージョン不明</string>
     <string name="companion_version_code">ビルド %1$d</string>

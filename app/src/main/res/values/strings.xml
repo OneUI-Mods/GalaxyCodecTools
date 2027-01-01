@@ -172,6 +172,7 @@
     <string name="qhs_toggle_failed">Could not prepare QHS. Check the Companion installation.</string>
     <string name="lossless_hits_qhs">Lossless/QHS enabled · 44.1 kHz HAL configurations %1$s · Last rate %2$s Hz (actual transmission unverified)</string>
     <string name="companion_active">Companion HAL: Active (%1$s)</string>
+    <string name="companion_apm_only">APM fast switching active · HAL unavailable (%1$s)</string>
     <string name="companion_active_r22">Companion HAL: Active (R2.1 / R2.2 · %1$s)</string>
     <string name="companion_unknown_version">Unknown version</string>
     <string name="companion_version_code">Build %1$d</string>

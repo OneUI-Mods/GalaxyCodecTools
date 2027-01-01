@@ -133,6 +133,15 @@ void testPatterns() {
     checkPatch(fixture(true, sections), function, 9);      // S23 / S24 / S25 型
   }
   auto data = fixture();
+  // stp x4, x5, [sp, #-16]! は x4 を保存するだけで、直前の引数の定義を変えない。
+  put(data, function + 8, 0xa9bf17e4u);
+  checkPatch(data, function + 4, 8);
+  // ベースの x4 を更新する stp と、x4 に読み込む ldp は定義を無効にする。
+  for (auto op : {0xa9bf1486u, 0xa9ff17e4u, 0xa9ff13e5u}) {
+    put(data, function + 8, op);
+    reject(data);
+  }
+  data = fixture();
   auto header = Elf(data).header;
   header.phnum = 2;
   put(data, 0, header);
@@ -274,6 +283,7 @@ void testFiles() {
     assert(file.write(reinterpret_cast<const char *>(data.data()), data.size()));
   };
   save();
+  expectError([&] { patchFile(input.c_str(), input.c_str()); });
   assert(!link(input.c_str(), output.c_str()));
   expectError([&] { patchFile(input.c_str(), output.c_str()); });
   assert(!unlink(output.c_str()));

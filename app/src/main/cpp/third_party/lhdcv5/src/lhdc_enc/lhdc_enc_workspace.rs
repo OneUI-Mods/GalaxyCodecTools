@@ -211,6 +211,9 @@ impl fdata_all_buffer_struct {
         ch_num: i32,
         enc_pixel_size_byte: usize,
     ) -> i32 {
+        self.fdata_enc_buffer.lossy_fdata_buf.fill(0);
+        self.fdata_ch_buffer.fill(Default::default());
+        self.frame_count = 0;
         self.ms = ms;
         self.khz = khz;
         self.resolution = resolution;

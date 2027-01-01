@@ -47,7 +47,8 @@ internal data class QhsToggleResult(
     val btFailed: Boolean = false,
     val output: String = "",
 ) {
-    fun bootCountForChange(current: Int) = if (success && !liveApplied) current else Int.MIN_VALUE
+    fun bootCountForChange(current: Int, enabled: Boolean, active: Boolean) =
+        if (success && !liveApplied && enabled != active) current else Int.MIN_VALUE
 
     companion object {
         fun from(result: RootResult): QhsToggleResult {
@@ -191,9 +192,9 @@ internal object CompanionModuleInstaller {
     }
 
     fun setQhsNvmEnabled(context: Context, enabled: Boolean, expectedNvmFile: String? = null): QhsToggleResult {
+        val props = ConfigStore(context).snapshot().deviceProperties()
         if (enabled) {
             // 確認画面を開いた後の状態変化も検査する。解除は無線情報が消えても妨げない。
-            val props = ConfigStore(context).snapshot().deviceProperties()
             if (!canStageQhs(props, pendingStage(context)) ||
                 expectedNvmFile != null && SnapdragonGuard.extractBtNvmFileName(expectedNvmFile) != expectedNvmFile) {
                 return QhsToggleResult(false, unresolvedNvm = true)
@@ -204,7 +205,8 @@ internal object CompanionModuleInstaller {
         if (result.success || result.btFailed) {
             preferences(context).edit(commit = true) {
                 putBoolean(QHS_ENABLED, enabled && result.success)
-                putInt(QHS_BOOT, result.bootCountForChange(bootCount(context)))
+                // 実際の適用状態に戻した場合は、同じ起動中でも予約を残さない。
+                putInt(QHS_BOOT, result.bootCountForChange(bootCount(context), enabled, SnapdragonGuard.qhsNvmActive(props)))
             }
         }
         return result

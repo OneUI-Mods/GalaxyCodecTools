@@ -43,9 +43,26 @@ class A2dpOffloadTest {
         assertEquals(requested, BluetoothConfiguration(requested, props).native)
     }
 
-    @Test fun emptyBluetoothReportIsAuthoritativeEvenWithNoOffloadKeys() {
-        val report = Snapshot(pid = 1, properties = "ro.soc.manufacturer=Samsung")
-        val caps = report.offloadCapabilities(hidden)
+    @Test fun oldOrIncompleteReportsNeverEraseSavedChoices() {
+        for (properties in listOf("", "ro.soc.manufacturer=Samsung", "$supported=true", "$disabled=false",
+            "$cap=aac", "$supported=1\n$disabled=0", "$supported=true\npersist.bluetooth.samsung.a2dp_offload.cap=aac")) {
+            val report = Snapshot.from(Snapshot(pid = 1, properties = properties).bundle())
+            val props = SnapdragonGuard.deviceProperties(hidden, report.properties)
+            val caps = report.offloadCapabilities(props)
+            assertEquals(properties, A2dpOffloadState.UNKNOWN, caps.state)
+            assertSame(requested, SnapdragonGuard.sanitizeUnsupportedOffload(requested, caps))
+            assertTrue(caps.allowsAdaptive)
+            val saved = Bundle()
+            SnapdragonGuard.sanitizeUnsupportedOffload(requested, caps)
+                .writeSettings(saved::putBoolean, saved::putString, saved::putInt)
+            val restored = settingsFrom(saved)
+            assertTrue(restored.offloadAptxHd && restored.offloadAac && restored.offloadLdac)
+        }
+    }
+
+    @Test fun bothReportedKeysMakeAnEmptyCodecListAuthoritative() {
+        val report = Snapshot(pid = 1, properties = "$supported=true\n$cap=")
+        val caps = report.offloadCapabilities(SnapdragonGuard.deviceProperties(hidden, report.properties))
         assertEquals(A2dpOffloadState.UNSUPPORTED, caps.state)
         assertEquals(allOff, SnapdragonGuard.sanitizeUnsupportedOffload(requested, caps))
         val defaults = settingsFrom(Bundle())
@@ -59,12 +76,20 @@ class A2dpOffloadTest {
         assertSame(restored, SnapdragonGuard.sanitizeUnsupportedOffload(restored, caps))
     }
 
-    @Test fun eachReadablePropertyEnablesStrictEvaluationBeforeTheFirstReport() {
+    @Test fun partialLocalVisibilityOnlyConfirmsExplicitResults() {
         val report = Snapshot(pid = 1)
         for (entry in listOf(supported to "true", disabled to "false", cap to "aac")) {
-            assertEquals(A2dpOffloadState.UNSUPPORTED, report.offloadCapabilities(hidden + entry).state)
+            val caps = report.offloadCapabilities(hidden + entry)
+            assertEquals(A2dpOffloadState.UNKNOWN, caps.state)
+            assertSame(requested, SnapdragonGuard.sanitizeUnsupportedOffload(requested, caps))
         }
-        assertEquals(A2dpOffloadState.DISABLED, report.offloadCapabilities(hidden + (disabled to "1")).state)
+        for (value in listOf("1", "true")) {
+            assertEquals(A2dpOffloadState.DISABLED, report.offloadCapabilities(mapOf(disabled to value)).state)
+            assertEquals(A2dpOffloadState.SUPPORTED, report.offloadCapabilities(mapOf(supported to value, cap to "aac")).state)
+        }
+        for (value in listOf("0", "false")) {
+            assertEquals(A2dpOffloadState.UNSUPPORTED, report.offloadCapabilities(mapOf(supported to value)).state)
+        }
         assertEquals(A2dpOffloadState.SUPPORTED, report.offloadCapabilities(fullA2dpOffloadProperties).state)
     }
 

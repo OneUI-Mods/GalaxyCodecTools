@@ -52,18 +52,44 @@ class CompanionInstallStateTest {
         assertEquals(null, result.pendingModule(bundled, 10))
     }
 
+    @Test fun rebootFailureIsKeptUntilTheNextScreenConsumesItOnce() {
+        val failure = RootResult(false, "再起動失敗")
+        CompanionSession.recordRebootResult(failure)
+        assertEquals(failure, CompanionSession.takeRebootFailure())
+        assertEquals(null, CompanionSession.takeRebootFailure())
+        CompanionSession.recordRebootResult(RootResult(true, ""))
+        assertEquals(null, CompanionSession.takeRebootFailure())
+    }
+
     @Test fun onlyExplicitRebootMarkerStagesQhs() {
         val live = QhsToggleResult.from(RootResult(true, "GCT_LIVE_APPLIED"))
         val failed = QhsToggleResult.from(RootResult(false, "GCT_QHS_BT_FAILED"))
         for (result in listOf(live, failed)) {
-            assertEquals(Int.MIN_VALUE, result.bootCountForChange(10))
-            val stage = CompanionStage(0, -1, qhsEnabled = result.success, qhsBootCount = result.bootCountForChange(10))
+            val boot = result.bootCountForChange(10, enabled = true, active = false)
+            assertEquals(Int.MIN_VALUE, boot)
+            val stage = CompanionStage(0, -1, qhsEnabled = result.success, qhsBootCount = boot)
             assertFalse(stage.isPendingReboot(10, bundled))
         }
         val pending = QhsToggleResult.from(RootResult(true, "GCT_NEEDS_REBOOT"))
-        val stage = CompanionStage(0, -1, qhsEnabled = false, qhsBootCount = pending.bootCountForChange(10))
+        val stage = CompanionStage(0, -1, qhsEnabled = false,
+            qhsBootCount = pending.bootCountForChange(10, enabled = false, active = true))
         assertEquals(false, stage.forBoot(10, bundled)?.qhsEnabled)
         assertFalse(stage.isPendingReboot(11, bundled))
+    }
+
+    @Test fun returningToActualQhsStateClearsOnlyTheQhsReservation() {
+        val pending = QhsToggleResult.from(RootResult(true, "GCT_NEEDS_REBOOT"))
+        for (active in listOf(false, true)) {
+            assertEquals(10, pending.bootCountForChange(10, !active, active))
+            val cleared = pending.bootCountForChange(10, active, active)
+            assertEquals(Int.MIN_VALUE, cleared)
+            val stage = CompanionStage(0, -1, qhsEnabled = active, qhsBootCount = cleared)
+            assertEquals(null, stage.forBoot(10, bundled))
+            val module = stage.copy(stagedVersionCode = bundled, stagedBootCount = 10)
+            val remaining = requireNotNull(module.forBoot(10, bundled))
+            assertTrue(remaining.modulePending)
+            assertEquals(null, remaining.qhsEnabled)
+        }
     }
 
     @Test fun qhsRebootBannerIsIndependentOfModuleUpdate() {

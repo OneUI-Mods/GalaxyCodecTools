@@ -175,14 +175,28 @@ class AdspTelemetryTest {
         assertFalse("/sdcard/" in command || "/storage/" in command)
         assertEquals("WORK=$(mktemp -d /data/local/tmp/gct_adsp_diag.XXXXXX) || exit 1",
             lines.single { it.startsWith("WORK=") })
-        assertEquals($$"""trap 'rm -rf "$WORK"' EXIT""", lines.single { "rm -rf" in it })
+        assertTrue($$"""trap 'rm -rf "$WORK"' EXIT""" in lines)
+        assertTrue($$"""trap 'rm -f "$RAW"; rm -rf "$WORK"' EXIT""" in lines)
         assertTrue($$"""CFG="$WORK/diag.cfg"""" in lines)
         assertTrue($$"""chmod 0700 "$WORK" && chmod 0600 "$CFG" && chown 2000:2000 "$CFG" "$WORK" || exit 1""" in lines)
-        val reader = command.substringAfter("su 2000 -c", "").substringBefore("| grep -Eo")
+        val reader = command.substringAfter("su 2000 -c", "").substringBefore($$"""' > "$RAW" || exit 1""")
         assertTrue($$"""[ "$(id -u)" = 2000 ] || exit 1""" in reader)
         assertTrue("strings <" in reader)
         assertTrue($$"""find "$WORK" -maxdepth 3 -type f \( -name "*.qmdl" -o -name "*.qmdl2" \)""" in reader)
         assertTrue($$"""[ -f "$file" ] && [ ! -L "$file" ] || continue""" in command)
+    }
+
+    @Test fun readerExitCodeIsCheckedBeforeFilteringAndEmptyMatchesRemainValid() {
+        val command = AdspTelemetryReader.captureCommand(File("diag.cfg"), 3)
+        val creation = command.indexOf("RAW=$(mktemp /data/local/gct_adsp_raw.XXXXXX) || exit 1")
+        val reader = command.indexOf("su 2000 -c")
+        val checked = command.indexOf($$"""' > "$RAW" || exit 1""")
+        val filter = command.indexOf($$"""grep -Eo 'ADSP:[[:space:]]*\[AS\]:.*' "$RAW" |""")
+        assertTrue(command.indexOf("umask 077") in 0 until creation)
+        assertTrue(creation < reader && reader < checked && checked < filter)
+        assertFalse("' | grep" in command)
+        assertFalse("exit 1" in command.substring(filter))
+        assertTrue(command.endsWith("tail -n 250 | cut -b 1-1024"))
     }
 
     @Test fun captureDistinguishesPermissionToolAndAudioFailures() {

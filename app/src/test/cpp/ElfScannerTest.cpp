@@ -204,6 +204,14 @@ void checkSbcEncoderInit() {
   f.emit(paciasp);
   f.emit(0xd65f03c0);
   f.emit(paciasp);
+  alignas(4) uint8_t control[12]{};
+  const auto base = reinterpret_cast<Address>(control);
+  f.addressPair(base, 20);
+  const auto saved = f.used;
+  f.emit(call(f.next(), log));
+  const auto pair = f.used;
+  f.emit(0x79000289); // 実効 MTU を保存する。
+  f.emit(0x79401688); // 同じ基点からピア情報の MTU を読む。
   f.reference("MTU={}, peer_mtu={} min_bitpool={} max_bitpool={}");
   const auto expect = [&](Address address) {
     const auto t = f.scan();
@@ -214,6 +222,20 @@ void checkSbcEncoderInit() {
   const auto firstCall = f.used;
   f.emit(call(f.next(), init));
   expect(init);
+  auto im = f.image();
+  assert(!resolve(im).sbcEncoderMtu);
+  im.writable[0] = {base, base + sizeof(control)};
+  assert(resolve(im).sbcEncoderMtu == base);
+  std::swap(f.code[pair], f.code[pair + 1]);
+  assert(resolve(im).sbcEncoderMtu == base);
+  f.code[pair] ^= 1u << 5;
+  assert(!resolve(im).sbcEncoderMtu);
+  f.code[pair] ^= 1u << 5;
+  f.code[saved] = 0xaa0003f4; // 保存レジスタが別の値で上書きされた。
+  assert(!resolve(im).sbcEncoderMtu);
+  f.code[saved] = call(reinterpret_cast<Address>(f.code + saved), log);
+  --im.writable[0].end;
+  assert(!resolve(im).sbcEncoderMtu);
   f.code[rate] |= 1u << 5;
   expect(0);
   f.code[rate] ^= 1u << 5;
@@ -1357,6 +1379,28 @@ void checkSourceRegistration() {
   software.aptxAdFoundMask = AptxAdaptiveTargets::llRequired;
   software.layout = {0x1b8, 0x38, 0x58, 0x60, 0x98, 0xd0, 0x108, 0x178, 0x18c, 0x1a0, 10, 4, 7, 8, 9, true};
   assert(software.llComplete());
+  for (unsigned stock : {8u, 9u, 10u}) {
+    SourceRegistration f;
+    f.code[f.loop] = 0x7100033f | (stock << 10);
+    f.code[f.split] = 0x710002ff | ((stock - 1) << 10);
+    f.code[f.sep] = movSize(stock) | 23;
+    f.code[f.adjust] = 0xf100031f | (stock << 10);
+    const auto t = f.scan();
+    assert(t.hasSourceLoopPatch() && t.inlineSourceLoopPatch == f.at(f.loop));
+    assert(t.inlineSourceListSplitPatch == f.at(f.split) && t.inlineSourceListSplitReplacement == 0x71002eff);
+    assert(t.sourceSepAdjustStockLimit == stock && t.sourceSepAdjustReplacement == 0xf100331f);
+    assert(t.sourceSepStockLimit == stock && t.sourceSepLoopPatch == f.at(f.sep));
+    // 登録ログのない版でも、検索側だけの拡張は有効。
+    auto *log = std::search(f.strings, f.strings + f.bytes, f.log, f.log + std::strlen(f.log));
+    assert(log != f.strings + f.bytes);
+    *log = '_';
+    const auto searchOnly = f.scan();
+    assert(!searchOnly.sourceSepRequired && !searchOnly.sourceSepReady && !searchOnly.sourceSepLoopPatch);
+    assert(searchOnly.sourceSepAdjustPatch == f.at(f.adjust) && searchOnly.hasSourceLoopPatch());
+    f.code[f.split] += 1u << 10;
+    const auto mismatch = f.scan();
+    assert(mismatch.sourceLoopConflict && !mismatch.hasSourceLoopPatch() && !mismatch.inlineSourceListSplitPatch);
+  }
   for (auto limit : {11u, 12u}) {
     SourceRegistration f(limit);
     const auto t = f.scan();
@@ -1543,8 +1587,14 @@ void checkSourceRegistrationFailures() {
   f.code[f.sep + 1] = adrp;
   const auto branch = f.code[f.split + 2];
   f.code[f.split + 2] = condition(f.at(f.split + 2), f.at(f.split), 0xc);
-  assert(!f.scan().inlineSourceListSplitPatch);
+  assert(!f.scan().inlineSourceListSplitPatch && !f.scan().hasSourceLoopPatch());
   f.code[f.split + 2] = branch;
+  const auto compare = f.code[f.split];
+  for (auto op : {0x71003effu, 0xf1001effu, 0x6b1802ffu}) {
+    f.code[f.split] = op;
+    assert(f.scan().sourceLoopConflict && !f.scan().hasSourceLoopPatch());
+  }
+  f.code[f.split] = compare;
   std::copy_n(f.code + f.split - 2, 5, f.code + f.split + 4);
   const auto conflict = f.scan();
   assert(conflict.sourceLoopConflict && !conflict.hasSourceLoopPatch() && !conflict.conflictMask);

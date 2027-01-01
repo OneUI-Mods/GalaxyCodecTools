@@ -13,7 +13,7 @@ exec >> "$log" 2>&1
 
 MOD_VER_CODE=$(sed -n 's/^versionCode=//p' "$MODDIR/module.prop" | tr -dc '0-9')
 if [ -n "$MOD_VER_CODE" ]; then
-    resetprop debug.galaxycodectools.aptx_ad_hal_ver "$MOD_VER_CODE" || true
+    resetprop -n debug.galaxycodectools.aptx_ad_hal_ver "$MOD_VER_CODE" || true
 fi
 
 has_active_metamodule() {
@@ -30,7 +30,6 @@ has_active_metamodule() {
 
 PROC_ROOT=${GALAXY_CODEC_PROC:-/proc}
 SLEEP_SEC=${GALAXY_CODEC_SLEEP:-1}
-use_ns=0
 bind_mounted=0
 
 fail_hal() {
@@ -41,10 +40,10 @@ fail_hal() {
             echo "HAL のマウント解除に失敗しました"
     fi
     echo "$1: $2"
-    resetprop debug.galaxycodectools.aptx_ad_hal 0
-    resetprop debug.galaxycodectools.sbc_xq_hal 0 || true
-    resetprop debug.galaxycodectools.aptx_ad_hal_state "$1" || true
-    resetprop debug.galaxycodectools.aptx_ad_hal_proc "${3:-none}" || true
+    resetprop -n debug.galaxycodectools.aptx_ad_hal 0
+    resetprop -n debug.galaxycodectools.sbc_xq_hal 0 || true
+    resetprop -n debug.galaxycodectools.aptx_ad_hal_state "$1" || true
+    resetprop -n debug.galaxycodectools.aptx_ad_hal_proc "${3:-none}" || true
     exit 0
 }
 
@@ -79,22 +78,22 @@ verify_hal() (
         bind_mounted=1
         verify_mount || fail_hal mount_failed "init 名前空間での HAL 検証に失敗しました"
     fi
-    resetprop persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support true ||
+    resetprop -n persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support true ||
         fail_hal mount_failed "R2.1 を設定できませんでした"
 
     verify_processes || fail_hal mount_failed "再起動後の HAL の適用を確認できません" "$proc_state"
     if run_in_init_ns "$patcher" "$patch_command" --verify-sbc "$stock" >/dev/null 2>&1; then
-        resetprop debug.galaxycodectools.sbc_xq_hal 1 || true
+        resetprop -n debug.galaxycodectools.sbc_xq_hal 1 || true
     else
-        resetprop debug.galaxycodectools.sbc_xq_hal 0 || true
+        resetprop -n debug.galaxycodectools.sbc_xq_hal 0 || true
     fi
     if [ "$bind_mounted" = 1 ]; then
         case "$proc_state" in verified|restarted_verified) proc_state=bind_$proc_state ;; esac
     fi
-    resetprop debug.galaxycodectools.aptx_ad_hal_proc "$proc_state" || true
-    resetprop persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support true || true
-    resetprop debug.galaxycodectools.aptx_ad_hal 1
-    resetprop debug.galaxycodectools.aptx_ad_hal_state active || true
+    resetprop -n debug.galaxycodectools.aptx_ad_hal_proc "$proc_state" || true
+    resetprop -n persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support true || true
+    resetprop -n debug.galaxycodectools.aptx_ad_hal 1
+    resetprop -n debug.galaxycodectools.aptx_ad_hal_state active || true
 )
 
 verify_apm() (
@@ -107,9 +106,7 @@ verify_qhs() (
     qhs_service
 )
 
-if command -v nsenter >/dev/null 2>&1 && nsenter -t 1 -m -- true >/dev/null 2>&1; then
-    use_ns=1
-fi
+select_init_ns
 verify_hal || true
 verify_apm || true
 verify_qhs || true

@@ -1,5 +1,6 @@
 #include "patch_bt_audio_hal.cpp"
 #include <cassert>
+#include <filesystem>
 
 namespace {
 template<class T> void put(Bytes &data, size_t offset, T value) {
@@ -390,6 +391,82 @@ int verifyCli(std::string option, std::string path) {
   return run_patch_bt_audio_hal(3, args);
 }
 
+// 元のロードで更新される xM と wN 以外のレジスタが全経路で保存されることを調べる。
+void testPaths(Bytes &data, unsigned n, unsigned m) {
+  Elf elf(data);
+  for (unsigned codec : {0, 7, 8, 9}) {
+    for (unsigned tag : {0, 3, 4, 5}) {
+      std::array<Address, 31> regs{};
+      for (size_t i = 0; i < regs.size(); ++i) regs[i] = 0x123400000000ull + i;
+      const auto before = regs;
+      Address pc = 0x4800;
+      bool equal = false, loadedTag = false;
+      for (unsigned steps = 0; pc >= 0x4800 && pc < 0x4820; ++steps) {
+        assert(steps < 8);
+        const auto op = elf.code(pc);
+        const unsigned dest = op & 31, base = (op >> 5) & 31;
+        if ((op & 0xfffffc00) == 0xb8410400) {
+          assert(pc == 0x4800 && dest == n && base == m);
+          regs[dest] = codec;
+          regs[base] += 16;
+        } else if ((op & 0xffc0001f) == 0x7100001f) {
+          equal = regs.at(base) == ((op >> 10) & 0xfff);
+        } else if ((op & 0xff00001e) == 0x54000000) {
+          if (equal != bool(op & 1)) {
+            pc = Elf::destination(pc, op >> 5, 19);
+            continue;
+          }
+        } else if ((op & 0xffc00000) == 0xb9400000) {
+          assert(regs.at(base) + ((op >> 10) & 0xfff) * 4 == before[m] + 16 + 0x48);
+          regs.at(dest) = tag;
+          loadedTag = true;
+        } else if ((op & 0xffe00000) == 0x52800000) {
+          regs.at(dest) = (op >> 5) & 0xffff;
+        } else {
+          assert(Elf::isBranch(op));
+          pc = Elf::destination(pc, op, 26);
+          continue;
+        }
+        pc += 4;
+      }
+      const bool accepted = codec == 8 && tag == 4;
+      assert(loadedTag == (codec == 8));
+      assert(pc == (accepted ? 0x4180 : 0x4114));
+      assert(regs[n] == (accepted ? tag : codec) && regs[m] == before[m] + 16);
+      for (unsigned i = 0; i < regs.size(); ++i)
+        if (i != n && i != m) assert(regs[i] == before[i]);
+    }
+  }
+}
+
+void testFiles(const std::string &source, const std::string &result) {
+  const auto data = fixture(Layout::JumpTable, false);
+  save(source, data);
+  auto reject = [](const std::string &input, const std::string &output) {
+    try { patchFile(input.c_str(), output.c_str()); assert(false); }
+    catch (const std::runtime_error &) {}
+  };
+  reject(source, source);
+  assert(!link(source.c_str(), result.c_str()));
+  reject(source, result);
+  assert(!unlink(result.c_str()));
+  assert(!symlink(source.c_str(), result.c_str()));
+  reject(source, result);
+  assert(!unlink(result.c_str()));
+  assert(!mkdir(result.c_str(), 0700));
+  reject(source, result);
+  reject(result, source);
+  assert(!rmdir(result.c_str()));
+  // 未知のオプションと同名の有効な入力が実在しても、出力を作らない。
+  const auto previous = std::filesystem::current_path();
+  std::filesystem::current_path(std::filesystem::path(source).parent_path());
+  save("--unknown", data);
+  assert(verifyCli("--unknown", result) != 0 && !std::filesystem::exists(result));
+  assert(!unlink("--unknown"));
+  std::filesystem::current_path(previous);
+  assert(readFile(source.c_str()) == data);
+}
+
 void testSbc(const std::string &source, const std::string &result, bool page, bool stripped) {
   const auto reg = page ? 28u : 19u;
   const auto stock = sbcFixture(page, stripped, reg);
@@ -425,7 +502,12 @@ void testSbc(const std::string &source, const std::string &result, bool page, bo
   put(expected, 0x2820, helper);
   put(expected, 120 + offsetof(Segment, filesz), Address{0x18b0});
   put(expected, 120 + offsetof(Segment, memsz), Address{0x18b0});
-  for (const auto &input : {stock, aptx, old, expected}) {
+  // SBC 適用済みの旧版も検証時はそのまま認識し、書き出す際は新形式に統一する。
+  auto legacy = expected;
+  put(legacy, 0x2800, Trampoline{0xb8410428, 0x7100211f, 0x540000a1, 0xb9404829,
+                                 0x7100113f, 0x54000041, 0x17fffa5a, 0x17fffa3e});
+  assert(accepts(legacy, true, true));
+  for (const auto &input : {stock, aptx, old, expected, legacy}) {
     save(source, input);
     patchFile(source.c_str(), result.c_str());
     assert(readFile(source.c_str()) == input && readFile(result.c_str()) == expected);
@@ -540,16 +622,30 @@ void testSbc(const std::string &source, const std::string &result, bool page, bo
     skip(ambiguous);
   }
   // 旧版の末尾から先も、ページ境界、他のマッピング、使用済みバイトを越えない。
+  auto fallback = [&](Bytes input) {
+    save(source, input);
+    assert(!accepts(input, false, true));
+    patchFile(source.c_str(), result.c_str());
+    auto output = readFile(result.c_str());
+    assert(accepts(output) && !accepts(output, true, true));
+    assert(Elf(output).code(0x4300 + (page ? 4 : 8)) == 0xd368be8a);
+    assert(Elf(output).code(0x4aac) == Elf(input).code(0x4aac));
+    assert(Elf(output).code(0x528c) == Elf(input).code(0x528c));
+    assert(std::equal(input.begin() + 0x2820, input.end(), output.begin() + 0x2820));
+    auto again = output;
+    Elf(again).process(false);
+    assert(again == output);
+  };
   for (auto input : {stock, old}) {
     input[0x28af] = 1;
-    reject(input);
+    fallback(input);
   }
   for (const auto &input : {stock, old, expected}) {
     for (bool memory : {false, true}) {
       auto overlap = input;
       put(overlap, 232, Segment{1, 4, memory ? 0x2900u : 0x28a8u, memory ? 0x58a8u : 0x6900u, 0, 8, 8, 4096});
       put(overlap, offsetof(Header, phnum), uint16_t{4});
-      reject(overlap);
+      if (input == expected) reject(overlap); else fallback(overlap);
     }
     if (!stripped) {
       auto overlap = input;
@@ -560,7 +656,11 @@ void testSbc(const std::string &source, const std::string &result, bool page, bo
   auto boundary = stock;
   boundary.resize(0x3100);
   put(boundary, 120, Segment{1, 5, 0x1000, 0x4000, 0, 0x1f60, 0x1f60, 4096});
-  reject(boundary);
+  auto minimal = stock;
+  minimal.resize(0x2820);
+  fallback(minimal);
+  // ページ境界まで 32 バイト以上、176 バイト未満しか残っていない。
+  assert(Elf(boundary).process(false) == 0 && accepts(boundary) && !accepts(boundary, true, true));
 }
 
 void testWriteAll() {
@@ -587,6 +687,7 @@ int main() {
   char temp[] = "/tmp/hal-test.XXXXXX";
   assert(mkdtemp(temp));
   std::string source = std::string(temp) + "/stock", result = std::string(temp) + "/patched";
+  testFiles(source, result);
   for (bool page : {false, true})
     for (bool stripped : {false, true}) {
       testLdac(source, result, page, stripped);
@@ -605,11 +706,17 @@ int main() {
       put(expected, 120 + offsetof(Segment, filesz), Address{0x820});
       put(expected, 120 + offsetof(Segment, memsz), Address{0x820});
       put(expected, 0x1110, 0x140001bcu);
-      put(expected, 0x1800, Trampoline{0xb8410428, 0x7100211f, 0x540000a1, 0xb9404829,
-                                       0x7100113f, 0x54000041, 0x17fffe5a, 0x17fffe3e});
+      put(expected, 0x1800, Trampoline{0xb8410428, 0x7100211f, 0x540000a1, 0xb9404828,
+                                       0x7100111f, 0x54ffcb60, 0x52800108, 0x17fffe3e});
       assert(patched == expected);
       patchFile(result.c_str(), nullptr);
-      patchFile(result.c_str(), result.c_str());
+      testPaths(expected, 8, 1);
+      auto legacy = expected;
+      put(legacy, 0x1800, Trampoline{0xb8410428, 0x7100211f, 0x540000a1, 0xb9404829,
+                                     0x7100113f, 0x54000041, 0x17fffe5a, 0x17fffe3e});
+      save(source, legacy);
+      assert(verifyCli("--is-patched", source) == 0 && accepts(legacy));
+      patchFile(source.c_str(), result.c_str());
       assert(readFile(result.c_str()) == patched);
 
       // 失敗時には入力も既存の出力も変更しない。
@@ -696,21 +803,30 @@ int main() {
       reject(oldPatch, true);
       reject(oldPatch);
 
-      // WZR、SP、書き戻し先との重複、作業レジスタとの衝突を拒否する。
-      for (auto op : {0xb841043fu, 0xb84107e8u, 0xb8410508u, 0xb841052au, 0xb8410549u}) {
+      // WZR、SP、書き戻し先との重複を拒否する。
+      for (auto op : {0xb841043fu, 0xb84107e8u, 0xb8410508u}) {
         auto bad = data;
         put(bad, 0x1110, op);
         reject(bad);
       }
-      for (auto op : {0xb8410429u, 0xb8410528u}) {
+      // w9 と w10 が両方使われている場合にも別のレジスタを壊さない。
+      for (auto op : {0xb8410429u, 0xb8410528u, 0xb841052au, 0xb8410549u}) {
         auto changed = data;
         put(changed, 0x1110, op);
         Elf(changed).process(false);
         Elf(changed).process(true);
-        assert(Elf(changed).code(0x4800) == op);
-        assert(Elf(changed).code(0x4804) == (op == 0xb8410429 ? 0x7100213f : 0x7100211f));
-        assert(Elf(changed).code(0x480c) == (op == 0xb8410429 ? 0xb940482a : 0xb940492a));
-        assert(Elf(changed).code(0x4810) == 0x7100115f);
+        testPaths(changed, op & 31, (op >> 5) & 31);
+        if (op == 0xb8410429u) {
+          auto alternate = changed;
+          put(alternate, 0x1800, Trampoline{op, 0x7100213f, 0x540000a1, 0xb940482a,
+                                            0x7100115f, 0x54000041, 0x17fffe5a, 0x17fffe3e});
+          assert(accepts(alternate));
+          Elf(alternate).process(false);
+          assert(alternate == changed);
+          alternate = legacy;
+          alternate[0x1818] ^= 1;
+          assert(!accepts(alternate) && !accepts(alternate, false));
+        }
       }
       // aptX の個別シンボルを公開しない構成でも主関数を検証する。
       auto noAptx = data;

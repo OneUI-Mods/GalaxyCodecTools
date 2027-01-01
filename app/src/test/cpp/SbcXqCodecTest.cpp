@@ -9,6 +9,9 @@ using Info = std::array<uint8_t, 7>;
 namespace {
 constexpr Info peer{6, 0, 0, 0x3f, 0xff, 2, 64};
 constexpr Info selected{6, 0, 0, 0x21, 0x15, 2, 35};
+static_assert(sbcSetCodecConfigSucceeded(1, 34) && !sbcSetCodecConfigSucceeded(0, 34));
+static_assert(sbcSetCodecConfigSucceeded(0, 35) && !sbcSetCodecConfigSucceeded(1, 35));
+static_assert(!sbcSetCodecConfigSucceeded(0xc2, 36));
 
 void checkModes() {
   struct Limits {
@@ -84,6 +87,11 @@ void checkFallbacks() {
 }
 
 void checkMtu() {
+  static_assert(sbcXqEncoderMtu(0, 0) == 0);
+  static_assert(sbcXqEncoderMtu(663, 0) == 663);
+  static_assert(sbcXqEncoderMtu(0, 767) == 767);
+  static_assert(sbcXqEncoderMtu(663, 1005) == 663);
+  static_assert(sbcXqEncoderMtu(879, 768) == 768);
   for (int hz : {44100, 48000}) {
     const int cap = hz == 44100 ? 53 : 51;
     const auto limit = [=](Mode mode, int mtu, int minBp = 2) {
@@ -94,6 +102,8 @@ void checkMtu() {
     assert(limit(Mode::Max3m, 327) == 37);
     for (auto mtu : {0, 768, 879, 895, 896, 999, 1005}) assert(limit(Mode::Auto, mtu) == cap);
     for (auto mtu : {328, 663, 767}) assert(limit(Mode::Auto, mtu) == 38);
+    const auto reduced = limit(Mode::Auto, sbcXqEncoderMtu(663, 879));
+    assert(sbcDualChannelEncoderTargetKbps(hz, 8, 16, reduced) == (hz == 44100 ? 453 : 492));
     assert(limit(Mode::Auto, 663, 40) == 40);
     assert(limit(Mode::Max3m, 663) == cap);
     assert(limit(Mode::Max3m, 328) == 38);

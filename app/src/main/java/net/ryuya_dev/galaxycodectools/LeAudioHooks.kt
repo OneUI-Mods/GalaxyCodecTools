@@ -89,6 +89,15 @@ internal fun updateLeAudioInput(
     return result
 }
 
+// 呼び出し元はメインスレッド。専用ハンドラがない版だけサービスをロックして直接更新する。
+internal fun dispatchLeAudioInput(
+    service: Any, post: ((Runnable) -> Boolean)? = (service.profileField("mHandler") as? Handler)?.let { it::post },
+    update: () -> Unit,
+) {
+    if (post == null) synchronized(service, update)
+    else check(post(Runnable { update() })) { "LE Audio のハンドラが入力更新を受け付けませんでした" }
+}
+
 // 入力が登録済みの場合は次のグループ更新を待たずに解除する。通知中に切り替わった機器は消さない。
 internal fun unregisterLeAudioInput(loader: ClassLoader, service: Any, stillDisabled: () -> Boolean) {
     val input = leAudioInputField(service)
@@ -963,10 +972,16 @@ internal class LeAudioHooks(
             post("input") {
                 if (newSettings.disableBluetoothMicActive != extensions.disableBluetoothMicActive) return@post
                 val service = leAudioService() ?: native.get().profileField("mService") ?: return@post
-                if (newSettings.disableBluetoothMicActive) {
-                    unregisterLeAudioInput(loader, service) { !retired && extensions.disableBluetoothMicActive }
-                } else {
-                    registerLeAudioInput(loader, service) { !retired && !extensions.disableBluetoothMicActive }
+                dispatchLeAudioInput(service) {
+                    if (retired || newSettings.disableBluetoothMicActive != extensions.disableBluetoothMicActive)
+                        return@dispatchLeAudioInput
+                    guarded("input") {
+                        if (newSettings.disableBluetoothMicActive) {
+                            unregisterLeAudioInput(loader, service) { !retired && extensions.disableBluetoothMicActive }
+                        } else {
+                            registerLeAudioInput(loader, service) { !retired && !extensions.disableBluetoothMicActive }
+                        }
+                    }
                 }
             }
         }

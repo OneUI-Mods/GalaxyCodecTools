@@ -357,7 +357,8 @@ Lhdcv5SetCodecUserConfigPatch findLhdcv5SetCodecUserConfigPatch(const Image &im)
   for (auto code : im.executable) {
     for (auto pc = code.start + 4; code.contains(pc, 24); pc += 4) {
       const auto op = word(pc);
-      if ((op != 0x71001c5f && op != 0x7100205f) || (word(pc - 4) & 0xfffffc1f) != 0xb9400002) continue;
+      if ((op != 0x71001c5f && op != 0x7100205f && op != 0x7100245f) ||
+          (word(pc - 4) & 0xfffffc1f) != 0xb9400002) continue;
       const auto branch = word(pc + 4);
       if ((branch & 0xff00001f) != 0x5400000c) continue;
       const auto fallback = branchTarget(pc + 4, branch);

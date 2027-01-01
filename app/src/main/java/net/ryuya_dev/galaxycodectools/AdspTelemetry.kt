@@ -225,6 +225,9 @@ internal object AdspTelemetryReader {
             chmod 0700 "$WORK" && chmod 0600 "$CFG" && chown 2000:2000 "$CFG" "$WORK" || exit 1
             timeout -k 2 $$durationSeconds /vendor/bin/diag_mdlog -f "$CFG" -o "$WORK" -s 10 -n 2 >/dev/null 2>&1 || true
 
+            # shell 所有の計測先とは分け、読み出し結果は root だけが読める一時ファイルに保存する。
+            RAW=$(mktemp /data/local/gct_adsp_raw.XXXXXX) || exit 1
+            trap 'rm -f "$RAW"; rm -rf "$WORK"' EXIT
             # @Fexture69 さんの指摘に感謝。計測先の探索と読み取りは所有者の shell 権限で行う。
             su 2000 -c "WORK='$WORK'"'
                 [ "$(id -u)" = 2000 ] || exit 1
@@ -232,12 +235,14 @@ internal object AdspTelemetryReader {
                 while IFS= read -r file; do
                     [ -f "$file" ] && [ ! -L "$file" ] || continue
                     if command -v strings >/dev/null 2>&1; then
-                        strings < "$file"
+                        strings < "$file" || exit 1
                     else
-                        tr "\000\015" "\012\012" < "$file"
+                        tr "\000\015" "\012\012" < "$file" || exit 1
                     fi
                 done
-            ' | grep -Eo 'ADSP:[[:space:]]*\[AS\]:.*' |
+            ' > "$RAW" || exit 1
+            # 抽出対象がない場合は正常な空の計測結果として扱う。
+            grep -Eo 'ADSP:[[:space:]]*\[AS\]:.*' "$RAW" |
                 grep -Ei 'aptx|IMCL|QHS|br_level|quality level received|ENCLEVEL|state12|SetBitRate|Level selected|Bitrate selected|mode value|Packet size|RSSI|Wi-fi 2\.4GHz' |
                 tail -n 250 | cut -b 1-1024
         """.trimIndent()

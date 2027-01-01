@@ -6,6 +6,7 @@
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
 #include <mutex>
+#include <vector>
 
 namespace codec {
 namespace {
@@ -53,6 +54,7 @@ bool failure(uint64_t AacSinkDiagSnapshot::*counter, const char *reason) {
 }
 
 DecodedDataCallback callback{};
+uint64_t sessionGeneration{};
 AacLatmParser parser;
 AMediaCodec *decoder{};
 uint64_t samples{};
@@ -72,6 +74,7 @@ void closeCodec() {
 }
 
 void reset() {
+  ++sessionGeneration;
   closeCodec();
   parser.reset();
   if (fallback.sampleRate) {
@@ -132,7 +135,9 @@ bool ensureCodec(const AacConfig &config) {
   return true;
 }
 
-bool drain() {
+using PcmFrames = std::vector<std::vector<uint8_t>>;
+
+bool drain(PcmFrames &frames) {
   int64_t timeoutUs = 2000;
   // 異常なデコーダーが形式変更を返し続けても、受信スレッドを占有しない。
   for (unsigned count = 0; count < 32; ++count) {
@@ -153,9 +158,8 @@ bool drain() {
       valid = buffer && offset <= capacity && static_cast<size_t>(info.size) <= capacity - offset;
       if (valid) {
         try {
-          callback(buffer + offset, info.size);
-          // 入力と出力は一対一とは限らない。引き渡した PCM ごとに数え、残りは待たずに確認する。
-          decodedFrames.fetch_add(1, std::memory_order_relaxed);
+          // 出力バッファは返却後に再利用される。フレーム境界を保ったまま退避する。
+          frames.emplace_back(buffer + offset, buffer + offset + info.size);
           timeoutUs = 0;
         } catch (...) {
           valid = false;
@@ -168,9 +172,7 @@ bool drain() {
   return false;
 }
 
-bool decode(BtHdr *packet) {
-  std::lock_guard lock(mutex);
-  if (!callback) return false;
+bool decodeLocked(BtHdr *packet, PcmFrames &frames) {
   size_t length;
   if (!packet || !packet->len ||
       !parser.parse(packet->data + packet->offset, packet->len, raw, length, fallback)) {
@@ -189,7 +191,7 @@ bool decode(BtHdr *packet) {
   const bool retry = index == AMEDIACODEC_INFO_TRY_AGAIN_LATER;
   if (retry) {
     // 出力を引き取った後、一度だけ同じフレームの投入を再試行する。
-    if (!drain()) return drainFailed();
+    if (!drain(frames)) return drainFailed();
     index = AMediaCodec_dequeueInputBuffer(decoder, 2000);
     if (index < 0) {
       if (index != AMEDIACODEC_INFO_TRY_AGAIN_LATER) closeCodec();
@@ -207,7 +209,7 @@ bool decode(BtHdr *packet) {
         std::lock_guard guard(diagMutex);
         ++diag.requeuedAfterDrain;
       }
-      if (!drain()) return drainFailed();
+      if (!drain(frames)) return drainFailed();
       return true;
     }
   }
@@ -216,12 +218,37 @@ bool decode(BtHdr *packet) {
   return failure(&AacSinkDiagSnapshot::codecFail, "input");
 }
 
+bool decode(BtHdr *packet) {
+  PcmFrames frames;
+  std::unique_lock lock(mutex);
+  if (!callback) return false;
+  const auto deliver = callback;
+  const auto generation = sessionGeneration;
+  const bool ok = decodeLocked(packet, frames);
+  // 再投入に失敗した場合も、それまでに回収した PCM は順に渡す。
+  for (auto &frame : frames) {
+    if (generation != sessionGeneration) break;
+    lock.unlock();
+    try {
+      deliver(frame.data(), static_cast<uint32_t>(frame.size()));
+      decodedFrames.fetch_add(1, std::memory_order_relaxed);
+    } catch (...) {
+      lock.lock();
+      if (generation == sessionGeneration) closeCodec();
+      return failure(&AacSinkDiagSnapshot::drainFail, "callback");
+    }
+    lock.lock();
+  }
+  return ok;
+}
+
 void start() {
   // 同期モードでは最初のフレームで開始し、フラッシュ後はそのまま入力を再開する。
 }
 
 void suspend() {
   std::lock_guard lock(mutex);
+  ++sessionGeneration;
   if (decoder && AMediaCodec_flush(decoder) != AMEDIA_OK) {
     closeCodec();
     failure(&AacSinkDiagSnapshot::codecFail, "flush");

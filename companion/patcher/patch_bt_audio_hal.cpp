@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -362,6 +363,10 @@ struct Elf {
     return found;
   }
 
+  struct InsufficientSlack : std::runtime_error {
+    using std::runtime_error::runtime_error;
+  };
+
   struct Slack {
     Address start, va, existing;
   };
@@ -380,19 +385,22 @@ struct Elf {
     const auto padding = start - firstFree;
     const auto firstFreeVa = s.va + original;
     const auto length = withSbc || existing == fullSize ? fullSize : sizeof(Trampoline);
-    check(start, length);
+    if (start > bytes.size() || length > bytes.size() - start)
+      throw InsufficientSlack("実行セグメント末尾の余白が不足しています");
     require((!existing || !padding) && firstFreeVa <= UINT64_MAX - length - padding);
     const auto va = firstFreeVa + padding;
-    require(!(va & 3) && ((firstFreeVa - 1) >> 12) == ((va + length - 1) >> 12) &&
-            ((firstFree - 1) >> 12) == ((start + length - 1) >> 12),
-            "実行ページの余白が不足しているか整列していません");
+    require(!(va & 3), "実行アドレスが整列していません");
+    if (((firstFreeVa - 1) >> 12) != ((va + length - 1) >> 12) ||
+        ((firstFree - 1) >> 12) != ((start + length - 1) >> 12))
+      throw InsufficientSlack("実行ページの余白が不足しています");
     auto separate = [&](Address at, Address size) {
       check(at, size);
-      require(!size || at >= start + length || at + size <= firstFree, "余白が使用されています");
+      if (size && at < start + length && at + size > firstFree)
+        throw InsufficientSlack("余白が使用されています");
     };
     auto separateMemory = [&](Address at, Address size) {
-      require(!size || at >= va + length || (at <= firstFreeVa && size <= firstFreeVa - at),
-              "拡張先の仮想アドレスが使用されています");
+      if (size && at < va + length && (at > firstFreeVa || size > firstFreeVa - at))
+        throw InsufficientSlack("拡張先の仮想アドレスが使用されています");
     };
     separate(0, sizeof(Header));
     separate(header.phoff, header.phnum * sizeof(Segment));
@@ -408,8 +416,9 @@ struct Elf {
       if (sh.type != 8) separate(sh.offset, sh.size);
       if (sh.flags & 2) separateMemory(sh.va, sh.size);
     }
-    require(std::all_of(bytes.begin() + firstFree + existing, bytes.begin() + start + length,
-                        [](uint8_t b) { return !b; }), "余白がゼロではありません");
+    if (!std::all_of(bytes.begin() + firstFree + existing, bytes.begin() + start + length,
+                     [](uint8_t b) { return !b; }))
+      throw InsufficientSlack("余白がゼロではありません");
     return {start, va, existing};
   }
 
@@ -826,26 +835,47 @@ struct Elf {
     require(isCodecLoad(orig), "元のコーデック種別読み出し命令が一致しません");
     const auto n = orig & 31;
     const auto m = (orig >> 5) & 31;
-    const unsigned scratch = n == 9 || m == 9 ? 10 : 9;
-    require(n < 31 && m < 31 && m != n && m != scratch && n != scratch,
-            "レジスタを確定できません");
+    require(n < 31 && m < 31 && m != n, "レジスタを確定できません");
     const auto target = success(body, patch, ret);
-    // 元のロードで xM を config まで進め、種別 8 かつタグ 4 の場合だけ成功へ進む。
-    // それ以外は元の分岐表または比較列の先頭に戻す。
-    const Trampoline words{
-        orig, 0x7100201fu | (n << 5), 0x540000a1,
-        0xb9400000u | ((tagOff / 4) << 10) | (m << 5) | scratch,
-        0x7100101fu | (scratch << 5), 0x54000041,
-        branch(va + 24, target), branch(va + 28, patch + 4)};
-    if (patched) require(read<Trampoline>(start) == words, "既存のトランポリンが一致しません");
+    const auto compare = 0x7100201fu | (n << 5);
+    const auto skip = conditional(va + 8, va + 28, 1);
+    const auto loadTag = 0xb9400000u | ((tagOff / 4) << 10) | (m << 5);
+    const auto resume = branch(va + 28, patch + 4);
+    // 先行マウント中の旧版も全命令を照合する。再生成時は必ず新形式に置換する。
+    bool legacy = false;
+    if (patched) {
+      const unsigned scratch = n == 9 || m == 9 ? 10 : 9;
+      const Trampoline old{orig, compare, skip, loadTag | scratch, 0x7100101fu | (scratch << 5),
+                           0x54000041, branch(va + 24, target), resume};
+      legacy = n != scratch && m != scratch && read<Trampoline>(start) == old;
+    }
+    Trampoline words{};
+    if (!legacy || !verifyOnly) {
+      // 種別 8 でのみ wN をタグ用に再利用し、不一致なら 8 に戻して元の判定へ進む。
+      words = {orig, compare, skip, loadTag | n, 0x7100101fu | (n << 5),
+               conditional(va + 20, target, 0), 0x52800100u | n, resume};
+      if (patched && !legacy)
+        require(read<Trampoline>(start) == words, "既存のトランポリンが一致しません");
+    }
     // 先行マウント判定は旧版と同じく aptX のみを確認する。
-    if (patched && aptxOnly) return 0;
+    if (patched && aptxOnly) {
+      if (!verifyOnly && legacy) write(start, words);
+      return 0;
+    }
     const auto helper = va + sizeof(Trampoline);
     const bool extended = existing == fullSize;
-    const auto sbc = aptxOnly ? SbcPatch{} : findSbc(entries, extended ? helper : 0);
+    auto sbc = aptxOnly ? SbcPatch{} : findSbc(entries, extended ? helper : 0);
     require(sbc.site || (!extended && !requireSbc), "SBC の検証関数または能力通知が一致しません");
+    if (sbc.site && !extended) {
+      try {
+        slack(index, existingTarget, true);
+      } catch (const InsufficientSlack &) {
+        if (requireSbc) throw;
+        // 必須の 32 バイトは確認済み。追加領域がない場合は SBC だけを見送る。
+        sbc = {};
+      }
+    }
     if (sbc.site) {
-      if (!extended) slack(index, existingTarget, true);
       const auto redirect = call(sbc.callSite, helper);
       const auto caps = sbcCapHelper(helper, sbc.copy);
       const auto validation = sbcValidator(sbc.site, sbc.base, sbc.ok);
@@ -854,18 +884,16 @@ struct Elf {
         require(read<SbcValidator>(site) == validation, "既存の SBC 検証関数が一致しません");
         require(code(sbc.callSite) == redirect && read<SbcCapHelper>(start + sizeof(Trampoline)) == caps,
                 "既存の SBC 能力通知パッチが一致しません");
-        return sbc.copy;
+      } else {
+        require(!verifyOnly, "SBC パッチが適用されていません");
+        write(site, validation);
+        write(offset(sbc.callSite, 4, true), redirect);
+        write(start + sizeof(Trampoline), caps);
       }
-      require(!verifyOnly, "SBC パッチが適用されていません");
-      write(site, validation);
-      write(offset(sbc.callSite, 4, true), redirect);
-      write(start + sizeof(Trampoline), caps);
     }
-    if (!patched) {
-      write(offset(patch, 4, true), jump);
-      write(start, words);
-    }
-    if (patched && !sbc.site) return 0;
+    if (!verifyOnly && (legacy || !patched)) write(start, words);
+    if (!patched) write(offset(patch, 4, true), jump);
+    if (extended || (patched && !sbc.site)) return sbc.copy;
     // セクションの境界は変更せず、ローダーが参照する実行セグメントのみ拡張する。
     s.filesz = s.memsz = start + (sbc.site ? fullSize : sizeof(Trampoline)) - s.offset;
     write(header.phoff + index * sizeof(Segment), s);
@@ -897,6 +925,17 @@ bool writeAll(int fd, const Bytes &data) {
 }
 
 void patchFile(const char *input, const char *output, bool aptxOnly = false, bool requireSbc = false) {
+  struct stat source{}, target{};
+  require(!stat(input, &source) && S_ISREG(source.st_mode), "入力が通常ファイルではありません");
+  if (output) {
+    if (!stat(output, &target)) {
+      require(S_ISREG(target.st_mode), "出力が通常ファイルではありません");
+      require(source.st_dev != target.st_dev || source.st_ino != target.st_ino,
+              "入力ファイル自体は置換できません");
+    } else {
+      require(errno == ENOENT, "出力ファイルを確認できません");
+    }
+  }
   auto data = readFile(input);
   const auto originalCopy = Elf(data).process(!output, aptxOnly, requireSbc);
   if (!output) return;
@@ -928,7 +967,10 @@ int run_patch_bt_audio_hal(int argc, char **argv) {
     if (std::string_view(argv[1]) == "--verify-only") patchFile(argv[2], nullptr);
     else if (std::string_view(argv[1]) == "--verify-sbc") patchFile(argv[2], nullptr, false, true);
     else if (std::string_view(argv[1]) == "--is-patched") patchFile(argv[2], nullptr, true);
-    else patchFile(argv[1], argv[2]);
+    else {
+      require(!std::string_view(argv[1]).starts_with("--"), "指定したオプションは使えません");
+      patchFile(argv[1], argv[2]);
+    }
     return 0;
   } catch (const std::exception &error) {
     std::fprintf(stderr, "%s\n", error.what());

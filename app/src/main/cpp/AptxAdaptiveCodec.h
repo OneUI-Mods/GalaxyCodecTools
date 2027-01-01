@@ -67,7 +67,8 @@ bool consumeAptxAdaptiveTransientRetry(uint64_t nowMs = 0);
 bool captureAptxAdaptivePeerTlv(const uint8_t *tlv, size_t len, uint8_t sigId, uint64_t nowMs = 0);
 AdaptiveWireInfo buildAptxAdaptiveWireOta(const uint8_t *compactInfo, bool isCapability, bool r22Enabled);
 size_t buildQtiAptxAdaptiveOffloadStart(const uint8_t *stdCmd, size_t stdLen, uint8_t *outCmd,
-                                      size_t outCap, bool r22Enabled, uint64_t *llEpoch = nullptr);
+                                      size_t outCap, bool r22Enabled, uint64_t *llEpoch = nullptr,
+                                      const uint8_t *compactInfo = nullptr);
 bool expandAptxAdaptiveAvdtTlv(uint8_t *start, uint8_t **endPtr, size_t maxTotalBytes, bool r22Enabled);
 
 // @Fexture69 さんの指摘に感謝。Itanium ABI の先頭への変位と型情報も元の表から引き継ぐ。

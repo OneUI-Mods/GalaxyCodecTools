@@ -609,12 +609,19 @@ static AdaptiveWireInfo offloadWireLocked(bool r22Enabled) {
 }
 
 size_t buildQtiAptxAdaptiveOffloadStart(const uint8_t *stdCmd, size_t stdLen, uint8_t *outCmd,
-                                      size_t outCap, bool r22Enabled, uint64_t *llEpoch) {
+                                      size_t outCap, bool r22Enabled, uint64_t *llEpoch,
+                                      const uint8_t *compactInfo) {
   if (!stdCmd || stdLen != 57 || stdCmd[0] != 1 || !outCmd || outCap < 66) return 0;
   const auto mtu = read<uint16_t>(stdCmd, 23);
   if (mtu > 65523) return 0;
   std::lock_guard lock(diagMutex);
-  const auto wire = offloadWireLocked(r22Enabled);
+  auto wire = offloadWireLocked(r22Enabled);
+  if (!wire[0]) {
+    // 交渉履歴が消えた場合だけ、今回の START で選択された単一構成から復元する。
+    if (!isAptxAdaptiveCodecInfo(compactInfo) || isAptxAdaptiveCapabilityInfo(compactInfo) ||
+        !(compactInfo[9] & rateMask) || !(compactInfo[10] & stereoMask)) return 0;
+    wire = makeWire(compactInfo, false, r22Enabled, diag);
+  }
   if (wire[0] != avdtAdaptiveCodecLen || !isAptxAdaptiveCodecInfo(wire.data())) return 0;
   const auto rate = wire[9] & 0xf0;
   uint8_t cmd[66]{0x0a, 10, 0, 10, 0, 0, 0, stdCmd[7], 2};

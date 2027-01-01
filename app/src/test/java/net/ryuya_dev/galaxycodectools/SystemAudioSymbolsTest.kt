@@ -254,6 +254,7 @@ class SystemAudioSymbolsTest {
             helper.mA2dpCodecConfig = CodecConfig(5)
             assertNull(binding.resolveOffloadFormat(helper))
             Properties.values[supported] = true
+            assertEquals(0x200000, binding.resolveOffloadFormat(helper, TestDevice()))
             assertEquals(0x200000, binding.resolveOffloadFormat(helper))
             Properties.values[disabled] = true
             assertNull(binding.resolveOffloadFormat(helper))
@@ -270,7 +271,7 @@ class SystemAudioSymbolsTest {
         }
     }
 
-    @Test fun clearedConfigReadsAdaptiveFromTheRequestedDeviceWithoutUpdatingTheCache() {
+    @Test fun requestedDeviceOverridesOtherDevicesCachedCodecWithoutUpdatingIt() {
         val candidate = symbolsFor(Broker::class.java, HelperWithA2dp::class.java, device = TestDevice::class.java)
         val binding = requireNotNull(candidate.btHelperOffloadCodec())
         val helper = HelperWithA2dp()
@@ -286,10 +287,11 @@ class SystemAudioSymbolsTest {
             assertEquals(0x200000, binding.resolveOffloadFormat(helper, device))
             assertNull(helper.mA2dpCodecConfig)
             helper.mA2dpCodecConfig = CodecConfig(0)
-            assertNull(binding.resolveOffloadFormat(helper, device))
+            assertEquals(0x200000, binding.resolveOffloadFormat(helper, device))
+            assertNull(binding.resolveOffloadFormat(helper))
             helper.mA2dpCodecConfig = CodecConfig(5)
             assertEquals(0x200000, binding.resolveOffloadFormat(helper, device))
-            assertEquals(listOf(device), requests)
+            assertEquals(listOf(device, device, device), requests)
         } finally {
             Properties.values.clear()
         }
@@ -302,6 +304,8 @@ class SystemAudioSymbolsTest {
         val device = TestDevice()
         try {
             Properties.values["ro.bluetooth.a2dp_offload.supported"] = true
+            helper.mA2dpCodecConfig = CodecConfig(5)
+            assertEquals(0x200000, binding.resolveOffloadFormat(helper))
             assertNull(binding.resolveOffloadFormat(helper, device))
             helper.mA2dp = A2dp { null }
             assertNull(binding.resolveOffloadFormat(helper, device))

@@ -52,6 +52,9 @@ void testNvm(uint8_t stock161) {
   const std::string input = std::string(directory) + "/input", output = std::string(directory) + "/output";
   save(input, stock);
   expectError([&] { patchFile(input.c_str(), input.c_str()); });
+  assert(!link(input.c_str(), output.c_str()));
+  expectError([&] { patchFile(input.c_str(), output.c_str()); });
+  assert(readFile(input.c_str()) == stock && !unlink(output.c_str()));
   // ディレクトリへの置換が失敗しても、一時ファイルは残さない。
   const auto folder = std::string(directory) + "/folder";
   assert(!mkdir(folder.c_str(), 0700));

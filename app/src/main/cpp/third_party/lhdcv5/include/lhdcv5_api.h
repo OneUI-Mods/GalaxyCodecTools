@@ -143,7 +143,7 @@ typedef uint32_t SegmentRate;
 
 #define LHDC_QUALITY_AUTO 13
 
-#define LHDC_QUALITY_MAX_BITRATE 12
+#define LHDC_QUALITY_MAX_BITRATE LHDC_QUALITY_HIGH1
 
 #define LHDC_QUALITY_HIGH5 12
 
@@ -266,6 +266,10 @@ STATUS_LHDC_BT lhdcv5_enc_ffi_get_bitrate_index(HANDLE_LHDC_BT handle, uint32_t 
 
 STATUS_LHDC_BT lhdcv5_enc_ffi_set_bitrate_index(HANDLE_LHDC_BT handle, uint32_t bitrate_inx,
                                                 bool upd_qual_status);
+
+STATUS_LHDC_BT lhdcv5_enc_ffi_reset_abr(HANDLE_LHDC_BT handle);
+
+STATUS_LHDC_BT lhdcv5_enc_ffi_adjust_bitrate(HANDLE_LHDC_BT handle, uint32_t queue_len);
 
 STATUS_LHDC_BT lhdcv5_enc_ffi_set_max_bitrate(HANDLE_LHDC_BT handle, uint32_t max_bitrate_inx);
 

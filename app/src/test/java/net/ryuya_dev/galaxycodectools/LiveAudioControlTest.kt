@@ -36,6 +36,16 @@ class LiveAudioControlTest {
 
     private val current = A2dpCodecEntry(4, "LDAC", 2852204031L, 8, 4, 2,
         LDAC_QUALITY_ABR, Long.MAX_VALUE, Long.MIN_VALUE, 47L, 500)
+    @Test fun activationChecksEveryPlaybackParameterButIgnoresPriorityAndDisplayName() {
+        assertEquals(true, current.matchesPlayback(current.copy(priority = 0, name = "ldac")))
+        for (changed in listOf(null, current.copy(index = 5), current.copy(sampleRate = 2),
+            current.copy(bitsPerSample = 2), current.copy(channelMode = 1),
+            current.copy(codecSpecific1 = 0), current.copy(codecSpecific2 = 0),
+            current.copy(codecSpecific3 = 0), current.copy(codecSpecific4 = 0))) {
+            assertEquals(false, current.matchesPlayback(changed))
+        }
+    }
+
     private val ldac = current.copy(sampleRate = 15, bitsPerSample = 7, channelMode = 3)
     private val sbc = A2dpCodecEntry(0, "SBC", 0L, 3, 1, 3, codecSpecific1 = 71L, priority = 100)
     private val output = LeAudioCodecSpec(255, 1_000_000, 512, 8, 2, 2, 130, 30, 150, "aptX Adaptive LE")

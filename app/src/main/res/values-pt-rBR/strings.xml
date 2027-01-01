@@ -172,6 +172,7 @@
     <string name="qhs_toggle_failed">Não foi possível preparar o QHS. Verifique a instalação do Companion.</string>
     <string name="lossless_hits_qhs">Lossless/QHS ativado · Configurações HAL 44,1 kHz %1$s · Última taxa %2$s Hz (transmissão real não verificada)</string>
     <string name="companion_active">Companion HAL: Ativo (%1$s)</string>
+    <string name="companion_apm_only">Troca rápida do APM ativa · HAL indisponível (%1$s)</string>
     <string name="companion_active_r22">Companion HAL: Ativo (R2.1 / R2.2 · %1$s)</string>
     <string name="companion_unknown_version">Versão desconhecida</string>
     <string name="companion_version_code">Compilação %1$d</string>

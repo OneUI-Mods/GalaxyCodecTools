@@ -85,4 +85,27 @@ int main() {
   assert(starts == stops && !decode(full));
   assert(api.decoder_init(receive) && !decode(same));
   api.decoder_cleanup();
+
+  // 二つとも返却済みの状態で再入し、同じコールバックを再登録しても古い残りは渡さない。
+  static int previousReleases{};
+  previousReleases = releases;
+  const auto delivered = aacSinkDiagSnapshot().decodedFrames;
+  static DecodedDataCallback reenter = [](uint8_t *pcm, uint32_t size) {
+    const auto &decoder = *aacSinkDecoderInterface();
+    assert(releases == previousReleases + 2);
+    decoder.decoder_suspend();
+    decoder.decoder_cleanup();
+    assert(decoder.decoder_init(reenter));
+    receive(pcm, size);
+  };
+  assert(api.decoder_init(reenter) && decode(full));
+  assert(aacSinkDiagSnapshot().decodedFrames == delivered + 1 && starts == stops);
+  assert(!decode(same));
+  api.decoder_cleanup();
+
+  const auto failures = aacSinkDiagSnapshot().drainFail;
+  assert(api.decoder_init([](uint8_t *, uint32_t) { throw 1; }));
+  assert(!decode(full) && starts == stops);
+  assert(aacSinkDiagSnapshot().drainFail == failures + 1);
+  api.decoder_cleanup();
 }

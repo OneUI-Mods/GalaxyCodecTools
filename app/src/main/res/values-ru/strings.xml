@@ -172,6 +172,7 @@
     <string name="qhs_toggle_failed">Не удалось подготовить QHS. Проверьте установку Companion.</string>
     <string name="lossless_hits_qhs">Lossless/QHS включён · Конфигураций HAL 44,1 кГц: %1$s · Последняя частота: %2$s Гц (фактическая передача не подтверждена)</string>
     <string name="companion_active">Companion HAL: активен (%1$s)</string>
+    <string name="companion_apm_only">Быстрое переключение APM активно · HAL недоступен (%1$s)</string>
     <string name="companion_active_r22">Companion HAL: активен (R2.1 / R2.2 · %1$s)</string>
     <string name="companion_unknown_version">Неизвестная версия</string>
     <string name="companion_version_code">Сборка %1$d</string>

@@ -38,6 +38,7 @@ impl CircularBuffer {
         }
     }
     pub fn reset(&mut self) {
+        self.item_cnt = 0;
         self.idx = 0;
         self.odx = 0;
         self.s_len = 0;
@@ -77,13 +78,11 @@ impl CircularBuffer {
         self.r_len += read_len;
     }
     pub fn put(&mut self, mut buf: &[u8]) -> usize {
-        self.item_cnt += 1;
-        if self.empty_len() == 0 || buf.is_empty() {
+        // 途中まで書くとフレーム境界が失われるため、全体が入る場合だけ追加する。
+        if buf.is_empty() || buf.len() > self.empty_len() {
             return 0;
         }
-        if buf.len() > self.r_len {
-            buf = &buf[0..self.r_len];
-        }
+        self.item_cnt += 1;
         let mut t_len = buf.len();
         let write_len = t_len;
         let n = self.max_len - self.idx;
@@ -100,5 +99,24 @@ impl CircularBuffer {
         self.s_len += write_len;
         self.r_len -= write_len;
         self.item_cnt
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_discards_frame_count_and_put_is_atomic() {
+        let mut buffer = CircularBuffer::new(4);
+        assert_eq!(buffer.put(&[1, 2]), 1);
+        assert_eq!(buffer.put(&[3, 4, 5]), 0);
+        assert_eq!(buffer.len(), 2);
+        assert_eq!(buffer.put(&[3]), 2);
+        buffer.reset();
+        assert_eq!(buffer.put(&[4, 5, 6, 7]), 1);
+        let mut output = [0; 4];
+        buffer.get(&mut output);
+        assert_eq!(output, [4, 5, 6, 7]);
     }
 }

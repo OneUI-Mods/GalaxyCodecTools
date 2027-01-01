@@ -817,12 +817,22 @@ void checkQtiWire(uint8_t *obj) {
   std::array<uint8_t, 66> out{};
   auto build = [&] { return buildQtiAptxAdaptiveOffloadStart(cmd, 57, out.data(), out.size(), true); };
   assert(!build());
+  auto restore = [&](const AdaptiveInfo &compact) {
+    return buildQtiAptxAdaptiveOffloadStart(cmd, 57, out.data(), out.size(), true, nullptr, compact.data());
+  };
+  const auto compact = buildAptxAdaptiveOta({0x20, 8, {6, 7, 8, 9, 10, 11}});
+  assert(restore(compact) == 66 && out[9] == 8 && out[31] == 0x20 && out[32] == 8);
+  assert(!std::memcmp(out.data() + 33, compact.data() + 11, 6));
+  assert(!restore(aptxAdaptiveSourceCaps()) && !restore(buildAptxAdaptiveOta({0, 8})));
+  assert(!restore(buildAptxAdaptiveOta({0x10, 0})) && !restore({}));
+  assert(!build() && !adaptiveDiagSnapshot().negotiatedMode);
   AdaptiveInfo result{};
   auto info = buildAptxAdaptiveOta({0xd0, 8, {11, 12, 13, 14, 15, 16}});
   obj[verified.userOff + 8] = 2;
   assert(!set(obj, info.data(), true, result.data()));
   assert(load<int>(obj + verified.selectableOff + 8) == 11);
   assert(build() == 66 && out[9] == 2 && out[22] == 42 && out[31] == 0x10 && out[32] == 8);
+  assert(restore(compact) == 66 && out[9] == 2 && out[31] == 0x10);
   assert(!std::memcmp(out.data() + 33, info.data() + 11, 6));
   auto wire = buildAptxAdaptiveWireOta(info.data(), true, true);
   wire[9] = 0x41;
@@ -848,6 +858,7 @@ void checkQtiWire(uint8_t *obj) {
   std::copy(selected.begin(), selected.end(), expected.begin() + 22);
   out.fill(0xff);
   assert(build() == 66 && out == expected);
+  assert(restore(compact) == 66 && out == expected);
   for (auto rate : {0x10, 0x20, 0x80, 0xa0}) {
     wire[9] = rate;
     capture(5, 1500);

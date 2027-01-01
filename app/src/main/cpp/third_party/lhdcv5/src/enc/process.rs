@@ -539,7 +539,6 @@ pub fn lhdc_freq_shift_apply_encode(
 ) {
     let mut s: usize = 0;
     let mut power2: f32;
-    let mut fixed_power2;
     let mut index_top;
     let mut index_bottom;
     let mut swath = 0;
@@ -554,7 +553,7 @@ pub fn lhdc_freq_shift_apply_encode(
                 >> (8_i32 - 4 as std::ffi::c_int)) as usize] as f32
                 * 0.000_000_000_931_322_6_f32
         };
-        fixed_power2 = (power2 * ((1 as std::ffi::c_longlong) << 26_i32) as f32) as i32;
+        let fixed_power2 = (power2 * ((1i64 << 26) as f32)) as i64;
         index_top = if segment.segment_offset[s + 1] as i32 >= size {
             size
         } else {
@@ -568,8 +567,9 @@ pub fn lhdc_freq_shift_apply_encode(
         let cf = &mut data[segment.segment_offset[s]..];
         swath = index_top - index_bottom;
         for cf_elem in cf.iter_mut().take(swath as _) {
-            *cf_elem = ((*cf_elem as std::ffi::c_longlong * fixed_power2 as std::ffi::c_longlong) >> 26_i32)
-                as std::ffi::c_int;
+            // 最大 1024 倍では積が 64 ビットを超えるため、乗算時にも飽和させる。
+            let scaled = i64::from(*cf_elem).saturating_mul(fixed_power2) >> 26;
+            *cf_elem = scaled.clamp((i32::MIN as i64) + 1, i32::MAX as i64) as i32;
         }
         s += 1;
     }
@@ -800,8 +800,6 @@ fn lhdc_enc_lossy_freq_process(fdata_all_buffer: &mut fdata_all_buffer_struct, c
     let data_in = &mut fdata_all_buffer.frequency_mem.frequency_buffers.samples;
     let lossy_fdata_buf = &mut fdata_all_buffer.fdata_enc_buffer.lossy_fdata_buf;
     let pixel_num = fdata_all_buffer.pixel_num;
-    let mut pixel_num_top = 1_i32 << 30 as std::ffi::c_int;
-    let mut pixel_num_bottom = -(1_i32 << 30 as std::ffi::c_int);
     let ecb_pcm = &mut (fdata_all_buffer.frequency_mem).frequency_buffers.freq_data
         [fdata_all_buffer.pixel_ov_num as usize..];
     data_in[..pixel_num as usize].copy_from_slice(&ecb_pcm[..pixel_num as usize]);
@@ -832,28 +830,16 @@ fn lhdc_enc_lossy_freq_process(fdata_all_buffer: &mut fdata_all_buffer_struct, c
     }
     fdata_all_buffer.fdata_enc_buffer.jump_level_top = 0_i32;
     if fdata_all_buffer.resolution == 24_i32 {
-        let mut index = 0_i32;
-        while index < pixel_num {
-            let lossy_fdata = lossy_fdata_buf[index as usize];
-            pixel_num_top = if lossy_fdata > pixel_num_top { lossy_fdata } else { pixel_num_top };
-            pixel_num_bottom =
-                if lossy_fdata < pixel_num_bottom { lossy_fdata } else { pixel_num_bottom };
+        let peak = lossy_fdata_buf[..pixel_num as usize]
+            .iter()
+            .map(|value| value.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        let mut index = 0;
+        while peak as f32 * fdata_all_buffer.level_table.level(index) > (1u32 << 30) as f32 {
             index += 1;
         }
-        pixel_num_bottom = -pixel_num_bottom;
-        pixel_num_top =
-            if pixel_num_bottom > pixel_num_top { pixel_num_bottom } else { pixel_num_top };
-        if pixel_num_top > 0_i32 {
-            index = 0_i32;
-            loop {
-                let level = fdata_all_buffer.level_table.level(index);
-                if pixel_num_top as f32 * level <= (1_i32 << 30 as std::ffi::c_int) as f32 {
-                    break;
-                }
-                index += 1;
-            }
-            fdata_all_buffer.fdata_enc_buffer.jump_level_top = index;
-        }
+        fdata_all_buffer.fdata_enc_buffer.jump_level_top = index;
     }
 }
 fn lhdc_enc_lossy_freq_level(fdata_all_buffer: &mut fdata_all_buffer_struct, level: f32) -> i32 {
@@ -863,21 +849,17 @@ fn lhdc_enc_lossy_freq_level(fdata_all_buffer: &mut fdata_all_buffer_struct, lev
     let fdata_q_len = &mut fdata_all_buffer.fdata_enc_buffer.level.fdata_q_len;
 
     let mut index: i32;
-    let level_ = (level * (1_i32 << 30 as std::ffi::c_int) as f32) as std::ffi::c_int;
-    let n_level_ = -level_;
-    let out05_multiply_2 = (2.0f32 * 0.5f32 / level) as std::ffi::c_longlong;
-    let n_out05_multiply_2 = -out05_multiply_2;
+    let fixed_level = (level * (1_i32 << 30) as f32) as i64;
+    let threshold = (1.0f32 / level) as i64;
     let mut sernum = 0_i32;
     let out_tmp = &mut out[(fdata_all_buffer.pixel_num - cutoff) as usize..];
 
     for i in 0..(cutoff as usize) {
-        let in_ = in_0[cutoff as usize - 1 - i] as i64;
-        let in_multiply_2_0 = in_ << 1;
-        if in_multiply_2_0 >= out05_multiply_2 {
-            out_tmp[i] = ((in_ * level_ as i64 + (1i64 << (30 - 1))) >> 30) as i32;
-            sernum += 1;
-        } else if in_multiply_2_0 <= n_out05_multiply_2 {
-            out_tmp[i] = ((in_ * n_level_ as i64 + (1i64 << (30 - 1))) >> 30) as i32;
+        // 符号は別に記録するため、最小値も表現できる絶対値で量子化する。
+        let magnitude = i64::from(in_0[cutoff as usize - 1 - i].unsigned_abs());
+        if magnitude * 2 >= threshold {
+            let quantized = (magnitude * fixed_level + (1i64 << 29)) >> 30;
+            out_tmp[i] = quantized.min(i64::from(i32::MAX)) as i32;
             sernum += 1;
         } else {
             out_tmp[i] = 0;
@@ -1105,7 +1087,6 @@ fn lhdc_enc_lossy_nbyte_out(
     }
     let level = (fdata_all_buffer.level_table.level(fdata_ch_buffer.offset_size)
         * (1_i32 << 30) as f32) as std::ffi::c_int;
-    let n_level = -level;
     index = fdata_all_buffer.pixel_num - 1;
     while nbyte < fdata_all_buffer.target_range
         && index >= fdata_all_buffer.pixel_num - fdata_buffer.valid
@@ -1113,15 +1094,10 @@ fn lhdc_enc_lossy_nbyte_out(
         if fdata_buffer.fdata_q_quant[index as usize] != 0 {
             let lossy_fdata =
                 fdata_enc_buffer.lossy_fdata_buf[(fdata_all_buffer.pixel_num - 1 - index) as usize];
-            let read_data_count = if lossy_fdata >= 0_i32 {
-                (lossy_fdata as std::ffi::c_longlong * level as std::ffi::c_longlong) as i32 >> 30
-            } else {
-                (lossy_fdata as std::ffi::c_longlong * n_level as std::ffi::c_longlong) as i32 >> 30
-            };
-            nbyte_program.write_bits(
-                (fdata_buffer.fdata_q_quant[index as usize] - read_data_count) as u32,
-                1,
-            )?;
+            let magnitude = i64::from(lossy_fdata.unsigned_abs());
+            let read_data_count = (magnitude * i64::from(level)) >> 30;
+            let quantized = i64::from(fdata_buffer.fdata_q_quant[index as usize]);
+            nbyte_program.write_bits((quantized - read_data_count) as u32, 1)?;
             nbyte += 1;
         }
         index -= 1;
@@ -1140,7 +1116,11 @@ pub fn lhdc_enc_top(
     data_l_out_size: &mut i32,
     data_r_out_size: &mut i32,
     ctx: &mut Context,
-) {
+) -> Result<()> {
+    *data_l_out_size = 0;
+    *data_r_out_size = 0;
+    ctx.encoded_data_ch0.fill(0);
+    ctx.encoded_data_ch1.fill(0);
     let data_l_out = &mut ctx.encoded_data_ch0;
     let data_r_out = &mut ctx.encoded_data_ch1;
     let fdata_all_buffer = &mut ctx.ebuffer;
@@ -1168,16 +1148,15 @@ pub fn lhdc_enc_top(
             attempts += 1;
             bo = BitOutputter::new(*data_l_out);
 
-            let mut density_size_enc =
-                lhdc_enc_lossy_nbyte_out(fdata_all_buffer, &mut ctx.enc_arith_s, &mut bo, channel)
-                    .unwrap_or(-2);
-            if density_size_enc > 0 || attempts >= 64 {
-                break;
+            match lhdc_enc_lossy_nbyte_out(fdata_all_buffer, &mut ctx.enc_arith_s, &mut bo, channel) {
+                Ok(_) => break,
+                Err(Error::TargetRange) if attempts < 64 => {}
+                Err(err) => return Err(err),
             }
             let fdata_buffer: &mut fdata_buffer_struct =
                 &mut fdata_all_buffer.fdata_enc_buffer.level;
             let previous_valid = fdata_buffer.valid;
-            density_size_enc = fdata_buffer.fdata_q_true_len - fdata_buffer.fdata_q_esti_len;
+            let mut density_size_enc = fdata_buffer.fdata_q_true_len - fdata_buffer.fdata_q_esti_len;
             let offset = fdata_all_buffer.pixel_num - fdata_buffer.valid;
             let mut data = &fdata_buffer.fdata_q_quant[offset as usize..];
             let mut read_data_byte: &mut [i32] = &mut fdata_buffer.fdata_q_quant_rem;
@@ -1208,15 +1187,16 @@ pub fn lhdc_enc_top(
                 }
             }
             if previous_valid == fdata_buffer.valid {
-                break;
+                return Err(Error::TargetRange);
             }
             lhdc_enc_nbyte_esti(fdata_all_buffer);
         }
 
-        **data_l_out_size = bo.clear().unwrap_or(0) as i32;
+        **data_l_out_size = bo.clear()? as i32;
         channel += 1;
     }
-    fdata_all_buffer.frame_count += 1;
+    fdata_all_buffer.frame_count = fdata_all_buffer.frame_count.wrapping_add(1);
+    Ok(())
 }
 fn lhdc_enc_lossy_nbyte_num_read(channel: i32, khz: i32, ms: i32, bitrate: i32) -> i32 {
     let mut frame_len = bitrate * ms / (8_i32 * 1000 * 10 * channel);
@@ -1224,6 +1204,14 @@ fn lhdc_enc_lossy_nbyte_num_read(channel: i32, khz: i32, ms: i32, bitrate: i32) 
         frame_len = bitrate * ms / (735_i32 * 100 * channel);
     }
     frame_len
+}
+
+pub(crate) const MAX_BITRATE: i32 = 1_000_000;
+
+// 実際のエンコードと同じチャンネル単位の切り捨てでヘッダー込みの長さを求める。
+pub(crate) fn stereo_frame_bytes(sample_rate: u32, bitrate_kbps: u32) -> u32 {
+    let bytes = lhdc_enc_lossy_nbyte_num_read(2, sample_rate as i32, 50, bitrate_kbps as i32 * 1000);
+    2 + 2 * bytes as u32
 }
 
 pub fn lhdc_enc_init(
@@ -1245,7 +1233,7 @@ pub fn lhdc_enc_init(
             && khz != 96000
             && khz != 192000
         || ms != 50
-        || (bitrate < 0 || bitrate > 1000000)
+        || (bitrate < 0 || bitrate > MAX_BITRATE)
     {
         return Err(Error::Encoder);
     }
@@ -1262,7 +1250,7 @@ pub fn lhdc_enc_get_samples_per_frame(s_fps: &mut i32, ctx: &mut Context) {
 }
 
 pub fn lhdc_enc_set_bitrate(bitrate: i32, ctx: &mut Context) -> Result<()> {
-    if bitrate < 0 || bitrate > 1000000 {
+    if bitrate < 0 || bitrate > MAX_BITRATE {
         return Err(Error::BadParams);
     }
     let fdata_all_buffer: &mut fdata_all_buffer_struct = ctx.ebuffer();
@@ -1313,12 +1301,22 @@ pub fn lhdc_enc_encode(
     mut output_buffer_top: &mut [u8],
     output_frame_size: &mut i32,
     ctx: &mut Context,
-) {
+) -> Result<()> {
+    *output_frame_size = 0;
     let mut input_buffer_size_ch0: i32 = 0;
-    let mut input_buffer_size_ch1: i32 = 1;
+    let mut input_buffer_size_ch1: i32 = 0;
     let mut density_size_workable: i32 = 0;
     let mut fdata_all_buffer = &mut ctx.ebuffer;
     let header = &mut ctx.hdr_s;
+    let channels = fdata_all_buffer.ch_num;
+    let channel_bytes = header.enc_frm_len_provided;
+    if !(1..=2).contains(&channels)
+        || !(1..=std::mem::size_of_val(&ctx.encoded_data_ch0) as i32).contains(&channel_bytes)
+        || output_buffer_top.len() < (2 + channels * channel_bytes) as usize
+        || input_buffer_top.len() < (channels * fdata_all_buffer.pixel_num) as usize
+    {
+        return Err(Error::BadParams);
+    }
     if fdata_all_buffer.frame_cnt < 960 {
         fdata_all_buffer.frame_cnt += 1;
     }
@@ -1330,10 +1328,12 @@ pub fn lhdc_enc_encode(
     );
     output_buffer_top = &mut output_buffer_top[header_size as usize..];
     if header.enc_frm_len_need_update != 0 {
-        lhdc_enc_lossy_frame_length_program(density_size_workable, fdata_all_buffer);
+        if lhdc_enc_lossy_frame_length_program(density_size_workable, fdata_all_buffer) < 0 {
+            return Err(Error::BadParams);
+        }
         header.enc_frm_len_need_update = 0;
     }
-    lhdc_enc_top(input_buffer_top, &mut input_buffer_size_ch0, &mut input_buffer_size_ch1, ctx);
+    lhdc_enc_top(input_buffer_top, &mut input_buffer_size_ch0, &mut input_buffer_size_ch1, ctx)?;
     let ch0 = &mut ctx.encoded_data_ch0;
     let ch1 = &mut ctx.encoded_data_ch1;
     fdata_all_buffer = &mut ctx.ebuffer;
@@ -1349,11 +1349,34 @@ pub fn lhdc_enc_encode(
     }
     *output_frame_size =
         header_size + fdata_all_buffer.ch_num * fdata_all_buffer.enc_pixel_size_byte;
+    Ok(())
 }
 
 #[cfg(test)]
 mod frequency_tests {
     use super::*;
+
+    #[test]
+    fn high_shift_preserves_gain_and_saturates_both_signs() {
+        let mut ctx = Context::new(2, 192_000, 50, 0).unwrap();
+        lhdc_enc_init(2, 24, 48_000, 50, 400_000, &mut ctx).unwrap();
+        let buffer = &mut ctx.ebuffer;
+        for shift in [5, 6, 8, 10] {
+            let mut data = [0; 480];
+            data[..6].copy_from_slice(&[123, -123, i32::MIN, i32::MAX, 1 << 27, -(1 << 27)]);
+            lhdc_freq_shift_apply_encode(
+                &mut buffer.segment_setting, &mut buffer.power_of_2_tbl,
+                &mut [shift * 256; 32], &mut data, 240,
+            );
+            assert_eq!(data[..6], [123 << shift, -123 << shift, -i32::MAX, i32::MAX,
+                i32::MAX, -i32::MAX]);
+        }
+        buffer.fdata_enc_buffer.lossy_fdata_buf[0] = i32::MIN;
+        lhdc_enc_lossy_freq_level(buffer, 0.5);
+        assert_eq!(buffer.fdata_enc_buffer.level.fdata_q_quant[239], 1 << 30);
+        lhdc_enc_lossy_freq_level(buffer, 1.0);
+        assert_eq!(buffer.fdata_enc_buffer.level.fdata_q_quant[239], i32::MAX);
+    }
 
     #[test]
     fn impossible_budget_keeps_quantization_offset_in_range() {
@@ -1379,13 +1402,19 @@ mod frequency_tests {
     fn impossible_bit_budget_stops_at_four_coefficients() {
         let mut ctx = Context::new(2, 192_000, 50, 0).unwrap();
         lhdc_enc_init(2, 16, 48_000, 50, 48_000, &mut ctx).unwrap();
-        // 無音の最小構成でも収まらない予算にし、削減不能の分岐を両チャンネルで通す。
+        // 無音でも収まらない予算では前フレームの残骸を出力しない。
+        ctx.encoded_data_ch0.fill(u32::MAX);
+        ctx.encoded_data_ch1.fill(u32::MAX);
         ctx.ebuffer.target_range = 1;
         ctx.ebuffer.target_range_bottom = 0;
-        let (mut left, mut right) = (0, 0);
-        lhdc_enc_top(&[0; 480], &mut left, &mut right, &mut ctx);
+        let mut bytes = 99;
+        let mut output = [0; 128];
+        let result = lhdc_enc_encode(&mut [0; 480], &mut output, &mut bytes, &mut ctx);
+        assert!(matches!(result, Err(Error::TargetRange)));
         assert_eq!(ctx.ebuffer.fdata_enc_buffer.level.valid, 4);
-        assert!(left > 0 && right > 0);
+        assert_eq!(bytes, 0);
+        assert_eq!(ctx.encoded_data_ch0[170], 0);
+        assert_eq!(ctx.encoded_data_ch1, [0; 171]);
     }
 
     #[test]
@@ -1411,7 +1440,7 @@ mod frequency_tests {
                     _ => {}
                 }
                 let mut size = 0;
-                lhdc_enc_encode(&mut pcm, &mut output, &mut size, &mut ctx);
+                lhdc_enc_encode(&mut pcm, &mut output, &mut size, &mut ctx).unwrap();
                 assert_eq!(size, 2 + 2 * (bitrate / 3200));
             }
         }

@@ -83,10 +83,9 @@ internal data class Lhdcv5Ui(val stock: Boolean, val betaAvailable: Boolean) {
 }
 
 internal fun Snapshot.offloadCapabilities(props: Map<String, String>): A2dpOffloadCapabilities {
-    val propsReported = properties.isNotBlank() ||
-        props[SnapdragonGuard.A2DP_OFFLOAD_SUPPORTED].orEmpty().isNotBlank() ||
-        props[SnapdragonGuard.A2DP_OFFLOAD_DISABLED].orEmpty().isNotBlank() ||
-        props[SnapdragonGuard.A2DP_OFFLOAD_CAP].orEmpty().isNotBlank()
+    // 旧版や一部の値しか見えない環境では、一覧の欠落を非対応と確定しない。
+    val reported = reportedProperties
+    val propsReported = SnapdragonGuard.A2DP_OFFLOAD_SUPPORTED in reported && SnapdragonGuard.A2DP_OFFLOAD_CAP in reported
     return SnapdragonGuard.a2dpOffloadCapabilities(props, propsReported)
 }
 
@@ -290,6 +289,10 @@ class MainActivity : AppCompatActivity() {
         LiveAudioStore.updates.observe(this) { state ->
             audioTimedOut = false
             if (navigation.selectedItemId == R.id.nav_control) update(store.snapshot())
+            if (beforeAudioRefresh != null && state !== beforeAudioRefresh) {
+                beforeAudioRefresh = null
+                if (pendingAudioSeq == 0L) mainHandler.removeCallbacks(audioTimeout)
+            }
             if (pendingAudioSeq != 0L && state.lastCommandSeq == pendingAudioSeq) {
                 pendingAudioSeq = 0L
                 mainHandler.removeCallbacks(audioTimeout)
@@ -559,10 +562,7 @@ class MainActivity : AppCompatActivity() {
             updateBanner(operation, stage)
             // 再起動待ちはバナーで案内し、ここには現在の適用状態を表示する。
             companion.text = companionStatus(props)
-            val failed = when (SnapdragonGuard.companionState(props)) {
-                CompanionState.NO_METAMODULE, CompanionState.MOUNT_FAILED, CompanionState.PATCH_FAILED -> true
-                else -> false
-            }
+            val failed = SnapdragonGuard.companionState(props).failed
             companion.setTextColor(if (failed) errorColor else statusColor)
             val canManage = operation == null
             check.isEnabled = canManage
@@ -711,11 +711,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private var selectedAudioDeviceKey: String? = null
+    private var beforeAudioRefresh: LiveAudioState? = null
     private var pendingAudioSeq = 0L
     private var audioTimedOut = false
     private val audioTimeout = Runnable {
-        if (pendingAudioSeq != 0L && navigation.selectedItemId == R.id.nav_control) {
-            pendingAudioSeq = 0L
+        if (pendingAudioSeq == 0L && beforeAudioRefresh == null) return@Runnable
+        pendingAudioSeq = 0L
+        beforeAudioRefresh = null
+        if (navigation.selectedItemId == R.id.nav_control) {
             audioTimedOut = true
             update(store.snapshot())
             message(R.string.audio_timeout)
@@ -732,14 +735,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun sendAudioCommand(command: AudioControlCommand) {
-        mainHandler.removeCallbacks(audioTimeout)
+        val before = LiveAudioStore.current
         ConfigProvider.enqueueAudioCommand(command) {
             contentResolver.notifyChange(ConfigProvider.AUDIO_COMMAND, null, 0)
         }.onSuccess {
-            pendingAudioSeq = it
+            // 画面の再表示による更新では、操作結果の待ち合わせを上書きしない。
+            if (command is AudioControlCommand.Refresh) {
+                if (pendingAudioSeq == 0L) beforeAudioRefresh = before
+            } else {
+                beforeAudioRefresh = null
+                pendingAudioSeq = it
+            }
+            mainHandler.removeCallbacks(audioTimeout)
             mainHandler.postDelayed(audioTimeout, 10_000L)
         }.onFailure {
-            pendingAudioSeq = 0L
             if (navigation.selectedItemId == R.id.nav_control) {
                 update(store.snapshot())
                 message(R.string.audio_failed)
@@ -1822,6 +1831,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showCompanionResult() {
+        if (CompanionSession.takeRebootFailure() != null) {
+            message(R.string.companion_reboot_failed)
+            return
+        }
         CompanionSession.bluetoothRestartResult?.let { result ->
             CompanionSession.bluetoothRestartResult = null
             if (result.success) requestRefresh()
@@ -1948,11 +1961,13 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton(R.string.companion_reboot) { _, _ ->
                 if (!pendingReboot || CompanionSession.operation.value != null) return@setPositiveButton
                 CompanionSession.operation.value = CompanionOperation.REBOOT
+                val app = applicationContext
                 thread(name = "CompanionReboot") {
-                    val result = CompanionModuleInstaller.rebootDevice()
-                    runOnUiThread {
+                    val result = runCatching { CompanionModuleInstaller.rebootDevice() }
+                        .getOrElse { RootResult(false, it.toString()) }
+                    app.mainExecutor.execute {
+                        CompanionSession.recordRebootResult(result)
                         CompanionSession.operation.value = null
-                        if (!result.success && !isFinishing && !isDestroyed) message(R.string.companion_reboot_failed)
                     }
                 }
             }
@@ -1990,6 +2005,7 @@ class MainActivity : AppCompatActivity() {
         val status = when (SnapdragonGuard.companionState(props)) {
             CompanionState.ACTIVE_R22 -> getString(R.string.companion_active_r22, version)
             CompanionState.ACTIVE -> getString(R.string.companion_active, version)
+            CompanionState.APM_ONLY -> getString(R.string.companion_apm_only, version)
             CompanionState.NO_METAMODULE -> getString(R.string.companion_no_metamodule)
             CompanionState.MOUNT_FAILED -> getString(R.string.companion_mount_failed)
             CompanionState.PATCH_FAILED -> getString(R.string.companion_patch_failed)
@@ -2265,7 +2281,7 @@ class MainActivity : AppCompatActivity() {
                 appendLine("qualcommBluetooth=${SnapdragonGuard.hasQualcommBluetooth(props)}")
                 appendLine("nativeStatus=${report.nativeStatus}")
                 appendLine("\n[Adaptive Diagnosis]")
-                DiagnosticReportBuilder.diagnosisHints(settings, report).forEach { appendLine(it) }
+                DiagnosticReportBuilder.diagnosisHints(settings, report, props).forEach { appendLine(it) }
                 appendLine("\n[Multipoint & LE Audio]")
                 appendLine(DiagnosticText.clean(report.profileDiag).ifBlank { "(unavailable)" })
                 appendLine("\n[Native Event Ring]")
@@ -2487,7 +2503,7 @@ class MainActivity : AppCompatActivity() {
     }
 }
 
-private enum class CompanionOperation { INSTALL, UPDATE, QHS, ADSP_CAPTURE, BT_RESTART, REBOOT }
+internal enum class CompanionOperation { INSTALL, UPDATE, QHS, ADSP_CAPTURE, BT_RESTART, REBOOT }
 
 internal fun InstallResult.liveMessageLabels(): List<Int> = buildList {
     if (!liveApplied) return@buildList
@@ -2515,7 +2531,7 @@ internal fun companionInstallState(props: Map<String, String>, pendingReboot: Bo
 }
 
 // 画面再生成やタブ移動をまたいで処理と未表示の結果を共有する。状態変更はメインスレッドのみ。
-private object CompanionSession {
+internal object CompanionSession {
     val operation = MutableLiveData<CompanionOperation?>(null)
     var autoUpdateAttempted = false
     var resultAutomatic = false
@@ -2523,6 +2539,14 @@ private object CompanionSession {
     var qhsResult: Pair<Boolean, QhsToggleResult>? = null
     var bluetoothRestartResult: BluetoothRestartResult? = null
     var adspMessage: Int? = null
+    private var rebootFailure: RootResult? = null
+
+    fun recordRebootResult(result: RootResult) {
+        rebootFailure = result.takeUnless { it.success }
+    }
+
+    fun takeRebootFailure() = rebootFailure.also { rebootFailure = null }
+
     // 診断レポートの生成スレッドからも、同じ不変の計測結果を参照する。
     @Volatile var lastAdspTelemetry: AdspTelemetrySnapshot? = null
 }

@@ -55,6 +55,24 @@ class DiagnosticLogStoreTest {
         assertEquals("${blanks}new\n$blanks", file.readText())
     }
 
+    @Test fun oversizedHistoryKeepsOnlyTheNewestCleanLinesAcrossBothFiles() {
+        val previous = folder.newFile("events.prev.log")
+        previous.bufferedWriter().use { writer ->
+            repeat(12_000) { writer.write("old-$it\n") }
+        }
+        val file = folder.newFile("events.log")
+        file.writeText("new\n\u0000\n01:23:45:67:89:AB\n")
+        val logs = DiagnosticLogStore(file) { 100L }
+        assertTrue(logs.append("I", "APP", "test", "last"))
+        assertFalse(logs.append("I", "APP", "test", "last"))
+        val lines = logs.readLines()
+        assertEquals(DiagnosticText.LIMIT, lines.size)
+        assertEquals("old-11204", lines.first())
+        assertEquals(listOf("old-11999", "new", "<MAC>"), lines.takeLast(5).take(3))
+        assertTrue("last" in lines[lines.lastIndex - 1])
+        assertTrue(lines.last().endsWith("(suppressed=1)"))
+    }
+
     @Test fun emptyPersistenceOverflowAndClear() {
         val file = folder.root.resolve("diagnostic_events.log")
         val logs = DiagnosticLogStore(file)

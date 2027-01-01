@@ -83,7 +83,15 @@ class SnapdragonGuardTest {
         val props = mapOf(SnapdragonGuard.APM_FAST_SWITCH to "1", SnapdragonGuard.COMPANION to "0")
         val version = SnapdragonGuard.COMPANION_VERSION
         assertFalse(SnapdragonGuard.canSetAptxAdaptive(true, props))
-        assertEquals(CompanionState.INACTIVE, SnapdragonGuard.companionState(props))
+        for (halState in listOf("", "patch_failed", "mount_failed", "no_metamodule")) {
+            val apm = props + (SnapdragonGuard.COMPANION_STATE to halState)
+            assertTrue(SnapdragonGuard.companionActive(apm))
+            assertEquals(CompanionState.APM_ONLY, SnapdragonGuard.companionState(apm))
+            assertFalse(SnapdragonGuard.companionState(apm).failed)
+            assertFalse(SnapdragonGuard.aptxAdaptiveCompanionActive(apm))
+            assertEquals(CompanionState.ACTIVE, SnapdragonGuard.companionState(apm + (SnapdragonGuard.COMPANION to "1")))
+        }
+        assertTrue(CompanionState.PATCH_FAILED.failed)
         assertTrue(SnapdragonGuard.isCompanionOutdated(props, 33, false))
         assertTrue(SnapdragonGuard.isCompanionOutdated(props + (version to "32"), 33, false))
         assertFalse(SnapdragonGuard.isCompanionOutdated(props + (version to "32"), 33, true))
@@ -173,7 +181,8 @@ class SnapdragonGuardTest {
         val available = radio + hal + fullA2dpOffloadProperties
         assertTrue(BluetoothConfiguration(requested, available).native.unlockAptxAdaptive)
         for (props in listOf(available + (SnapdragonGuard.A2DP_OFFLOAD_DISABLED to "true"),
-            available + (SnapdragonGuard.A2DP_OFFLOAD_SUPPORTED to "false"), radio + hal)) {
+            available + (SnapdragonGuard.A2DP_OFFLOAD_SUPPORTED to "false"),
+            available + (SnapdragonGuard.A2DP_OFFLOAD_CAP to ""))) {
             val config = BluetoothConfiguration(requested, props)
             assertTrue(config.adaptiveCompanion && config.requested.unlockAptxAdaptive)
             assertFalse(config.native.unlockAptxAdaptive)
@@ -182,6 +191,11 @@ class SnapdragonGuardTest {
             assertFalse(SnapdragonGuard.canSetAptxAdaptive(true, props, caps))
             assertTrue(SnapdragonGuard.canSetAptxAdaptive(false, props, caps))
         }
+        val partial = radio + hal
+        val unknown = Snapshot(pid = 0, properties = partial.summary()).offloadCapabilities(partial)
+        assertEquals(A2dpOffloadState.UNKNOWN, unknown.state)
+        assertTrue(SnapdragonGuard.canSetAptxAdaptive(true, partial, unknown))
+        assertFalse(BluetoothConfiguration(requested, partial).native.unlockAptxAdaptive)
         assertTrue(SnapdragonGuard.canSetAptxAdaptive(true, available))
     }
 

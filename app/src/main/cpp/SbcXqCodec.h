@@ -8,6 +8,17 @@
 namespace codec {
 enum class SbcXqMode : int32_t { Off = 0, Auto = 1, Max3m = 2, Xq551 = 3, Xq452 = 4 };
 
+// Android 14 では真偽値、15 以降ではステータスを返す。
+constexpr bool sbcSetCodecConfigSucceeded(uint8_t status, int apiLevel) {
+  return apiLevel >= 35 ? status == 0 : status != 0;
+}
+
+// 純正側が EDR の能力に合わせて MTU を縮めたときは、小さい方を使う。
+constexpr int sbcXqEncoderMtu(uint16_t effectiveMtu, uint16_t peerMtu) {
+  if (!effectiveMtu || !peerMtu) return std::max(effectiveMtu, peerMtu);
+  return std::min(effectiveMtu, peerMtu);
+}
+
 struct SbcXqConfig {
   bool applied{};
   const char *reason{};

@@ -90,6 +90,8 @@ class SystemCallAudioTest {
     }
 
     private class Inventory {
+        val mConnectedDevices = linkedMapOf<String, Device>()
+        val mDevicesLock = Any()
         var device: Device? = null
         var otherOutput: Device? = null
         var input: Device? = null
@@ -135,6 +137,10 @@ class SystemCallAudioTest {
             source: String) = Unit
         private fun onSetCommunicationDeviceForClient(info: LegacyCommunicationDeviceInfo) = Unit
         private fun getCommunicationDeviceInt(): DeviceInfo? = null
+    }
+
+    private class ClientOnlyBroker {
+        fun setCommunicationRouteForClient(cb: Token, uid: Int, device: Attributes?, mode: Int) = Unit
     }
 
     private class AmbiguousBroker {
@@ -247,6 +253,18 @@ class SystemCallAudioTest {
         checkBroker(LegacyBroker::class.java, LegacyCommunicationDeviceInfo::class.java, Integer.TYPE)
     }
 
+    @Test fun clientRedirectRequiresAResolvedAndSuccessfullyInstalledStopHook() {
+        val missing = SystemAudioSymbols(loaderFor(ClientOnlyBroker::class.java))
+        assertTrue(missing.setCommunicationRouteForClient() != null)
+        assertNull(missing.clientRouteAfterStop { error("停止メソッドが存在しません") })
+        val symbols = SystemAudioSymbols(loader)
+        assertNull(symbols.clientRouteAfterStop { false })
+        val installed = mutableListOf<String>()
+        val client = symbols.clientRouteAfterStop { stop -> installed.add(stop.name) }
+        installed.add(requireNotNull(client).name)
+        assertEquals(listOf("onSetCommunicationDeviceForClient", "setCommunicationRouteForClient"), installed)
+    }
+
     @Test fun skipsMissingIncompatibleAndAmbiguousClientRoutingMethods() {
         for (broker in listOf(Any::class.java, IncompatibleBroker::class.java, AmbiguousBroker::class.java)) {
             val symbols = SystemAudioSymbols(loaderFor(broker))
@@ -316,6 +334,24 @@ class SystemCallAudioTest {
         checkRoute(broker, broker.mDeviceInventory, Attribution())
         val legacy = LegacyBroker()
         checkRoute(legacy, legacy.mDeviceInventory, 10123)
+    }
+
+    @Test fun scoRedirectSearchesBothTransportsForTheRequestedAddressBeforeFallingBack() {
+        val broker = Broker()
+        val inventory = broker.mDeviceInventory
+        val redirect = CallAudioRoutes(loader).scoClientRouteRedirector()
+        fun selected(address: String) = redirect(broker, true, Attribution(), Attributes(7, address, "")) as Attributes
+        inventory.device = Device(0x80, "first", "headphones")
+        inventory.mConnectedDevices["first"] = requireNotNull(inventory.device)
+        inventory.mConnectedDevices["input"] = Device(0x80000008.toInt(), "AA:BB", "mic")
+        inventory.mConnectedDevices["ble"] = Device(0x20000004, "AA:BB", "earbuds")
+        assertEquals("earbuds", selected("aa:bb").name)
+        inventory.mConnectedDevices["a2dp"] = Device(0x100, "AA:BB", "speaker")
+        assertEquals("speaker", selected("AA:BB").name)
+        assertEquals("headphones", selected("unknown").name)
+        assertEquals("headphones", selected("").name)
+        inventory.mConnectedDevices.clear()
+        assertEquals("headphones", selected("AA:BB").name)
     }
 
     @Test fun clientRedirectPreservesExplicitRoutesAndUnknownOrSystemCallers() {

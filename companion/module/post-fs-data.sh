@@ -59,6 +59,9 @@ prepare_hal() (
                 saved_build=$(cat "$MODDIR/stock.build") || fallback
                 if [ -n "$saved_build" ] && [ "$saved_build" != "$vendor_fp" ]; then
                     echo "HAL の先行マウント中にビルドが変わったため置換を解除します [vendor build changed ($saved_build -> $vendor_fp)]"
+                    # 照合に必要な置換元を削除する前に、init 側の旧版を解除する。
+                    detach_matching_mount "$stock" "$target" ||
+                        echo "HAL の先行マウントを解除できません。通常再起動が必要です。"
                     rm -f "$MODDIR/stock.sha256" "$MODDIR/stock.build"
                     fallback
                 fi
@@ -108,8 +111,8 @@ prepare_qhs() (
     qhs_post
 )
 
-prepare_hal || true
-# APM と QHS の両方で、単独マウントと親の tmpfs を同じ手順で判定する。
+# HAL、APM、QHS で単独マウントと親の tmpfs を同じ手順で判定する。
 . "$MODDIR/qhs.sh" || exit 1
+prepare_hal || true
 prepare_apm || true
 prepare_qhs || true

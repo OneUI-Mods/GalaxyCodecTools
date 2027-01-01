@@ -234,7 +234,7 @@ void checkHal(bool stockLhdc, bool legacyPath = false) {
 }
 
 void checkUserConfig() {
-  for (unsigned limit : {7u, 8u}) {
+  for (unsigned limit : {7u, 8u, 9u}) {
     Fixture f;
     f.userConfig(100, limit);
     const auto im = f.image();
@@ -269,7 +269,7 @@ void checkUserConfig() {
     f.code[i] = original;
   };
   reject(99, 0xb94006e2);
-  reject(100, 0x7100245f);
+  reject(100, 0x7100285f);
   reject(101, cond(-4, 12));
   reject(101, cond(63, 10));
   reject(101, cond(4, 12));
@@ -342,7 +342,9 @@ void checkFirmware(const char *path, std::string_view version) {
   std::ifstream input(path, std::ios::binary | std::ios::ate);
   assert(input && input.tellg() > 0);
   const size_t size = input.tellg();
-  std::vector<uint8_t> copy(size + 4095);
+  // SBC の制御ブロックはファイルに含まれない BSS に置かれる。
+  constexpr size_t bssPadding = 4 * 1024 * 1024;
+  std::vector<uint8_t> copy(size + 4095 + bssPadding);
   const auto base = (reinterpret_cast<Address>(copy.data()) + 4095) & ~Address{4095};
   input.seekg(0);
   assert(input.read(reinterpret_cast<char *>(base), size));
@@ -361,7 +363,9 @@ void checkFirmware(const char *path, std::string_view version) {
     if (type != 1 && type != 2) continue;
     assert(off == read(p + 16) && off < size && length <= size - off);
     if (type == 1) {
-      const Range range{base + off, base + off + length};
+      const auto memorySize = read(p + 40);
+      assert(memorySize >= length && memorySize <= size + bssPadding - off);
+      const Range range{base + off, base + off + memorySize};
       assert(ranges < im.readable.size());
       im.readable[ranges++] = range;
       const auto flags = read(p + 4, 4);
@@ -399,7 +403,7 @@ void checkFirmware(const char *path, std::string_view version) {
   const auto hal = findLhdcv5SehSetupCodecPatch(im);
   const auto enq = findLhdcv5EnqueueDualAudioPatch(im);
   if (!version.empty()) {
-    const auto ad = resolveAptxAdaptive(im, core, true);
+    const auto ad = resolveAptxAdaptive(im, core, false);
     const auto user = findLhdcv5SetCodecUserConfigPatch(im);
     std::fprintf(stderr, "One UI %s core=%x/%x ad=%x/%x seh=%d req=%zx update=%zx session=%zx "
         "layout=%x/%x/%x sbc=%zx le=%zx enq=%zx startRej=%zx avdtStartReq=%zx\n", version.data(),
@@ -410,6 +414,7 @@ void checkFirmware(const char *path, std::string_view version) {
         im.rva(ad.avdtStartReq));
     assert(!core.conflictMask && !core.isCodecOffloadingEnabledConflict && !ad.aptxAdConflictMask);
     assert(core.hasSbcSetCodecConfig() && ad.halSehAidl && ad.hasLdacLayout());
+    assert(core.sbcEncoderInit && core.sbcEncoderMtu && im.canRead(core.sbcEncoderMtu, 12));
     assert(ad.a2dpTransportStartRequest && ad.halClientUpdateAudioConfig && ad.halClientStartSession);
     assert(ad.halTransportOff == 0x68 && ad.halAudioTagOff == 0x68 && ad.halTransportAudioOff() == 16);
     assert(ad.btaAvStartRejected && ad.avdtStartReq && ad.btifA2dpOnStarted);

@@ -199,11 +199,17 @@ internal class DiagnosticLogStore(
     }
 
     fun readLines(): List<String> = synchronized(state) {
-        DiagnosticText.trim(buildList {
-            if (previous.exists()) addAll(previous.readLines())
-            if (file.exists()) addAll(file.readLines())
-            if (state.suppressedCount > 0) add(state.summary())
-        })
+        val lines = ArrayDeque<String>(DiagnosticText.LIMIT)
+        fun add(raw: String) {
+            val line = DiagnosticText.line(raw)
+            if (line.isBlank()) return
+            if (lines.size == DiagnosticText.LIMIT) lines.removeFirst()
+            lines.addLast(line)
+        }
+        if (previous.exists()) previous.forEachLine(action = ::add)
+        if (file.exists()) file.forEachLine(action = ::add)
+        if (state.suppressedCount > 0) add(state.summary())
+        lines.toList()
     }
 
     fun clear() = synchronized(state) {

@@ -229,17 +229,23 @@ detach_file() {
     run_in_init_ns umount "$1" || { file_mount "$@" && run_in_init_ns umount -l "$1"; }
 }
 
+# 先行マウントの下に空ファイルがある場合や、別の置換元が見える場合は外さない。
+detach_matching_mount() (
+    [ -f "$2" ] && [ ! -L "$2" ] && file_mount "$1" && ! parent_tmpfs "$1" || return 0
+    select_init_ns
+    qhs_can_check_init && run_in_init_ns cmp -s "$1" "$2" || return 0
+    run_in_init_ns umount "$1" ||
+        { file_mount "$1" && ! parent_tmpfs "$1" && run_in_init_ns cmp -s "$1" "$2" &&
+            run_in_init_ns umount -l "$1"; }
+)
+
 qhs_detach() {
     # 自分で追加した bind か、同じ置換ファイルの単独マウントだけを外す。
     if [ "$qhs_bind" = 1 ]; then
         detach_file "$qhs_stock" "$qhs_target" ||
             echo "QHS の bind を解除できません。通常再起動が必要です。"
-    elif qhs_safe_tree "$MODDIR" && [ ! -L "$qhs_overlay" ] &&
-         qhs_valid_name "$1" && [ ! -L "$qhs_overlay/$1" ] && [ -f "$qhs_overlay/$1" ] &&
-         file_mount "$qhs_dir/$1" && ! parent_tmpfs "$qhs_dir/$1" &&
-         nsenter -t 1 -m -- cmp -s "$qhs_dir/$1" "$qhs_overlay/$1"; then
-        nsenter -t 1 -m -- umount "$qhs_dir/$1" ||
-            { file_mount "$qhs_dir/$1" && nsenter -t 1 -m -- umount -l "$qhs_dir/$1"; } ||
+    elif qhs_safe_tree "$MODDIR" && [ ! -L "$qhs_overlay" ] && qhs_valid_name "$1"; then
+        detach_matching_mount "$qhs_dir/$1" "$qhs_overlay/$1" ||
             echo "QHS の先行マウントを解除できません。通常再起動が必要です。"
     fi
 }
@@ -304,8 +310,8 @@ qhs_load_target() {
 qhs_can_check_init() {
     # 名前空間を切り替えられない場合は、現在の名前空間が init と同じことを確認する。
     [ "$use_ns" = 1 ] && return 0
-    self_ns=$(readlink /proc/self/ns/mnt) && [ -n "$self_ns" ] &&
-        [ "$self_ns" = "$(readlink /proc/1/ns/mnt)" ]
+    self_ns=$(readlink "${GALAXY_CODEC_PROC:-/proc}/self/ns/mnt") && [ -n "$self_ns" ] &&
+        [ "$self_ns" = "$(readlink "${GALAXY_CODEC_PROC:-/proc}/1/ns/mnt")" ]
 }
 
 qhs_verify_mount() {
