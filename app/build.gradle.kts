@@ -34,8 +34,8 @@ android {
         applicationId = "net.ryuya_dev.galaxycodectools"
         minSdk = 34
         targetSdk = 37
-        versionCode = 102
-        versionName = "0.3.60"
+        versionCode = 103
+        versionName = "0.3.61"
         buildConfigField("String", "COMPANION_MODULE_ID", "\"${companionProperties.getProperty("id")}\"")
         buildConfigField("String", "COMPANION_VERSION_NAME", "\"${companionProperties.getProperty("version")}\"")
         buildConfigField("int", "COMPANION_VERSION_CODE", companionProperties.getProperty("versionCode").toInt().toString())
@@ -152,7 +152,7 @@ tasks.configureEach {
 
 dependencies {
     implementation("com.google.android.material:material:1.14.0")
-    implementation("dev.ryuya.xposedkit:xposed-runtime-kit:0.2.2")
+    implementation("dev.ryuya.xposedkit:xposed-runtime-kit:0.2.3")
     implementation("org.luckypray:dexkit:2.3.1")
     compileOnly("io.github.libxposed:api:102.0.0")
     implementation("io.github.libxposed:service:102.0.0")

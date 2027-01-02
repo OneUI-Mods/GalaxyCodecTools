@@ -283,7 +283,7 @@ internal fun licenseCatalog(compileOnlyNote: String, readAsset: (String) -> Stri
     LicenseEntry("org.jetbrains.kotlin:kotlin-stdlib", "Kotlin", "Apache-2.0", "2.5.0") {
         readAsset("kotlin.txt")
     },
-    LicenseEntry("dev.ryuya.xposedkit:xposed-runtime-kit", "xposed-runtime-kit", "MIT", "0.2.2") {
+    LicenseEntry("dev.ryuya.xposedkit:xposed-runtime-kit", "xposed-runtime-kit", "MIT", "0.2.3") {
         readAsset("xposed-runtime-kit.txt")
     },
     LicenseEntry("io.github.libxposed:api", "libxposed API", "Apache-2.0", "102.0.0",

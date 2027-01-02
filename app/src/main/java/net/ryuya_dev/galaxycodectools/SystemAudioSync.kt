@@ -5,10 +5,13 @@ import android.content.Context
 import android.database.ContentObserver
 import android.os.Binder
 import android.os.Bundle
+import dev.ryuya.xposedkit.CancelHandle
+import dev.ryuya.xposedkit.CrashGuardPolicy
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -140,7 +143,17 @@ internal class SystemAudioSyncQueue(
 internal class SystemAudioSync(
     private val reportState: () -> String,
     private val applySettings: (Boolean, Boolean, Boolean, Boolean) -> Unit,
+    private val scheduler: ScheduledExecutorService,
+    private val isBootCompleted: () -> Boolean = CrashGuardPolicy::isSystemBootCompleted,
+    private val markHealthy: () -> Unit = { SystemServerCrashGuard.markHealthy() },
 ) {
+    constructor(
+        reportState: () -> String,
+        applySettings: (Boolean, Boolean, Boolean, Boolean) -> Unit,
+    ) : this(reportState, applySettings, Executors.newSingleThreadScheduledExecutor { task ->
+        Thread(task, "CodecSystemSync").apply { isDaemon = true }
+    })
+
     private val queue = SystemAudioSyncQueue(
         schedule = ::schedule,
         refreshSettings = { sync(readSettings = true) },
@@ -148,30 +161,40 @@ internal class SystemAudioSync(
     )
     private val retired get() = queue.retired
     private val blocked get() = queue.blocked
-    private val scheduler = Executors.newSingleThreadScheduledExecutor { task ->
-        Thread(task, "CodecSystemSync").apply { isDaemon = true }
-    }
+    private val healthyHandle = AtomicReference<CancelHandle?>()
     // 応答しない Binder 呼び出しが残っても、待ち行列やスレッドが増え続けないようにする。
     private val providerWorker = ThreadPoolExecutor(
         0, 1, 30L, TimeUnit.SECONDS, ArrayBlockingQueue(1),
         java.util.concurrent.ThreadFactory { task -> Thread(task, "CodecSystemProvider").apply { isDaemon = true } },
     )
     private val observed = AtomicReference<ContentResolver>()
-    private val observer = object : ContentObserver(null) {
-        override fun onChange(selfChange: Boolean) {
-            runCatching { scheduleAsyncSync(forceReport = true) }.getOrDefault(Unit)
+    private val observer by lazy {
+        object : ContentObserver(null) {
+            override fun onChange(selfChange: Boolean) {
+                runCatching { scheduleAsyncSync(forceReport = true) }.getOrDefault(Unit)
+            }
         }
     }
 
     fun start(blocked: Boolean) {
         queue.start(blocked)
-        if (!blocked) schedule(SystemServerCrashGuard.HEALTHY_DELAY_MS) {
-            SystemServerCrashGuard.markHealthy()
-        }
+        if (blocked || retired) return
+
+        val handle = CrashGuardPolicy.scheduleSystemHealthy(
+            executor = scheduler,
+            onHealthy = Runnable {
+                if (!retired) runCatching { markHealthy() }.onFailure { hookWarning("system_task", it) }
+            },
+            maxDelayMs = SystemServerCrashGuard.HEALTHY_DELAY_MS,
+            isBootCompleted = isBootCompleted,
+        )
+        healthyHandle.getAndSet(handle)?.cancel()
+        // 予約からハンドルの保存までの間に退避した場合も、確認を残さない。
+        if (retired) healthyHandle.getAndSet(null)?.cancel()
     }
 
     private fun schedule(delayMs: Long, action: () -> Unit): Future<*>? = try {
-        scheduler.schedule({
+        scheduler.schedule(Runnable {
             if (!retired) runCatching(action).onFailure { hookWarning("system_task", it) }
         }, delayMs, TimeUnit.MILLISECONDS)
     } catch (error: RejectedExecutionException) {
@@ -251,8 +274,10 @@ internal class SystemAudioSync(
 
     fun retire() {
         queue.retire()
+        healthyHandle.getAndSet(null)?.cancel()
         runCatching { scheduler.shutdownNow() }.getOrNull()
         runCatching { providerWorker.shutdownNow() }.getOrNull()
+        if (observed.get() == null) return
         runCatching { asSystem { unregister() } }.onFailure { hookWarning("system_unregister", it) }
     }
 }

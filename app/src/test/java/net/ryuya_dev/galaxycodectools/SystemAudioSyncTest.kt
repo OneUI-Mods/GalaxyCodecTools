@@ -1,6 +1,10 @@
 package net.ryuya_dev.galaxycodectools
 
+import java.util.concurrent.Delayed
 import java.util.concurrent.FutureTask
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -172,5 +176,109 @@ class SystemAudioSyncTest {
         queue.scheduleAsyncSync(forceReport = true)
         assertEquals(0, reports)
         assertTrue(tasks.isEmpty())
+    }
+
+    private class ScheduledTask(val delayMs: Long, command: Runnable) :
+        FutureTask<Unit>(command, Unit), ScheduledFuture<Unit> {
+        override fun getDelay(unit: TimeUnit): Long = unit.convert(delayMs, TimeUnit.MILLISECONDS)
+        override fun compareTo(other: Delayed): Int = delayMs.compareTo(other.getDelay(TimeUnit.MILLISECONDS))
+    }
+
+    // 実行と取り消しを個別に検証するため、予約はスレッドプールの外で保持する。
+    private class ManualScheduler : ScheduledThreadPoolExecutor(1) {
+        val pending = mutableListOf<ScheduledTask>()
+        var onScheduled: (Long) -> Unit = {}
+
+        override fun schedule(command: Runnable, delay: Long, unit: TimeUnit): ScheduledFuture<*> =
+            ScheduledTask(unit.toMillis(delay), command).also {
+                pending.add(it)
+                onScheduled(it.delayMs)
+            }
+
+        fun runTask(delayMs: Long) {
+            val task = pending.single { it.delayMs == delayMs }
+            pending.remove(task)
+            task.run()
+            task.get()
+        }
+    }
+
+    private fun createSync(
+        scheduler: ManualScheduler,
+        isBootCompleted: () -> Boolean = { true },
+        markHealthy: () -> Unit,
+    ) = SystemAudioSync(
+        reportState = { "" },
+        applySettings = { _, _, _, _ -> },
+        scheduler = scheduler,
+        isBootCompleted = isBootCompleted,
+        markHealthy = markHealthy,
+    )
+
+    @Test fun completedBootMarksHealthyOnceBeforeDeadline() {
+        val scheduler = ManualScheduler()
+        var bootCompleted = false
+        var healthyCalls = 0
+        val sync = createSync(scheduler, { bootCompleted }) { healthyCalls++ }
+        try {
+            sync.start(blocked = false)
+            scheduler.runTask(15_000L)
+            assertEquals(0, healthyCalls)
+            bootCompleted = true
+            scheduler.runTask(5_000L)
+            assertEquals(1, healthyCalls)
+            // 設定の初回取得だけが残り、再確認も上限時刻の予約もない。
+            assertEquals(25_000L, scheduler.pending.single().delayMs)
+        } finally {
+            sync.retire()
+        }
+    }
+
+    @Test fun blockedStartupSchedulesOnlySettingsRefresh() {
+        val scheduler = ManualScheduler()
+        var healthyCalls = 0
+        val sync = createSync(scheduler) { healthyCalls++ }
+        try {
+            sync.start(blocked = true)
+            assertEquals(25_000L, scheduler.pending.single().delayMs)
+            assertEquals(0, healthyCalls)
+        } finally {
+            sync.retire()
+        }
+    }
+
+    @Test fun retirementCancelsPendingBootPoll() {
+        val scheduler = ManualScheduler()
+        var healthyCalls = 0
+        val sync = createSync(scheduler, { false }) { healthyCalls++ }
+        try {
+            sync.start(blocked = false)
+            scheduler.runTask(15_000L)
+            val poll = scheduler.pending.single { it.delayMs == 5_000L }
+            sync.retire()
+            assertTrue(poll.isCancelled)
+            poll.run()
+            assertEquals(0, healthyCalls)
+        } finally {
+            sync.retire()
+        }
+    }
+
+    @Test fun retirementDuringReplacementCancelsBothBootChecks() {
+        val scheduler = ManualScheduler()
+        var healthyCalls = 0
+        val sync = createSync(scheduler) { healthyCalls++ }
+        try {
+            sync.start(blocked = false)
+            // 新しい予約のハンドルが呼び出し元に戻る直前に退避する。
+            scheduler.onScheduled = { if (it == 15_000L) sync.retire() }
+            sync.start(blocked = false)
+            val checks = scheduler.pending.filter { it.delayMs == 15_000L }
+            assertEquals(2, checks.size)
+            assertTrue(checks.all { it.isCancelled })
+            assertEquals(0, healthyCalls)
+        } finally {
+            sync.retire()
+        }
     }
 }

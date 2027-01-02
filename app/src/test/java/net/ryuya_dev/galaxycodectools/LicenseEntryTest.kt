@@ -67,4 +67,11 @@ class LicenseEntryTest {
         assertEquals("Apache-2.0", flatBuffers.license)
         assertEquals("apache.txt", flatBuffers.read())
     }
+
+    @Test fun xposedRuntimeKitListsVersionAndMitLicense() {
+        val kit = licenseCatalog("") { it }.single { it.id == "dev.ryuya.xposedkit:xposed-runtime-kit" }
+        assertEquals("0.2.3", kit.version)
+        assertEquals("MIT", kit.license)
+        assertEquals("xposed-runtime-kit.txt", kit.read())
+    }
 }
