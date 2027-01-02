@@ -31,6 +31,7 @@ import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.Optional
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -547,6 +548,9 @@ internal data class BluetoothConfiguration private constructor(
         sbcXqOffloadSupported = false,
     )
 
+    inline fun hasActiveSbcXqOffloadGate(readStatus: () -> String) =
+        native.sbcXqActive && hasSbcXqDynamicOffloadGate(readStatus())
+
     // 動的に抑止できない環境では、SBC がオフロード対象から外れるまで交渉を保留する。
     fun nativeForOffloading(summary: String, dynamicOffloadGate: Boolean = false): CodecSettings =
         if (native.sbcXqActive && !canNegotiateSbcXq(summary, dynamicOffloadGate))
@@ -583,10 +587,13 @@ internal class A2dpHooks(
     val context: Context,
     val loader: ClassLoader,
     val bridge: NativeBridge,
-    val digest: String,
+    private val digestFuture: Future<String>,
     val epoch: Long,
     previous: Bundle?,
+    initialProperties: Map<String, String>? = null,
 ) {
+    fun awaitDigest(): String = digestFuture.get()
+
     private val cache = DexFeatureCache(context, DexFeatureCache.BLUETOOTH)
     private val autoDeoptimizer = InlineDeoptimizer(context, loader, DexFeatureCache.BLUETOOTH_DEOPT)
     private val hookedMethods = CopyOnWriteArraySet<Method>()
@@ -618,7 +625,7 @@ internal class A2dpHooks(
     private val lastSyncedNativeMode = AtomicInteger(-1)
     private val automaticLhdcRequest = ThreadLocal<Config>()
     private val allowLatency = resolver.allowLowLatencyAudio()
-    @Volatile private var properties = SnapdragonGuard.properties()
+    @Volatile private var properties = initialProperties ?: SnapdragonGuard.properties()
     private val summaries = CodecSummaries(
         previous?.getString("supportedCodecTypes").orEmpty(),
         previous?.getString("prioritiesSummary").orEmpty(),
@@ -657,6 +664,7 @@ internal class A2dpHooks(
 
     private val handler = Handler(Looper.getMainLooper())
     @Volatile private var adapterOn = false
+    private val liveAudioPushGate = LiveAudioPushGate(previous?.getBoolean("liveAudioPushActive", false) == true)
     private var lastLeAudioGroup: Int? = null
     private var pendingLeAudioDevice: BluetoothDevice? = null
     private val leAudio = LeAudioHooks(context, loader, handler, ::scheduleLiveAudioState) { groupId ->
@@ -671,6 +679,7 @@ internal class A2dpHooks(
     private val headset = HeadsetHooks(context, loader, handler, previous?.getBundle("headset")) { publish() }
     @Synchronized fun reloadState() = snapshot().bundle().apply {
         putBundle("headset", headset.reloadState())
+        putBoolean("liveAudioPushActive", liveAudioPushGate.isActive)
         sink.save(::putBoolean, ::putLong)
         configuration?.requested?.let { current ->
             putBundle("requestedSettings", Bundle().apply {
@@ -702,8 +711,9 @@ internal class A2dpHooks(
     }
     private val audioCommandObserver = object : ContentObserver(handler) {
         override fun onChange(selfChange: Boolean, uri: Uri?) {
-            if (retired || uri != ConfigProvider.AUDIO_COMMAND || handler.hasCallbacks(drainAudioCommands)) return
-            handler.post(drainAudioCommands)
+            if (retired || uri != ConfigProvider.AUDIO_COMMAND) return
+            liveAudioPushGate.onCommandReceived()
+            if (!handler.hasCallbacks(drainAudioCommands)) handler.post(drainAudioCommands)
         }
     }
     private val leAudioProbeObserver = object : ContentObserver(handler) {
@@ -966,7 +976,7 @@ internal class A2dpHooks(
 
     private val liveReport = Runnable { publishLiveAudioState() }
     private fun scheduleLiveAudioState() {
-        if (retired) return
+        if (retired || !liveAudioPushGate.isActive) return
         handler.removeCallbacks(liveReport)
         handler.postDelayed(liveReport, 80L)
     }
@@ -978,19 +988,25 @@ internal class A2dpHooks(
 
     private fun publishLiveAudioState(
         seq: Long = lastCommandSeq, ok: Boolean = lastCommandOk, reason: String = lastCommandReason,
+        force: Boolean = false,
     ) {
         if (retired || seq < lastCommandSeq) return
+        if (!force && !liveAudioPushGate.isActive) return
         lastCommandSeq = seq
         lastCommandOk = ok
         lastCommandReason = reason
         // サービス照会と IPC は直列の作業スレッドへ移し、失敗してもフック側へ例外を返さない。
         runCatching {
             diagnosticWorker.execute {
-                if (retired) return@execute
+                // 待ち行列に入った後で直前の報告が自動更新を止めることがある。
+                if (retired || (!force && !liveAudioPushGate.isActive)) return@execute
                 runCatching {
                     val state = readLiveAudioState().copy(lastCommandSeq = seq, lastCommandOk = ok,
                         lastCommandReason = reason)
-                    if (!retired) context.exchange(ConfigProvider.REPORT_LIVE_AUDIO, state.toBundle())
+                    if (retired) return@execute
+                    val reportGen = liveAudioPushGate.beginReport()
+                    val response = context.exchange(ConfigProvider.REPORT_LIVE_AUDIO, state.toBundle())
+                    liveAudioPushGate.onReportResponse(reportGen, response)
                 }
             }
         }
@@ -998,14 +1014,16 @@ internal class A2dpHooks(
 
     private fun handleAudioCommand(command: AudioControlCommand) {
         if (retired) return
+        liveAudioPushGate.onCommandReceived()
         fun complete(ok: Boolean, reason: String, delay: Long) {
-            publishLiveAudioState(command.seq, ok, reason)
+            // 操作結果は必ず返し、反映待ちの再照会は画面を閉じたら省く。
+            publishLiveAudioState(command.seq, ok, reason, force = true)
             handler.postDelayed({ publishLiveAudioState(command.seq, ok, reason) }, delay)
         }
         runCatching {
             when (command) {
                 // 更新要求には直前の操作結果も含め、未表示のエラーを消さない。
-                is AudioControlCommand.Refresh -> publishLiveAudioState()
+                is AudioControlCommand.Refresh -> publishLiveAudioState(force = true)
                 is AudioControlCommand.SetA2dpPreference -> {
                     val reason = runCatching { applyLivePreference(command) }.getOrDefault("failed")
                     complete(reason.isEmpty(), reason, 500L)
@@ -1043,7 +1061,7 @@ internal class A2dpHooks(
                         complete(ok, reason, 500L)
                     }
             }
-        }.onFailure { publishLiveAudioState(command.seq, false, "failed") }
+        }.onFailure { publishLiveAudioState(command.seq, false, "failed", force = true) }
     }
 
     private fun disabledByUser(service: Any, device: BluetoothDevice?, checkIndex: Int) = device != null && runCatching {
@@ -1206,8 +1224,7 @@ internal class A2dpHooks(
         val requested = snapshot.requested
         val companion = snapshot.adaptiveCompanion
         val sbcXqOffloadCompanion = snapshot.sbcXqOffloadCompanion
-        val preStatus = bridge.status()
-        val preDynamicGate = hasSbcXqDynamicOffloadGate(preStatus)
+        val preDynamicGate = snapshot.hasActiveSbcXqOffloadGate { bridge.status() }
         val next = snapshot.nativeForOffloading(summaries.offloading, preDynamicGate)
         runCatching { nativeConfiguration.apply(next, bridge::configure) }.onFailure {
             awaitingNative = true

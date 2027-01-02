@@ -4,8 +4,9 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -902,11 +903,12 @@ struct Elf {
 };
 
 Bytes readFile(const char *path) {
-  std::ifstream file(path, std::ios::binary | std::ios::ate);
-  auto length = file.tellg();
+  const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path, "rb"), std::fclose);
+  auto *fp = file.get();
+  const long length = fp && std::fseek(fp, 0, SEEK_END) == 0 ? std::ftell(fp) : -1L;
   require(length > 0 && length <= 256 * 1024 * 1024, "ファイルを読み込めません");
   Bytes data(static_cast<size_t>(length));
-  require(bool(file.seekg(0).read(reinterpret_cast<char *>(data.data()), length)));
+  require(std::fseek(fp, 0, SEEK_SET) == 0 && std::fread(data.data(), 1, data.size(), fp) == data.size());
   return data;
 }
 

@@ -5,7 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
+#include <memory>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -404,12 +404,13 @@ void patch(Bytes &data) {
 }
 
 Bytes readFile(const char *path) {
-  std::ifstream file(path, std::ios::binary | std::ios::ate);
-  const auto length = file.tellg();
+  const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path, "rb"), std::fclose);
+  auto *fp = file.get();
+  const long length = fp && std::fseek(fp, 0, SEEK_END) == 0 ? std::ftell(fp) : -1L;
   require(length >= 64 && length <= 256 * 1024 * 1024, "APM を読み込めないか、長さが不正です");
   Bytes data(static_cast<size_t>(length));
-  require(bool(file.seekg(0).read(reinterpret_cast<char *>(data.data()), length)) &&
-          file.peek() == std::char_traits<char>::eof() && !file.bad(), "APM の読み込みに失敗しました");
+  require(std::fseek(fp, 0, SEEK_SET) == 0 && std::fread(data.data(), 1, data.size(), fp) == data.size() &&
+          std::fgetc(fp) == EOF && !std::ferror(fp), "APM の読み込みに失敗しました");
   return data;
 }
 

@@ -22,7 +22,8 @@ trap 'rm -rf "$stage"' EXIT
 cp -R module "$stage/module"
 mkdir -p "$stage/module/bin" ../artifacts
 binary="$stage/module/bin/codec_patcher"
-"$compiler" -std=c++20 -O2 -Wall -Wextra -Werror -static-libstdc++ -Wl,-z,max-page-size=16384 \
+"$compiler" -std=c++20 -Os -ffunction-sections -fdata-sections \
+    -Wall -Wextra -Werror -static-libstdc++ -Wl,--gc-sections -Wl,-z,max-page-size=16384 \
     patcher/{codec_patcher,patch_bt_audio_hal,patch_bt_nvm,patch_audio_policy}.cpp -o "$binary"
 "$tools/llvm-strip" "$binary"
 chmod 0755 "$binary"

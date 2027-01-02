@@ -1,6 +1,7 @@
 #include "patch_bt_audio_hal.cpp"
 #include <cassert>
 #include <filesystem>
+#include <fstream>
 
 namespace {
 template<class T> void put(Bytes &data, size_t offset, T value) {

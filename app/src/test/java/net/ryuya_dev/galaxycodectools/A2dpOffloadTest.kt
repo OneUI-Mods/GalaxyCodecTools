@@ -22,6 +22,27 @@ class A2dpOffloadTest {
     private val requested = CodecSettings(offloadAac = true, offloadLdac = true, unlockOpus = true)
     private val allOff = requested.copy(offloadAptxHd = false, offloadAac = false, offloadLdac = false)
 
+    @Test fun nativeStatusIsReadBeforeConfigurationOnlyForActiveSbcXq() {
+        val enabled = requested.copy(sbcXqMode = SbcXqMode.AUTO)
+        for (settings in listOf(enabled.copy(sbcXqMode = SbcXqMode.OFF), enabled.copy(masterEnabled = false))) {
+            val config = BluetoothConfiguration(settings, fullA2dpOffloadProperties)
+            assertFalse(config.hasActiveSbcXqOffloadGate { error("SBC XQ が無効なときに状態を照会しました") })
+        }
+
+        val config = BluetoothConfiguration(enabled, fullA2dpOffloadProperties)
+        for (ready in listOf(0, 1)) {
+            var reads = 0
+            val gate = config.hasActiveSbcXqOffloadGate {
+                reads++
+                "sbc_xq_offload_gate_ready=$ready"
+            }
+            assertEquals(1, reads)
+            assertEquals(ready == 1, gate)
+            assertEquals(if (ready == 1) SbcXqMode.AUTO else SbcXqMode.OFF,
+                config.nativeForOffloading("0=8501", gate).sbcXqMode)
+        }
+    }
+
     @Test fun hiddenPropertiesStayUnknownUntilBluetoothReportsEvenIfOtherFieldsAreKnown() {
         val report = Snapshot(pid = 1, updatedAt = 42, hookReady = true)
         val local = hidden + ("ro.soc.manufacturer" to "Qualcomm")

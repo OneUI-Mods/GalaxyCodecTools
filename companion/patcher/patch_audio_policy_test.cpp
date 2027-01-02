@@ -1,6 +1,7 @@
 #define PATCHER_TEST 1
 #include "patch_audio_policy.cpp"
 #include <cassert>
+#include <fstream>
 
 namespace {
 template<class T> void put(Bytes &data, size_t pos, const T &value) {

@@ -11,8 +11,10 @@ target_compile_options(lhdcv5_bt PRIVATE -fvisibility=hidden -ffunction-sections
 add_library(galaxycodectools SHARED BluetoothCodecHook.cpp ElfScanner.cpp Lhdcv5RuntimePatch.cpp
     AptxAdaptiveCodec.cpp AptxLlCodec.cpp Lhdcv5SoftwareCodec.cpp AacSinkDecoder.cpp)
 target_compile_features(galaxycodectools PRIVATE cxx_std_20)
-target_compile_options(galaxycodectools PRIVATE -Wall -Wextra -Werror -fvisibility=hidden
+target_compile_options(galaxycodectools PRIVATE -Wall -Wextra -Werror -fvisibility=hidden -fvisibility-inlines-hidden
     $<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-ffunction-sections> $<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-fdata-sections>)
 target_link_options(galaxycodectools PRIVATE -Wl,-z,max-page-size=16384
-    -Wl,--gc-sections -Wl,--exclude-libs,liblhdcv5_encoder_rust.a)
+    -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,--icf=safe
+    "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
+set_target_properties(galaxycodectools PROPERTIES LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
 target_link_libraries(galaxycodectools PRIVATE lhdcv5_bt lhdcv5_encoder_rust log dl mediandk)

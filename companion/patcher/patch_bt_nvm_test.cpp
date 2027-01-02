@@ -1,6 +1,7 @@
 #define PATCHER_TEST
 #include "patch_bt_nvm.cpp"
 #include <cassert>
+#include <fstream>
 
 namespace {
 void appendRecord(Bytes &data, uint16_t id, uint16_t length, uint8_t value = 0) {

@@ -96,7 +96,7 @@ class ConfigProvider : ContentProvider() {
                 TAKE_AUDIO_COMMAND -> audioCommands.take()?.toBundle()
                 REPORT_LIVE_AUDIO -> {
                     LiveAudioStore.update(LiveAudioState.fromBundle(extras ?: return null))
-                    Bundle.EMPTY
+                    Bundle().apply { putBoolean(LIVE_AUDIO_ACTIVE_KEY, LiveAudioStore.hasActiveObservers()) }
                 }
                 else -> {
                     val deadline = probeRequestDeadline.getAndSet(0L)
@@ -213,6 +213,7 @@ class ConfigProvider : ContentProvider() {
         internal val AUDIO_COMMAND: Uri = URI.buildUpon().appendPath("audio_command").build()
         internal const val TAKE_AUDIO_COMMAND = "take_audio_command"
         internal const val REPORT_LIVE_AUDIO = "report_live_audio"
+        internal const val LIVE_AUDIO_ACTIVE_KEY = "active"
 
         private val audioCommands = AudioCommandQueue()
 

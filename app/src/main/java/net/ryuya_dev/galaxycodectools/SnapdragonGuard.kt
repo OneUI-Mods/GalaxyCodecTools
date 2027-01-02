@@ -1,6 +1,7 @@
 package net.ryuya_dev.galaxycodectools
 
 import android.os.Build
+import java.lang.reflect.Method
 
 internal enum class CompanionState {
     ACTIVE_R22, ACTIVE, APM_ONLY, NO_METAMODULE, MOUNT_FAILED, PATCH_FAILED, INACTIVE;
@@ -23,6 +24,23 @@ internal data class A2dpOffloadCapabilities(val state: A2dpOffloadState, val cod
         (state == A2dpOffloadState.SUPPORTED && token.lowercase() !in codecs)
 
     fun isToggleAllowed(token: String) = state == A2dpOffloadState.UNKNOWN || supportsCodec(token)
+}
+
+internal fun isImmutablePropertyKey(key: String) = key.startsWith("ro.")
+
+internal class SystemPropertyCache(
+    private val keys: List<String>,
+    private val reader: (String) -> String,
+) {
+    private val cachedImmutableProperties by lazy {
+        keys.filter(::isImmutablePropertyKey).associateWith(reader)
+    }
+
+    fun properties(): Map<String, String> {
+        val immutable = cachedImmutableProperties
+        // 診断用のキー順を保ち、変更され得る値だけを毎回読み直す。
+        return keys.associateWith { key -> immutable[key] ?: reader(key) }
+    }
 }
 
 internal object SnapdragonGuard {
@@ -188,24 +206,28 @@ internal object SnapdragonGuard {
         "persist.bluetooth.samsung.a2dp_offload.cap", "persist.bluetooth.samsung.a2dp.cap",
     )
 
-    fun properties(): Map<String, String> {
-        val get = runCatching {
+    private val systemPropertiesGet: Method? by lazy {
+        runCatching {
             Class.forName("android.os.SystemProperties").getMethod("get", String::class.java)
         }.getOrNull()
-        return keys.associateWith { key ->
-            runCatching { get?.invoke(null, key) as? String }.getOrNull().orEmpty().ifBlank {
-                when (key) {
-                    "ro.soc.manufacturer" -> Build.SOC_MANUFACTURER
-                    "ro.soc.model" -> Build.SOC_MODEL
-                    "ro.product.model" -> Build.MODEL
-                    "ro.product.device" -> Build.DEVICE
-                    "ro.hardware" -> Build.HARDWARE
-                    "ro.build.display.id" -> Build.DISPLAY
-                    else -> ""
-                }
+    }
+
+    private fun readSystemProperty(key: String): String =
+        runCatching { systemPropertiesGet?.invoke(null, key) as? String }.getOrNull().orEmpty().ifBlank {
+            when (key) {
+                "ro.soc.manufacturer" -> Build.SOC_MANUFACTURER
+                "ro.soc.model" -> Build.SOC_MODEL
+                "ro.product.model" -> Build.MODEL
+                "ro.product.device" -> Build.DEVICE
+                "ro.hardware" -> Build.HARDWARE
+                "ro.build.display.id" -> Build.DISPLAY
+                else -> ""
             }
         }
-    }
+
+    private val propertyCache = SystemPropertyCache(keys, ::readSystemProperty)
+
+    fun properties(): Map<String, String> = propertyCache.properties()
 
     fun oneUi(props: Map<String, String>): String {
         val raw = props["ro.build.version.oneui"].orEmpty()

@@ -23,6 +23,32 @@ class SnapdragonGuardTest {
         disableBluetoothMic = true, keepHighQualityInVoip = true, leAudioEnabled = true, a2dpSinkMode = true,
     )
 
+    @Test fun propertyCacheReadsOnlyImmutableKeysOnceAndPreservesDiagnosticOrder() {
+        val supported = SnapdragonGuard.A2DP_OFFLOAD_SUPPORTED
+        val companion = SnapdragonGuard.COMPANION
+        val disabled = SnapdragonGuard.A2DP_OFFLOAD_DISABLED
+        val vendor = SnapdragonGuard.BT_NV_VER
+        val keys = listOf(supported, disabled, companion, "ro.hardware", vendor)
+        val reads = mutableMapOf<String, Int>()
+        val cache = SystemPropertyCache(keys) { key ->
+            val count = reads.getOrDefault(key, 0) + 1
+            reads[key] = count
+            when {
+                key == "ro.hardware" && count == 1 -> ""
+                key == companion && count > 1 -> ""
+                else -> count.toString()
+            }
+        }
+        assertTrue(reads.isEmpty())
+        val first = cache.properties()
+        val second = cache.properties()
+        assertEquals(keys, first.keys.toList())
+        assertEquals(keys, second.keys.toList())
+        assertEquals(listOf("1", "1", "1", "", "1"), first.values.toList())
+        assertEquals(listOf("1", "2", "", "", "2"), second.values.toList())
+        assertEquals(mapOf(supported to 1, disabled to 2, companion to 2, "ro.hardware" to 1, vendor to 2), reads)
+    }
+
     @Test fun sbcOffloadRequiresBothLiveHalFlags() {
         val key = SnapdragonGuard.SBC_XQ_HAL
         val active = mapOf(SnapdragonGuard.COMPANION to "1", key to "1")

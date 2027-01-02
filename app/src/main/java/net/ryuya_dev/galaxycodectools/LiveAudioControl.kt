@@ -383,8 +383,36 @@ internal object LiveAudioStore {
     @Volatile var current = LiveAudioState()
         private set
 
+    fun hasActiveObservers(): Boolean = updates.hasActiveObservers()
+
     fun update(state: LiveAudioState) {
         current = state
         updates.postValue(state)
+    }
+}
+
+internal class LiveAudioPushGate(initialActive: Boolean = false) {
+    @Volatile private var active = initialActive
+    private var generation = 0L
+
+    val isActive: Boolean get() = active
+
+    @Synchronized fun onCommandReceived() {
+        generation++
+        active = true
+    }
+
+    @Synchronized fun beginReport(): Long = generation
+
+    @Synchronized fun onReportResponse(reportGeneration: Long, response: Bundle?) {
+        // 送信中に画面が再表示された場合、古い応答で自動更新を止めない。
+        if (reportGeneration != generation) return
+        active = when {
+            response == null -> false
+            response.containsKey(ConfigProvider.LIVE_AUDIO_ACTIVE_KEY) ->
+                response.getBoolean(ConfigProvider.LIVE_AUDIO_ACTIVE_KEY, false)
+            // 旧版のプロバイダーは表示状態を返さないため、従来どおり更新を続ける。
+            else -> true
+        }
     }
 }

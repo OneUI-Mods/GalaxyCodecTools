@@ -2,10 +2,61 @@ package net.ryuya_dev.galaxycodectools
 
 import android.os.Bundle
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LiveAudioControlTest {
+    private fun reportResponse(active: Boolean) = Bundle().apply { putBoolean("active", active) }
+
+    @Test fun livePushWaitsForACommandAndStopsWhenObserversLeave() {
+        val gate = LiveAudioPushGate()
+        assertFalse(gate.isActive)
+        gate.onCommandReceived()
+        assertTrue(gate.isActive)
+        gate.onReportResponse(gate.beginReport(), reportResponse(true))
+        assertTrue(gate.isActive)
+        gate.onReportResponse(gate.beginReport(), reportResponse(false))
+        assertFalse(gate.isActive)
+        gate.onCommandReceived()
+        assertTrue(gate.isActive)
+    }
+
+    @Test fun newCommandInvalidatesResponsesFromEarlierReports() {
+        val gate = LiveAudioPushGate()
+        gate.onCommandReceived()
+        val previous = gate.beginReport()
+        gate.onCommandReceived()
+        gate.onReportResponse(previous, reportResponse(false))
+        assertTrue(gate.isActive)
+        gate.onReportResponse(previous, null)
+        assertTrue(gate.isActive)
+        gate.onReportResponse(gate.beginReport(), reportResponse(false))
+        gate.onReportResponse(previous, reportResponse(true))
+        assertFalse(gate.isActive)
+    }
+
+    @Test fun livePushSurvivesReloadAndLegacyResponsesButStopsOnMissingResponse() {
+        val gate = LiveAudioPushGate(initialActive = true)
+        assertTrue(gate.isActive)
+        gate.onReportResponse(gate.beginReport(), Bundle())
+        assertTrue(gate.isActive)
+        gate.onReportResponse(gate.beginReport(), null)
+        assertFalse(gate.isActive)
+    }
+
+    @Test fun forcedReplyCanResumePushAfterAnEarlierReportStoppedIt() {
+        for (response in listOf(reportResponse(true), Bundle())) {
+            val gate = LiveAudioPushGate()
+            gate.onCommandReceived()
+            gate.onReportResponse(gate.beginReport(), reportResponse(false))
+            assertFalse(gate.isActive)
+            gate.onReportResponse(gate.beginReport(), response)
+            assertTrue(gate.isActive)
+        }
+    }
+
     @Test fun lhdcToggleUsesMeasuredFirmwareAndOnlyEnablesAfterConfirmation() {
         fun ui(status: String, sdk: Int) = Snapshot(pid = 1, nativeStatus = status).lhdcv5Ui(sdk)
         val initial = CodecSettings()

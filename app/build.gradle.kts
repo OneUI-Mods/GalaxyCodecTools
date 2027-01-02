@@ -34,8 +34,8 @@ android {
         applicationId = "net.ryuya_dev.galaxycodectools"
         minSdk = 34
         targetSdk = 37
-        versionCode = 103
-        versionName = "0.3.61"
+        versionCode = 104
+        versionName = "0.3.62"
         buildConfigField("String", "COMPANION_MODULE_ID", "\"${companionProperties.getProperty("id")}\"")
         buildConfigField("String", "COMPANION_VERSION_NAME", "\"${companionProperties.getProperty("version")}\"")
         buildConfigField("int", "COMPANION_VERSION_CODE", companionProperties.getProperty("versionCode").toInt().toString())
@@ -116,8 +116,9 @@ val compileCompanionPatcher = tasks.register<Exec>("compileCompanionPatcher") {
     val compiler = companionTools.get().resolve("aarch64-linux-android34-clang++")
     inputs.files(sources, compiler)
     outputs.file(companionBinary)
-    commandLine(compiler, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-static-libstdc++",
-        "-Wl,-z,max-page-size=16384", *sources.toTypedArray(), "-o", companionBinary.get().asFile)
+    commandLine(compiler, "-std=c++20", "-Os", "-ffunction-sections", "-fdata-sections",
+        "-Wall", "-Wextra", "-Werror", "-static-libstdc++", "-Wl,--gc-sections", "-Wl,-z,max-page-size=16384",
+        *sources.toTypedArray(), "-o", companionBinary.get().asFile)
 }
 val stripCompanionPatcher = tasks.register<Exec>("stripCompanionPatcher") {
     val strip = companionTools.get().resolve("llvm-strip")

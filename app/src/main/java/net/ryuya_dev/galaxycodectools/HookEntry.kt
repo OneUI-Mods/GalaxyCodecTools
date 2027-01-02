@@ -20,6 +20,8 @@ import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam
 import java.io.File
 import java.security.MessageDigest
 import java.util.WeakHashMap
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipFile
 
@@ -347,12 +349,14 @@ class HookEntry : XposedModule() {
                 return
             }
             val info = moduleApplicationInfo
-            val digest = nativeDigest(info)
+            // 同一性の確認はホットリロード時だけ必要なので、起動時には計算完了を待たない。
+            val digestFuture = diagnosticWorker.submit<String> { nativeDigest(info) }
             val libraries = if (File(info.nativeLibraryDir, LIBRARY).isFile) info.nativeLibraryDir
                 else "${info.sourceDir}!/lib/arm64-v8a"
             val bridge = NativeBridge(PathClassLoader(info.sourceDir, libraries, ClassLoader.getSystemClassLoader()))
             bridge.load()
-            connect(context, loader, bridge, digest, epoch, null, settingsFrom(data), pending.onReady)
+            connect(context, loader, bridge, digestFuture, epoch, null, settingsFrom(data), pending.onReady,
+                initialProperties = props)
         }.onFailure {
             hookWarning("startup", it)
             stop("startup_error", it.diagnosticSummary())
@@ -384,12 +388,13 @@ class HookEntry : XposedModule() {
     }
 
     private fun connect(
-        context: Context, loader: ClassLoader, bridge: NativeBridge, digest: String, epoch: Long,
+        context: Context, loader: ClassLoader, bridge: NativeBridge, digestFuture: Future<String>, epoch: Long,
         previous: Bundle?, startup: CodecSettings? = null, onReady: () -> Unit = {},
         previousLeAudio: Array<*>? = null,
+        initialProperties: Map<String, String>? = null,
         onCleanup: (Set<String>) -> Unit = {},
     ): A2dpHooks {
-        val hooks = A2dpHooks(this, context, loader, bridge, digest, epoch, previous)
+        val hooks = A2dpHooks(this, context, loader, bridge, digestFuture, epoch, previous, initialProperties)
         current = hooks
         hooks.install(startup, onReady, previousLeAudio) { onCleanup(hooks.ids) }
         main.postDelayed({
@@ -438,15 +443,16 @@ class HookEntry : XposedModule() {
             return true
         }
         val host = current ?: return false
+        val currentDigest = host.awaitDigest()
         @Suppress("DEPRECATION")
         val latest = host.context.packageManager.getApplicationInfo(BuildConfig.APPLICATION_ID, 0)
-        if (nativeDigest(latest) != host.digest) {
+        if (nativeDigest(latest) != currentDigest) {
             host.context.diagnostic("hot_reload", "native_changed", "W")
             return false
         }
         if (!host.tryRetire {
                 param.setSavedInstanceState(arrayOf(host.context, host.loader, host.bridge.loader,
-                    host.digest, host.epoch, host.reloadState(), host.leAudioReloadState()))
+                    currentDigest, host.epoch, host.reloadState(), host.leAudioReloadState()))
             }) return false
         host.context.diagnostic("hot_reload", "start")
         retired = true
@@ -513,7 +519,7 @@ class HookEntry : XposedModule() {
                     val digest = saved[3] as String
                     check(nativeDigest(moduleApplicationInfo) == digest)
                     connect(context, loader, NativeBridge(saved[2] as ClassLoader),
-                        digest, saved[4] as Long, saved[5] as Bundle, onReady = ::ready,
+                        CompletableFuture.completedFuture(digest), saved[4] as Long, saved[5] as Bundle, onReady = ::ready,
                         previousLeAudio = saved.getOrNull(6) as? Array<*>) { cleanup(context, it) }
                 }
                 else -> cleanup(context, emptySet())
